@@ -41,6 +41,8 @@ playwright-report/
 test-results/
 tools/smoke/out/
 .ast-graph/
+**/.ast-graph/
+.worktrees/
 scripts/local/
 *.local.mjs
 *.local.sh
