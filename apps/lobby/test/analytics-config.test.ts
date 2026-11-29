@@ -67,7 +67,7 @@ describe('@warehouse/lobby: GA4 client config', () => {
 });
 
 describe('@warehouse/lobby: crawler files', () => {
-  it('serves robots.txt and a one-page sitemap for the forwarded public host', async () => {
+  it('serves robots.txt and a multi-page sitemap for the forwarded public host', async () => {
     const app = await buildLobbyServer({
       store: new InMemoryLobbyStore([]),
       ticketSecret: TEST_SECRET,
@@ -84,6 +84,8 @@ describe('@warehouse/lobby: crawler files', () => {
     expect(sitemap.statusCode).toBe(200);
     expect(sitemap.headers['content-type']).toContain('application/xml');
     expect(sitemap.body).toContain('<loc>https://freightfloor.com/</loc>');
+    expect(sitemap.body).toContain('<loc>https://freightfloor.com/trials.html</loc>');
+    expect(sitemap.body).toContain('<loc>https://freightfloor.com/agents.html</loc>');
 
     const evil = await app.inject({
       method: 'GET',
@@ -110,7 +112,101 @@ describe('@warehouse/lobby: crawler files', () => {
     await app.close();
   });
 
-  it('serves real 404s for missing files but falls back to index.html for page paths', async () => {
+  it('301-redirects plain HTTP requests and non-canonical page aliases, and emits HSTS / run.app noindex', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lobby-canon-'));
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><title>Freight Floor</title>');
+    writeFileSync(join(dir, 'trials.html'), '<!doctype html><title>Floor Trials</title>');
+    writeFileSync(join(dir, 'agents.html'), '<!doctype html><title>Agents</title>');
+    const app = await buildLobbyServer({
+      store: new InMemoryLobbyStore([]),
+      ticketSecret: TEST_SECRET,
+      gaMeasurementId: null,
+      staticDir: dir,
+    });
+    try {
+      // Cloudflare sends CF-Visitor: {"scheme":"http"} even when Cloud Run GFE sets x-forwarded-proto: https.
+      const httpApex = await app.inject({
+        method: 'GET',
+        url: '/?view=cab',
+        headers: {
+          'x-forwarded-host': 'freightfloor.com',
+          'x-forwarded-proto': 'https',
+          'cf-visitor': '{"scheme":"http"}',
+        },
+      });
+      expect(httpApex.statusCode).toBe(301);
+      expect(httpApex.headers.location).toBe('https://freightfloor.com/?view=cab');
+
+      // Single-hop upgrade + path canonicalization for http://freightfloor.com/index.html.
+      const httpIndex = await app.inject({
+        method: 'GET',
+        url: '/index.html?site=den-1',
+        headers: {
+          'x-forwarded-host': 'freightfloor.com',
+          'x-forwarded-proto': 'http',
+        },
+      });
+      expect(httpIndex.statusCode).toBe(301);
+      expect(httpIndex.headers.location).toBe('https://freightfloor.com/?site=den-1');
+
+      // Extension-less aliases and /index.html over HTTPS redirect to canonical paths.
+      for (const [from, to] of [
+        ['/index.html', '/'],
+        ['/agents', '/agents.html'],
+        ['/agents/', '/agents.html'],
+        ['/trials', '/trials.html'],
+        ['/trials/?level=1', '/trials.html?level=1'],
+      ]) {
+        const res = await app.inject({
+          method: 'GET',
+          url: from,
+          headers: { 'x-forwarded-host': 'freightfloor.com', 'cf-visitor': '{"scheme":"https"}' },
+        });
+        expect(res.statusCode).toBe(301);
+        expect(res.headers.location).toBe(to);
+      }
+
+      // Health checks and localhost are never redirected.
+      const health = await app.inject({
+        method: 'GET',
+        url: '/healthz',
+        headers: { 'x-forwarded-host': 'freightfloor.com', 'x-forwarded-proto': 'http' },
+      });
+      expect(health.statusCode).toBe(200);
+
+      const local = await app.inject({
+        method: 'GET',
+        url: '/',
+        headers: { host: 'localhost:8080', 'x-forwarded-proto': 'http' },
+      });
+      expect(local.statusCode).toBe(200);
+      expect(local.headers['strict-transport-security']).toBeUndefined();
+
+      // HTTPS on public host sets HSTS and does NOT set X-Robots-Tag: noindex.
+      const httpsHome = await app.inject({
+        method: 'GET',
+        url: '/',
+        headers: { 'x-forwarded-host': 'freightfloor.com', 'cf-visitor': '{"scheme":"https"}' },
+      });
+      expect(httpsHome.statusCode).toBe(200);
+      expect(httpsHome.headers['strict-transport-security']).toBe('max-age=31536000; includeSubDomains');
+      expect(httpsHome.headers['x-robots-tag']).toBeUndefined();
+
+      // Direct hits on *.run.app get X-Robots-Tag: noindex, nofollow.
+      const runApp = await app.inject({
+        method: 'GET',
+        url: '/',
+        headers: { host: 'warehouse-lobby-abc-uc.a.run.app', 'x-forwarded-proto': 'https' },
+      });
+      expect(runApp.statusCode).toBe(200);
+      expect(runApp.headers['x-robots-tag']).toBe('noindex, nofollow');
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves real 404s for missing files, dotfiles, and unknown paths instead of soft-404 index.html', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lobby-static-'));
     writeFileSync(join(dir, 'index.html'), '<!doctype html><title>Freight Floor</title>');
     writeFileSync(join(dir, 'llms.txt'), '# Freight Floor\n');
@@ -125,13 +221,24 @@ describe('@warehouse/lobby: crawler files', () => {
       expect(llms.statusCode).toBe(200);
       expect(llms.body).toContain('# Freight Floor');
 
-      const missing = await app.inject({ method: 'GET', url: '/apple-touch-icon.png?v=1' });
-      expect(missing.statusCode).toBe(404);
-      expect(missing.body).not.toContain('<title>');
+      for (const badPath of ['/apple-touch-icon.png?v=1', '/.env.production', '/.aws/config']) {
+        const missing = await app.inject({ method: 'GET', url: badPath });
+        expect(missing.statusCode).toBe(404);
+        expect(missing.body).not.toContain('<title>');
+      }
 
-      const page = await app.inject({ method: 'GET', url: '/play?site=site-den-1' });
-      expect(page.statusCode).toBe(200);
-      expect(page.body).toContain('<title>Freight Floor</title>');
+      const unknownHtml = await app.inject({
+        method: 'GET',
+        url: '/some-old-post-2019/',
+        headers: { accept: 'text/html' },
+      });
+      expect(unknownHtml.statusCode).toBe(404);
+      expect(unknownHtml.headers['x-robots-tag']).toBe('noindex');
+      expect(unknownHtml.body).toContain('Page not found');
+      expect(unknownHtml.body).not.toContain('<link rel="canonical"');
+
+      const unknownPlain = await app.inject({ method: 'GET', url: '/some-old-post-2019/' });
+      expect(unknownPlain.statusCode).toBe(404);
     } finally {
       await app.close();
       rmSync(dir, { recursive: true, force: true });

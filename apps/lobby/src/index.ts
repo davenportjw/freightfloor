@@ -2382,10 +2382,86 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     return reply.send(err);
   });
 
-  app.addHook('onSend', async (_req, reply, payload) => {
+  const CANONICAL_PATH_REDIRECTS = new Map<string, string>([
+    ['/index.html', '/'],
+    ['/agents', '/agents.html'],
+    ['/agents/', '/agents.html'],
+    ['/trials', '/trials.html'],
+    ['/trials/', '/trials.html'],
+  ]);
+
+  const publicHost = (req: FastifyRequest): string => {
+    const fwd = req.headers['x-forwarded-host'];
+    const raw = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(',')[0]?.trim() || req.hostname;
+    return /^[a-z0-9.-]+(:\d{1,5})?$/i.test(raw) ? raw.toLowerCase() : 'freightfloor.com';
+  };
+
+  const isLocalHost = (host: string): boolean => {
+    const bare = host.replace(/:\d+$/, '');
+    return (
+      bare === 'localhost' ||
+      bare === '127.0.0.1' ||
+      bare === '::1' ||
+      bare === '[::1]' ||
+      bare === '0.0.0.0' ||
+      bare.endsWith('.local') ||
+      bare.endsWith('.localhost')
+    );
+  };
+
+  // Behind Cloudflare -> Cloud Run, GFE rewrites X-Forwarded-Proto to `https` on the edge->origin
+  // hop while Cloudflare preserves the viewer's real scheme in `CF-Visitor: {"scheme":"http"}`.
+  const clientScheme = (req: FastifyRequest): 'http' | 'https' | null => {
+    const cfVisitor = req.headers['cf-visitor'];
+    const rawCf = Array.isArray(cfVisitor) ? cfVisitor[0] : cfVisitor;
+    if (rawCf) {
+      try {
+        const parsed = JSON.parse(rawCf) as { scheme?: unknown };
+        if (parsed.scheme === 'http' || parsed.scheme === 'https') return parsed.scheme;
+      } catch {
+        // Ignore malformed header and fall back to X-Forwarded-Proto.
+      }
+    }
+    const xfp = req.headers['x-forwarded-proto'];
+    const rawProto = (Array.isArray(xfp) ? xfp[0] : xfp)?.split(',')[0]?.trim().toLowerCase();
+    if (rawProto === 'http' || rawProto === 'https') return rawProto;
+    return null;
+  };
+
+  // Canonicalize plain-HTTP requests on public hosts and non-canonical page aliases (`/index.html`,
+  // `/agents`, `/trials`) with a single 301 redirect so crawlers never see duplicate 200 pages.
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return;
+    const qIdx = req.url.indexOf('?');
+    const rawPath = qIdx === -1 ? req.url : req.url.slice(0, qIdx);
+    const search = qIdx === -1 ? '' : req.url.slice(qIdx);
+    if (rawPath === '/healthz' || rawPath === '/healthz/') return;
+
+    const host = publicHost(req);
+    const needsHttps = !isLocalHost(host) && clientScheme(req) === 'http';
+    const canonicalPath = CANONICAL_PATH_REDIRECTS.get(rawPath) ?? null;
+    if (!needsHttps && !canonicalPath) return;
+
+    const targetPath = canonicalPath ?? rawPath;
+    const location = needsHttps ? `https://${host}${targetPath}${search}` : `${targetPath}${search}`;
+    return reply
+      .code(301)
+      .header('Location', location)
+      .header('Cache-Control', 'public, max-age=3600')
+      .send();
+  });
+
+  app.addHook('onSend', async (req, reply, payload) => {
     reply.header('Content-Security-Policy', cspHeader);
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
+    const host = publicHost(req);
+    if (!isLocalHost(host) && clientScheme(req) === 'https') {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (host.replace(/:\d+$/, '').endsWith('.run.app')) {
+      reply.header('X-Robots-Tag', 'noindex, nofollow');
+    }
     return payload;
   });
 
@@ -2402,15 +2478,10 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     return { gaMeasurementId };
   });
 
-  // Crawlers: a real robots.txt and a one-page sitemap (the game is a single-page app at `/`),
-  // instead of falling through to index.html. The host comes from the edge proxy's
+  // Crawlers: a real robots.txt and a multi-page sitemap listing all canonical HTML entrypoints
+  // (`/`, `/trials.html`, `/agents.html`). The host comes from the edge proxy's
   // X-Forwarded-Host (freightfloor.com) or the request Host.
-  const publicOrigin = (req: FastifyRequest): string => {
-    const fwd = req.headers['x-forwarded-host'];
-    const host = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(',')[0]?.trim() || req.hostname;
-    // Only plain hostnames (optionally :port) reach the XML/text body; anything else is dropped.
-    return /^[a-z0-9.-]+(:\d{1,5})?$/i.test(host) ? `https://${host.toLowerCase()}` : 'https://freightfloor.com';
-  };
+  const publicOrigin = (req: FastifyRequest): string => `https://${publicHost(req)}`;
   app.get('/robots.txt', async (req, reply) => {
     reply.type('text/plain; charset=utf-8').header('Cache-Control', 'public, max-age=3600');
     return [
@@ -2431,11 +2502,14 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     ].join('\n');
   });
   app.get('/sitemap.xml', async (req, reply) => {
+    const origin = publicOrigin(req);
     reply.type('application/xml; charset=utf-8').header('Cache-Control', 'public, max-age=3600');
     return (
       '<?xml version="1.0" encoding="UTF-8"?>\n' +
       '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
-      `  <url><loc>${publicOrigin(req)}/</loc></url>\n` +
+      `  <url><loc>${origin}/</loc></url>\n` +
+      `  <url><loc>${origin}/trials.html</loc></url>\n` +
+      `  <url><loc>${origin}/agents.html</loc></url>\n` +
       '</urlset>\n'
     );
   });
@@ -3615,18 +3689,37 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
       if (req.url.startsWith('/api/') || req.url.startsWith('/sites/')) {
         return reply.code(404).send({ error: 'not_found', message: 'API route not found' });
       }
-      // Unpublished well-known documents are real 404s, not the SPA shell (agents read an
-      // HTML 200 there as a soft-404).
-      if (req.url.startsWith('/.well-known/')) {
-        return reply.code(404).type('text/plain; charset=utf-8').send('Not found');
-      }
-      // Missing files (anything with an extension, e.g. /apple-touch-icon.png) get a real 404
-      // instead of index.html, so crawlers don't index soft-404s.
+      // Unpublished well-known documents, dotfiles, and missing assets always get a plain 404.
       const path = req.url.split('?')[0] ?? '';
-      if (/\.[a-z0-9]{1,8}$/i.test(path)) {
+      if (
+        path.startsWith('/.well-known/') ||
+        path.includes('/.') ||
+        /\.[a-z0-9]{1,16}$/i.test(path)
+      ) {
         return reply.code(404).type('text/plain; charset=utf-8').send('Not found');
       }
-      return reply.sendFile('index.html');
+      // Freight Floor has no client-side pathname routing (only `/`, `/trials.html`, and
+      // `/agents.html`), so unknown paths must return a real 404 instead of 200 index.html
+      // (which caused crawlers to report soft-404s and alternate-canonical duplicates).
+      const accept = typeof req.headers.accept === 'string' ? req.headers.accept : '';
+      if (accept.includes('text/html')) {
+        return reply
+          .code(404)
+          .type('text/html; charset=utf-8')
+          .header('X-Robots-Tag', 'noindex')
+          .send(
+            '<!doctype html><html lang="en"><head><meta charset="UTF-8" />' +
+              '<meta name="viewport" content="width=device-width, initial-scale=1.0" />' +
+              '<meta name="robots" content="noindex" />' +
+              '<title>Page Not Found — Freight Floor</title></head>' +
+              '<body style="max-width:40rem;margin:4rem auto;padding:0 1.25rem;font:16px/1.55 system-ui,sans-serif;color:#0f172a">' +
+              '<h1>Page not found</h1>' +
+              '<p>That URL does not exist on Freight Floor.</p>' +
+              '<p><a href="/">Play Freight Floor</a> · <a href="/trials.html">Floor Trials</a> · <a href="/agents.html">Build a Forklift Agent</a></p>' +
+              '</body></html>',
+          );
+      }
+      return reply.code(404).type('text/plain; charset=utf-8').send('Not found');
     });
   }
 
