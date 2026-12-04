@@ -21,6 +21,12 @@ export type AgentDecision =
       reason?: string;
     }
   | {
+      action: 'charge';
+      x?: number;
+      y?: number;
+      reason?: string;
+    }
+  | {
       action: 'keepCards';
       cardIds: string[];
       reason?: string;
@@ -52,6 +58,8 @@ export class PilotLoop {
   private currentDecision: AgentDecision | null = null;
   private stuckTicks = 0;
   private lastInteractAtMs = 0;
+  private lastCargoCount = 0;
+  private lastCargoChangeAtMs = 0;
 
   constructor(
     private readonly client: FreightFloorAgentClient,
@@ -66,7 +74,7 @@ export class PilotLoop {
     const runDecision = async () => {
       if (this.deciding || !this.client.isConnected) return;
       const obs = this.client.getObservation();
-      if (!obs || !obs.self) return;
+      if (!obs || !obs.self || obs.evicted || obs.self.runFinished) return;
       this.deciding = true;
       try {
         const decision = await this.opts.decide(obs);
@@ -112,11 +120,78 @@ export class PilotLoop {
     if (!this.client.isConnected) return;
     const obs = this.client.getObservation();
     if (!obs?.self) return;
+    if (obs.evicted || obs.self.runFinished) {
+      this.client.sendInput({ up: false, down: false, left: false, right: false });
+      return;
+    }
     const self = obs.self;
+    const nowMs = Date.now();
+    if (self.cargoCount !== this.lastCargoCount) {
+      this.lastCargoCount = self.cargoCount;
+      this.lastCargoChangeAtMs = nowMs;
+    }
     const decision = this.currentDecision;
 
     if (!decision || decision.action === 'idle' || decision.action === 'keepCards') {
       this.client.sendInput({ up: false, down: false, left: false, right: false });
+      return;
+    }
+
+    if (decision.action === 'charge') {
+      if (self.humanCharging) {
+        // Stay parked with no directional input so charging is not interrupted.
+        this.client.sendInput({ up: false, down: false, left: false, right: false });
+        return;
+      }
+      let cx = decision.x;
+      let cy = decision.y;
+      if (cx === undefined || cy === undefined) {
+        if (self.guide?.kind === 'charge' && typeof self.guide.x === 'number' && typeof self.guide.y === 'number') {
+          cx = self.guide.x;
+          cy = self.guide.y;
+        } else if (obs.chargers.length > 0) {
+          const freeChargers = obs.chargers.filter(
+            (c) =>
+              !obs.otherVehicles.some(
+                (v) => Math.hypot(v.x - (c.x + 0.5), v.y - (c.y + 0.5)) < 1.15,
+              ),
+          );
+          const pool = freeChargers.length > 0 ? freeChargers : obs.chargers;
+          let best = pool[0];
+          let bestDist = Infinity;
+          for (const c of pool) {
+            const d = Math.hypot(c.x + 0.5 - self.x, c.y + 0.5 - self.y);
+            if (d < bestDist) {
+              bestDist = d;
+              best = c;
+            }
+          }
+          cx = best.x;
+          cy = best.y;
+        } else {
+          cx = 12;
+          cy = 40;
+        }
+      }
+      const { controls, distance, nextStuckTicks } = computeSteeringControls({
+        vx: self.x,
+        vy: self.y,
+        angle: self.angle,
+        speedNow: self.speedNow,
+        targetX: cx,
+        targetY: cy,
+        stuckTicks: this.stuckTicks,
+        arrivalRadius: 0.4,
+        obstacles: obs.otherVehicles,
+        hazards: obs.hazards,
+        stunned: typeof self.stunnedUntil === 'number' && self.stunnedUntil > obs.tick,
+      });
+      this.stuckTicks = nextStuckTicks;
+      this.client.sendInput({ ...controls, boost: false });
+      if (distance <= 0.95 && nowMs - this.lastInteractAtMs >= 600) {
+        this.lastInteractAtMs = nowMs;
+        this.client.interact();
+      }
       return;
     }
 
@@ -130,7 +205,7 @@ export class PilotLoop {
       targetY = decision.y;
       shouldInteract = decision.interactWhenClose !== false;
     } else {
-      // deliverOrder: head to drop bay when carrying cargo, otherwise pickup coordinates
+      // deliverOrder: head to drop/stow bay when carrying cargo, otherwise pickup coordinates
       if (self.cargoCount > 0) {
         targetX = self.guide?.kind === 'drop' && typeof self.guide.x === 'number'
           ? self.guide.x
@@ -144,7 +219,7 @@ export class PilotLoop {
       }
     }
 
-    const { controls, distance, nextStuckTicks } = computeSteeringControls({
+    const { controls, distance, nextStuckTicks, clearAhead, inEscape } = computeSteeringControls({
       vx: self.x,
       vy: self.y,
       angle: self.angle,
@@ -153,18 +228,31 @@ export class PilotLoop {
       targetY,
       stuckTicks: this.stuckTicks,
       obstacles: obs.otherVehicles,
+      hazards: obs.hazards,
+      stunned: typeof self.stunnedUntil === 'number' && self.stunnedUntil > obs.tick,
     });
     this.stuckTicks = nextStuckTicks;
 
+    // Sim treats any contact while boost is held as a crash regardless of speed.
+    // Only engage boost on clear, aligned straight legs well after pickup/drop.
+    const safeBoost =
+      boost &&
+      clearAhead &&
+      !inEscape &&
+      self.battery > 25 &&
+      nowMs - this.lastInteractAtMs >= 1_200 &&
+      nowMs - this.lastCargoChangeAtMs >= 1_200;
+
     this.client.sendInput({
       ...controls,
-      boost: boost && (controls.up || typeof controls.moveAngle === 'number') && self.battery > 25,
+      boost: safeBoost,
     });
 
     // Only interact when actually at the intended target (never on a stale inRange right after pickup)
     // and debounce so one arrival cannot double-toggle pickup + drop.
-    const nowMs = Date.now();
-    if (shouldInteract && distance <= 1.85 && nowMs - this.lastInteractAtMs >= 600) {
+    const inTargetReach =
+      distance <= 1.85 || (self.guide?.inRange === true && distance <= 2.35);
+    if (shouldInteract && inTargetReach && nowMs - this.lastInteractAtMs >= 600) {
       this.lastInteractAtMs = nowMs;
       this.client.interact();
     }

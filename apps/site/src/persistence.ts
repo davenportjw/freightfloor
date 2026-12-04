@@ -46,6 +46,8 @@ export interface SiteHeartbeatDoc {
   driverClientIds?: string[];
   /** Connected BYO external agent clientIds currently holding driver seats on this shard. */
   externalAgentClientIds?: string[];
+  /** Recent BYO external agent clean disconnects/evictions, pruned after 60s (stored as array so Firestore merge replaces it atomically). */
+  recentExternalDisconnects?: Array<{ id: string; at: number }>;
   brainHealth: BrainHealth;
   updatedAt: number;
 }
@@ -557,6 +559,7 @@ export class CloudPersistenceStore implements PersistenceStore {
           state: doc.phase === 'break' ? 'break' : 'live',
           driverClientIds: doc.driverClientIds ?? [],
           externalAgentClientIds: doc.externalAgentClientIds ?? [],
+          recentExternalDisconnects: doc.recentExternalDisconnects ?? [],
         },
         { merge: true },
       );

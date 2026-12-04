@@ -65,39 +65,143 @@ export function computeSteeringControls(params: {
   targetX: number;
   targetY: number;
   stuckTicks: number;
+  /** Arrival radius in tiles where steering stops (default 1.25; use ~0.4 for chargers). */
+  arrivalRadius?: number;
   /** Optional positions of other forklifts to sidestep around. */
   obstacles?: ReadonlyArray<{ x: number; y: number }>;
-}): { controls: SteeringControls; distance: number; nextStuckTicks: number } {
-  const { vx, vy, angle, speedNow, targetX, targetY, stuckTicks, obstacles } = params;
+  /** Optional floor hazards (spills) to steer around. */
+  hazards?: ReadonlyArray<{ x: number; y: number }>;
+  /** True while the forklift is stunned (pauses stuckTicks accumulation). */
+  stunned?: boolean;
+}): {
+  controls: SteeringControls;
+  distance: number;
+  nextStuckTicks: number;
+  /** True only on clear, aligned straight legs where boost will not cause a contact crash. */
+  clearAhead: boolean;
+  /** True while running a stuck-escape maneuver. */
+  inEscape: boolean;
+} {
+  const { vx, vy, angle, speedNow, targetX, targetY, stuckTicks, obstacles, hazards, stunned } = params;
+  const arrivalRadius = params.arrivalRadius ?? 1.25;
   const tx = targetX + 0.5;
   const ty = targetY + 0.5;
   const distance = Math.hypot(tx - vx, ty - vy);
 
-  if (distance <= 1.25) {
+  if (distance <= arrivalRadius) {
     return {
       controls: { up: false, down: false, left: false, right: false },
       distance,
       nextStuckTicks: 0,
+      clearAhead: false,
+      inEscape: false,
+    };
+  }
+
+  // Sim counts any vehicle contact above 1.65 tiles/min as a crash even without boost.
+  // Cap forward throttle whenever another vehicle sits within 1.85 tiles so we creep safely (< 1.3).
+  const hasCloseVehicle = (checkAngle?: number): boolean => {
+    if (!obstacles || obstacles.length === 0) return false;
+    const ux = checkAngle !== undefined ? Math.cos(checkAngle) : 0;
+    const uy = checkAngle !== undefined ? Math.sin(checkAngle) : 0;
+    for (const o of obstacles) {
+      const rx = o.x - vx;
+      const ry = o.y - vy;
+      const d = Math.hypot(rx, ry);
+      if (d > 1.85) continue;
+      if (checkAngle === undefined) return true;
+      const fwd = rx * ux + ry * uy;
+      if (fwd > -0.35) return true;
+    }
+    return false;
+  };
+
+  if (stunned) {
+    return {
+      controls: { up: false, down: false, left: false, right: false },
+      distance,
+      nextStuckTicks: 0,
+      clearAhead: false,
+      inEscape: false,
     };
   }
 
   const nextStuckTicks = Math.abs(speedNow) < 0.05 ? stuckTicks + 1 : 0;
 
-  if (nextStuckTicks >= 4 && nextStuckTicks <= 10) {
-    // Steer back toward the nearest open highway center + aisle intersection to clear any rack edge
+  if (nextStuckTicks >= 4 && nextStuckTicks <= 15) {
+    // Phase 1 (ticks 4..9): reverse without `moveAngle` so the sim applies reverse throttle
+    // (moveAngle clamps speed >= 0 and cannot back out of a charger or rack box-in).
+    if (nextStuckTicks <= 9) {
+      let nearestBlockerLat = 0;
+      let nearestBlockerDist = Infinity;
+      if (obstacles) {
+        const hx = Math.cos(angle);
+        const hy = Math.sin(angle);
+        for (const o of obstacles) {
+          const rx = o.x - vx;
+          const ry = o.y - vy;
+          const d = Math.hypot(rx, ry);
+          if (d < 3.0 && d < nearestBlockerDist) {
+            nearestBlockerDist = d;
+            nearestBlockerLat = -rx * hy + ry * hx;
+          }
+        }
+      }
+      const steerLeft = nearestBlockerDist < Infinity ? nearestBlockerLat >= 0 : nextStuckTicks % 2 === 0;
+      return {
+        controls: {
+          up: false,
+          down: true,
+          left: steerLeft,
+          right: !steerLeft,
+        },
+        distance,
+        nextStuckTicks,
+        clearAhead: false,
+        inEscape: true,
+      };
+    }
+
+    // Phase 2 (ticks 10..15): pull laterally/away from nearest blocker toward the nearest open highway.
     const safeX = nearestOpenAisleX(vx);
     const safeY = nearestHighwayY(vy, vy);
-    const escapeAngle = Math.atan2(safeY - vy, safeX - vx);
+    let escapeAngle = Math.atan2(safeY - vy, safeX - vx);
+    if (obstacles && obstacles.length > 0) {
+      let closestDist = Infinity;
+      let blockerAngle = 0;
+      for (const o of obstacles) {
+        const d = Math.hypot(o.x - vx, o.y - vy);
+        if (d < 2.6 && d < closestDist) {
+          closestDist = d;
+          blockerAngle = Math.atan2(o.y - vy, o.x - vx);
+        }
+      }
+      if (closestDist < Infinity && Math.abs(normalizeAngle(escapeAngle - blockerAngle)) < 0.85) {
+        const dodgeSign = normalizeAngle(escapeAngle - blockerAngle) >= 0 ? 1 : -1;
+        escapeAngle = normalizeAngle(blockerAngle + dodgeSign * (Math.PI * 0.65));
+      }
+    }
+    const escapeCloseCap = hasCloseVehicle(escapeAngle) && speedNow >= 1.3;
+    const escDiff = normalizeAngle(escapeAngle - angle);
     return {
-      controls: {
-        up: true,
-        down: false,
-        left: false,
-        right: false,
-        moveAngle: escapeAngle,
-      },
+      controls: escapeCloseCap
+        ? {
+            up: false,
+            down: speedNow > 1.5,
+            left: escDiff < -0.11,
+            right: escDiff > 0.11,
+          }
+        : {
+            up: true,
+            down: false,
+            left: false,
+            right: false,
+            moveAngle: escapeAngle,
+          },
       distance,
-      nextStuckTicks: nextStuckTicks >= 10 ? 0 : nextStuckTicks,
+      nextStuckTicks: nextStuckTicks >= 15 ? 0 : nextStuckTicks,
+      clearAhead: false,
+      inEscape: true,
     };
   }
 
@@ -124,19 +228,32 @@ export function computeSteeringControls(params: {
 
   let desiredAngle = Math.atan2(wy - vy, wx - vx);
 
-  // Smooth collision avoidance: if another forklift sits directly ahead within 2.8 tiles,
-  // steer around it perpendicular to our heading (preferring the clearer side).
-  if (obstacles && obstacles.length > 0) {
+  // Smooth collision + hazard avoidance: if another forklift or floor spill sits directly ahead,
+  // steer around it perpendicular to our heading (preferring the clearer side / highway center).
+  const avoidList: Array<{ x: number; y: number; range: number; latMax: number }> = [];
+  if (obstacles) {
+    for (const o of obstacles) avoidList.push({ x: o.x, y: o.y, range: 2.8, latMax: 1.35 });
+  }
+  if (hazards) {
+    for (const h of hazards) avoidList.push({ x: h.x + 0.5, y: h.y + 0.5, range: 2.4, latMax: 1.2 });
+  }
+  let dodged = false;
+  let boostBlockedByProximity = false;
+  if (avoidList.length > 0) {
     const ux = Math.cos(desiredAngle);
     const uy = Math.sin(desiredAngle);
     let closestAhead = Infinity;
     let closestLat = 0;
-    for (const o of obstacles) {
+    for (const o of avoidList) {
       const rx = o.x - vx;
       const ry = o.y - vy;
+      const d = Math.hypot(rx, ry);
       const fwd = rx * ux + ry * uy;
       const lat = -rx * uy + ry * ux;
-      if (fwd > 0.1 && fwd < 2.8 && Math.abs(lat) < 1.35) {
+      if (d < 2.2 || (fwd > -0.5 && fwd < 3.8 && Math.abs(lat) < 1.65)) {
+        boostBlockedByProximity = true;
+      }
+      if (fwd > 0.1 && fwd < o.range && Math.abs(lat) < o.latMax) {
         if (fwd < closestAhead) {
           closestAhead = fwd;
           closestLat = lat;
@@ -144,6 +261,7 @@ export function computeSteeringControls(params: {
       }
     }
     if (closestAhead < Infinity) {
+      dodged = true;
       // Prefer dodging toward the highway center when moving horizontally so we don't drift into a rack wall
       const nearestHwy = nearestHighwayY(vy, vy);
       let dodgeSign = closestLat >= 0 ? -1 : 1;
@@ -158,14 +276,36 @@ export function computeSteeringControls(params: {
 
   const diff = normalizeAngle(desiredAngle - angle);
 
+  const closeVehicleSpeedCap = hasCloseVehicle(desiredAngle) && speedNow >= 1.3;
   const left = diff < -0.11;
   const right = diff > 0.11;
-  const up = Math.abs(diff) < 1.15 || Math.abs(speedNow) < 0.15;
-  const down = Math.abs(diff) >= 1.85 && speedNow > 0.5;
+  const up = !closeVehicleSpeedCap && (Math.abs(diff) < 1.15 || Math.abs(speedNow) < 0.15);
+  const down =
+    (closeVehicleSpeedCap && speedNow > 1.5) || (Math.abs(diff) >= 1.85 && speedNow > 0.5);
+
+  const nearestHwy = nearestHighwayY(vy, vy);
+  const nearestAisle = nearestOpenAisleX(vx);
+  const onStraightHighway =
+    Math.abs(Math.sin(desiredAngle)) < 0.25 && Math.abs(vy - nearestHwy) <= 1.25;
+  const onStraightAisle =
+    Math.abs(Math.cos(desiredAngle)) < 0.25 && Math.abs(vx - nearestAisle) <= 0.45;
+  const clearAhead =
+    !dodged &&
+    !boostBlockedByProximity &&
+    !closeVehicleSpeedCap &&
+    nextStuckTicks === 0 &&
+    distance > 4.0 &&
+    Math.abs(diff) < 0.35 &&
+    speedNow > 1.5 &&
+    (onStraightHighway || onStraightAisle);
 
   return {
-    controls: { up, down, left, right, moveAngle: desiredAngle },
+    controls: closeVehicleSpeedCap
+      ? { up: false, down, left, right }
+      : { up, down, left, right, moveAngle: desiredAngle },
     distance,
     nextStuckTicks,
+    clearAhead,
+    inEscape: false,
   };
 }

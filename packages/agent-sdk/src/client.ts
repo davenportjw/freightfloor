@@ -9,6 +9,7 @@ import {
   type AgentLeaderboardResponse,
   type AgentRegisterRequest,
   type AgentRegisterResponse,
+  type EvictionReason,
   type JoinResponse,
   type Phase,
   type RunMode,
@@ -23,16 +24,29 @@ export interface VehicleObservation {
   angle: number;
   speedNow: number;
   battery: number;
+  humanCharging?: boolean;
   cargoCount: number;
   inRange: boolean;
   shipped: number;
   points: number;
+  runMode?: RunMode;
+  runStartedAt?: number | null;
+  runEndsAt?: number | null;
+  runPts?: number;
+  runDeliveries?: number;
+  runFinished?: boolean;
+  stunnedUntil?: number;
+  streak?: number;
+  bestStreak?: number;
   /** Order IDs currently offered in a fareOffer choice (only these may be passed to `chooseOrder`). */
   fareOfferOrderIds?: number[];
   guide?: {
     kind?: string;
     x?: number;
     y?: number;
+    inRange?: boolean;
+    stow?: boolean;
+    text?: string;
   };
 }
 
@@ -46,6 +60,10 @@ export interface OrderObservation {
   p0: boolean;
   zone?: string;
   bay?: string;
+  putawayX?: number;
+  putawayY?: number;
+  xdockBay?: string;
+  xdockDue?: number;
 }
 
 export interface NearbyVehicleObservation {
@@ -54,15 +72,60 @@ export interface NearbyVehicleObservation {
   y: number;
 }
 
+export interface HazardObservation {
+  id?: string | number;
+  x: number;
+  y: number;
+  until?: number;
+}
+
+export interface ChargerObservation {
+  x: number;
+  y: number;
+}
+
+export interface CardObservation {
+  id: string;
+  type?: string;
+  title?: string;
+  desc?: string;
+  pts?: number;
+  goal?: number;
+  progress?: number;
+  status?: string;
+}
+
+export interface RunEvictedSummary {
+  vid: string | number;
+  reason: EvictionReason;
+  pts: number;
+  shipped: number;
+  incidents: number;
+  bestStreak: number;
+  runMode: RunMode;
+}
+
 export interface FloorObservation {
   siteId: SiteId;
   tick: number;
   phase: Phase;
+  tier: number;
   self: VehicleObservation | null;
   /** Other vehicles on the floor (for collision avoidance and traffic awareness). */
   otherVehicles: NearbyVehicleObservation[];
   orders: OrderObservation[];
+  /** Active spills/hazards on the floor. */
+  hazards: HazardObservation[];
+  /** Charging station tile coordinates for the current warehouse tier. */
+  chargers: ChargerObservation[];
+  /** Card IDs currently offered to keep via `keepCards(...)`. */
   dealtCards: string[];
+  /** Full metadata for currently offered cards. */
+  offerCards: CardObservation[];
+  /** Currently active kept contract cards. */
+  activeCards: CardObservation[];
+  /** Populated once the server emits `runEvicted` (e.g. `run_complete` at Blitz end). */
+  evicted: RunEvictedSummary | null;
   stats: {
     shipped: number;
     backlog: number;
@@ -97,6 +160,8 @@ export interface AgentClientOptions {
   onMessage?: (msg: ServerMessage) => void;
   /** Optional hook for server error frames (`type: 'error'`). */
   onErrorFrame?: (err: { code: string; message: string }) => void;
+  /** Optional hook when the current run ends / is evicted (`type: 'runEvicted'`). */
+  onRunEvicted?: (evicted: RunEvictedSummary) => void;
   /** Optional hook when socket closes. */
   onClose?: (code: number, reason: string) => void;
 }
@@ -124,9 +189,27 @@ const BAY_COORDS: Record<string, { x: number; y: number }> = {
   E20: { x: 58, y: 95 },
 };
 
+function retBayCoords(siteId?: SiteId): { x: number; y: number } {
+  const base = siteId ? siteId.split('-')[0] : 'den';
+  return { x: base === 'slc' || base === 'phx' ? 17 : 11, y: 32 };
+}
+
+function chargersForTier(tier: number): ChargerObservation[] {
+  const out: ChargerObservation[] = [];
+  for (let i = 0; i < 10; i++) out.push({ x: 8 + i, y: 40 });
+  for (let i = 0; i < 10; i++) out.push({ x: 22 + i, y: 40 });
+  const clamped = Math.max(0, Math.min(6, Math.floor(tier)));
+  for (let j = 1; j <= clamped; j++) {
+    const y0 = 46 + 9 * (j - 1);
+    for (let i = 0; i < 8; i++) out.push({ x: 8 + i, y: y0 - 1 });
+  }
+  return out;
+}
+
 export function extractOrdersFromWire(
   rawOrders: unknown,
   baysById?: ReadonlyMap<string, { x: number; y: number }>,
+  siteId?: SiteId,
 ): OrderObservation[] {
   if (!Array.isArray(rawOrders)) return [];
   const out: OrderObservation[] = [];
@@ -137,6 +220,7 @@ export function extractOrdersFromWire(
     const id = (o.id ?? o.orderId) as string | number | undefined;
     if (id === undefined) continue;
     const slot = o.slot as { ax?: number; ay?: number; rx?: number; ry?: number; zone?: string } | undefined;
+    const putaway = o.putaway as { ax?: number; ay?: number; rx?: number; ry?: number } | undefined;
     const pickup = o.pickup as { x?: number; y?: number } | undefined;
     const drop = o.drop as { x?: number; y?: number } | undefined;
     const pickupX =
@@ -163,8 +247,25 @@ export function extractOrdersFromWire(
               : typeof pickup?.y === 'number'
                 ? pickup.y
                 : 20;
+    const putawayX =
+      typeof putaway?.ax === 'number'
+        ? putaway.ax
+        : typeof putaway?.rx === 'number'
+          ? putaway.rx
+          : undefined;
+    const putawayY =
+      typeof putaway?.ay === 'number'
+        ? putaway.ay
+        : typeof putaway?.ry === 'number'
+          ? putaway.ry
+          : undefined;
     const bayId = typeof o.bay === 'string' ? o.bay : undefined;
-    const bayCoords = bayId ? baysById?.get(bayId) ?? BAY_COORDS[bayId] : undefined;
+    const bayCoords =
+      bayId === 'RET'
+        ? baysById?.get('RET') ?? retBayCoords(siteId)
+        : bayId
+          ? baysById?.get(bayId) ?? BAY_COORDS[bayId]
+          : undefined;
     const dropX =
       typeof o.dx === 'number'
         ? o.dx
@@ -172,7 +273,7 @@ export function extractOrdersFromWire(
           ? o.dropX
           : typeof drop?.x === 'number'
             ? drop.x
-            : bayCoords?.x ?? 58;
+            : bayCoords?.x ?? putawayX ?? 58;
     const dropY =
       typeof o.dy === 'number'
         ? o.dy
@@ -180,9 +281,11 @@ export function extractOrdersFromWire(
           ? o.dropY
           : typeof drop?.y === 'number'
             ? drop.y
-            : bayCoords?.y ?? 24;
+            : bayCoords?.y ?? putawayY ?? 24;
     const value = typeof o.value === 'number' ? o.value : 50;
     const p0 = o.priority === 'P0' || o.p0 === true;
+    const xdockBay = typeof o.xdockBay === 'string' ? o.xdockBay : undefined;
+    const xdockDue = typeof o.xdockDue === 'number' ? o.xdockDue : undefined;
     out.push({
       id,
       pickupX,
@@ -193,6 +296,10 @@ export function extractOrdersFromWire(
       p0,
       ...(typeof slot?.zone === 'string' ? { zone: slot.zone } : {}),
       ...(bayId ? { bay: bayId } : {}),
+      ...(putawayX !== undefined ? { putawayX } : {}),
+      ...(putawayY !== undefined ? { putawayY } : {}),
+      ...(xdockBay ? { xdockBay } : {}),
+      ...(xdockDue !== undefined ? { xdockDue } : {}),
     });
   }
   return out;
@@ -257,13 +364,20 @@ export class FreightFloorAgentClient {
   private ws: WebSocket | null = null;
   private seq = 0;
   private joinInfo: JoinResponse | null = null;
+  private publicId: string | null = null;
   private vehicleId: string | null = null;
   private self: VehicleObservation | null = null;
   private otherVehicles = new Map<string, NearbyVehicleObservation>();
   private orders: OrderObservation[] = [];
+  private hazards: HazardObservation[] = [];
+  private chargers: ChargerObservation[] = chargersForTier(0);
   private baysById = new Map<string, { x: number; y: number }>();
   private dealtCards: string[] = [];
+  private offerCards: CardObservation[] = [];
+  private activeCards: CardObservation[] = [];
+  private evicted: RunEvictedSummary | null = null;
   private phase: Phase = 'running';
+  private tier = 0;
   private tick = 0;
   private shipped = 0;
   private backlog = 0;
@@ -284,10 +398,16 @@ export class FreightFloorAgentClient {
       siteId: this.joinInfo.siteId,
       tick: this.tick,
       phase: this.phase,
+      tier: this.tier,
       self: this.self ? { ...this.self, guide: this.self.guide ? { ...this.self.guide } : undefined } : null,
       otherVehicles: Array.from(this.otherVehicles.values()).map((v) => ({ ...v })),
       orders: this.orders.map((o) => ({ ...o })),
+      hazards: this.hazards.map((h) => ({ ...h })),
+      chargers: this.chargers.map((c) => ({ ...c })),
       dealtCards: [...this.dealtCards],
+      offerCards: this.offerCards.map((c) => ({ ...c })),
+      activeCards: this.activeCards.map((c) => ({ ...c })),
+      evicted: this.evicted ? { ...this.evicted } : null,
       stats: {
         shipped: this.shipped,
         backlog: this.backlog,
@@ -332,7 +452,9 @@ export class FreightFloorAgentClient {
         this.opts.onMessage?.(msg);
 
         if (msg.type === 'welcome') {
+          this.publicId = msg.you.clientId ?? this.joinInfo?.publicId ?? null;
           this.vehicleId = msg.you.vid ?? null;
+          this.evicted = null;
           if (msg.snapshot) {
             this.ingestSnapshot(msg.snapshot);
           }
@@ -357,6 +479,26 @@ export class FreightFloorAgentClient {
           this.ingestDelta(msg);
         } else if (msg.type === 'phase') {
           this.phase = msg.phase;
+        } else if (msg.type === 'runEvicted') {
+          const summary: RunEvictedSummary = {
+            vid: msg.vid,
+            reason: msg.reason,
+            pts: msg.pts,
+            shipped: msg.shipped,
+            incidents: msg.incidents,
+            bestStreak: msg.bestStreak,
+            runMode: msg.runMode,
+          };
+          this.evicted = summary;
+          if (this.self) {
+            this.self = {
+              ...this.self,
+              runFinished: true,
+              points: Math.max(this.self.points, msg.pts),
+              shipped: Math.max(this.self.shipped, msg.shipped),
+            };
+          }
+          this.opts.onRunEvicted?.(summary);
         } else if (msg.type === 'ack' && this.self) {
           if (typeof msg.x === 'number') this.self.x = msg.x;
           if (typeof msg.y === 'number') this.self.y = msg.y;
@@ -410,6 +552,12 @@ export class FreightFloorAgentClient {
 
   keepCards(ids: string[]): void {
     this.sendRaw({ type: 'keepCards', ids });
+    if (ids.length > 0) {
+      // Optimistically clear pending offer so a second decide() tick before the next
+      // full delta does not double-send keepCards and trigger `keep_cards_failed`.
+      this.dealtCards = [];
+      this.offerCards = [];
+    }
   }
 
   close(): void {
@@ -429,7 +577,14 @@ export class FreightFloorAgentClient {
       if (!item || typeof item !== 'object') continue;
       const b = item as Record<string, unknown>;
       const id = typeof b.id === 'string' ? b.id : typeof b.name === 'string' ? b.name : null;
-      const x = typeof b.ax === 'number' ? b.ax : typeof b.x === 'number' ? b.x : null;
+      const x =
+        typeof b.ax === 'number'
+          ? b.ax
+          : typeof b.dropX === 'number'
+            ? b.dropX
+            : typeof b.x === 'number'
+              ? b.x
+              : null;
       const y = typeof b.ay === 'number' ? b.ay : typeof b.y === 'number' ? b.y : null;
       if (id && x !== null && y !== null) {
         this.baysById.set(id, { x, y });
@@ -437,15 +592,117 @@ export class FreightFloorAgentClient {
     }
   }
 
+  private ingestHazards(rawHazards: unknown): void {
+    if (!Array.isArray(rawHazards)) return;
+    const out: HazardObservation[] = [];
+    for (const item of rawHazards) {
+      if (!item || typeof item !== 'object') continue;
+      const h = item as Record<string, unknown>;
+      if (typeof h.x !== 'number' || typeof h.y !== 'number') continue;
+      out.push({
+        ...(typeof h.id === 'string' || typeof h.id === 'number' ? { id: h.id } : {}),
+        x: h.x,
+        y: h.y,
+        ...(typeof h.until === 'number' ? { until: h.until } : {}),
+      });
+    }
+    this.hazards = out;
+  }
+
+  private toCardObservation(raw: unknown): CardObservation | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const c = raw as Record<string, unknown>;
+    if (typeof c.id !== 'string') return null;
+    return {
+      id: c.id,
+      ...(typeof c.type === 'string' ? { type: c.type } : {}),
+      ...(typeof c.title === 'string' ? { title: c.title } : {}),
+      ...(typeof c.desc === 'string' ? { desc: c.desc } : {}),
+      ...(typeof c.pts === 'number' ? { pts: c.pts } : {}),
+      ...(typeof c.goal === 'number' ? { goal: c.goal } : {}),
+      ...(typeof c.progress === 'number' ? { progress: c.progress } : {}),
+      ...(typeof c.status === 'string' ? { status: c.status } : {}),
+    };
+  }
+
+  private ingestHands(rawHands: unknown): void {
+    if (!rawHands || typeof rawHands !== 'object') return;
+    const handsMap = rawHands as Record<string, unknown>;
+    const preferredKeys = [this.publicId, this.joinInfo?.publicId, this.joinInfo?.clientId].filter(
+      (k): k is string => Boolean(k),
+    );
+    let rawHand: unknown;
+    for (const key of preferredKeys) {
+      if (key in handsMap) {
+        rawHand = handsMap[key];
+        break;
+      }
+    }
+    if (!rawHand) {
+      const entries = Object.values(handsMap).filter(
+        (h) => h && typeof h === 'object' && !(h as Record<string, unknown>).ai,
+      );
+      if (entries.length === 1) {
+        rawHand = entries[0];
+      }
+    }
+    if (!rawHand || typeof rawHand !== 'object') {
+      // Empty hands map `{}` means no pending offer for this player.
+      if (Object.keys(handsMap).length === 0) {
+        this.dealtCards = [];
+        this.offerCards = [];
+      }
+      return;
+    }
+    const hand = rawHand as { offer?: unknown; cards?: unknown };
+    const rawOfferList = Array.isArray(hand.offer) ? hand.offer : [];
+    const rawCardsList = Array.isArray(hand.cards) ? hand.cards : [];
+
+    // Sim stores dealt cards awaiting keepCards() under `hand.offer` (`Card[] | null`).
+    // Also fall back to `status === 'offer'` inside `hand.cards` for compatibility.
+    const offerParsed = (
+      rawOfferList.length > 0
+        ? rawOfferList
+        : rawCardsList.filter(
+            (c) => c && typeof c === 'object' && (c as Record<string, unknown>).status === 'offer',
+          )
+    )
+      .map((c) => this.toCardObservation(c))
+      .filter((c): c is CardObservation => c !== null);
+
+    const activeParsed = rawCardsList
+      .map((c) => this.toCardObservation(c))
+      .filter((c): c is CardObservation => c !== null && c.status !== 'offer');
+
+    this.offerCards = offerParsed;
+    this.dealtCards = offerParsed.map((c) => c.id);
+    this.activeCards = activeParsed;
+  }
+
   private ingestSnapshot(snapshot: unknown): void {
     if (!snapshot || typeof snapshot !== 'object') return;
     const snap = snapshot as Record<string, unknown>;
+    if (typeof snap.t === 'number') {
+      this.tick = snap.t;
+    }
     if (typeof snap.phase === 'string') {
       this.phase = snap.phase as Phase;
     }
+    if (typeof snap.tier === 'number' && snap.tier !== this.tier) {
+      this.tier = snap.tier;
+      this.chargers = chargersForTier(snap.tier);
+    }
+    const totals = snap.totals as { shipped?: unknown } | undefined;
+    if (typeof totals?.shipped === 'number') {
+      this.shipped = totals.shipped;
+    }
     this.ingestBays(snap.bays);
-    this.orders = extractOrdersFromWire(snap.orders, this.baysById);
+    this.ingestHazards(snap.spills ?? snap.hazards);
+    this.orders = extractOrdersFromWire(snap.orders, this.baysById, this.joinInfo?.siteId);
     this.backlog = this.orders.length;
+    if (snap.cards || snap.hands) {
+      this.ingestHands(snap.cards ?? snap.hands);
+    }
     if (Array.isArray(snap.vehicles)) {
       this.otherVehicles.clear();
       for (const raw of snap.vehicles) {
@@ -466,15 +723,31 @@ export class FreightFloorAgentClient {
 
   private ingestDelta(delta: Extract<ServerMessage, { type: 'delta' }>): void {
     this.tick = delta.t;
+    if (typeof delta.tier === 'number' && delta.tier !== this.tier) {
+      this.tier = delta.tier;
+      this.chargers = chargersForTier(delta.tier);
+    }
     if (delta.stats) {
-      if (typeof delta.stats.shipped === 'number') this.shipped = delta.stats.shipped;
-      if (typeof delta.stats.backlog === 'number') this.backlog = delta.stats.backlog;
+      const statsObj = delta.stats as Record<string, unknown>;
+      const totals = statsObj.totals as { shipped?: unknown } | undefined;
+      if (typeof totals?.shipped === 'number') {
+        this.shipped = totals.shipped;
+      } else if (typeof statsObj.shipped === 'number') {
+        this.shipped = statsObj.shipped;
+      }
+      if (typeof statsObj.backlog === 'number') {
+        this.backlog = statsObj.backlog;
+      }
     }
     if (delta.bays) {
       this.ingestBays(delta.bays);
     }
+    if (delta.hazards) {
+      this.ingestHazards(delta.hazards);
+    }
     if (delta.orders) {
-      this.orders = extractOrdersFromWire(delta.orders, this.baysById);
+      this.orders = extractOrdersFromWire(delta.orders, this.baysById, this.joinInfo?.siteId);
+      this.backlog = this.orders.length;
     }
     const seenOther = new Set<string>();
     for (const raw of delta.vehicles) {
@@ -492,12 +765,7 @@ export class FreightFloorAgentClient {
       if (!seenOther.has(id)) this.otherVehicles.delete(id);
     }
     if (delta.hands) {
-      const firstHand = Object.values(delta.hands)[0];
-      if (firstHand?.cards) {
-        this.dealtCards = firstHand.cards
-          .filter((c) => c.status === 'offer')
-          .map((c) => c.id);
-      }
+      this.ingestHands(delta.hands);
     }
   }
 
@@ -517,6 +785,8 @@ export class FreightFloorAgentClient {
     const angle = typeof rec.angle === 'number' ? rec.angle : this.self?.angle ?? 0;
     const speedNow = typeof rec.speedNow === 'number' ? rec.speedNow : this.self?.speedNow ?? 0;
     const battery = typeof rec.battery === 'number' ? rec.battery : this.self?.battery ?? 100;
+    const humanCharging =
+      typeof rec.humanCharging === 'boolean' ? rec.humanCharging : this.self?.humanCharging;
     const cargoCount =
       typeof rec.cargoCount === 'number'
         ? rec.cargoCount
@@ -527,6 +797,26 @@ export class FreightFloorAgentClient {
       typeof rec.inRange === 'boolean' ? rec.inRange : this.self?.inRange ?? false;
     const shipped = typeof rec.sShipped === 'number' ? rec.sShipped : this.self?.shipped ?? 0;
     const points = typeof rec.sPts === 'number' ? rec.sPts : this.self?.points ?? 0;
+    const runMode =
+      typeof rec.runMode === 'string' ? (rec.runMode as RunMode) : this.self?.runMode;
+    const runStartedAt =
+      rec.runStartedAt === null || typeof rec.runStartedAt === 'number'
+        ? (rec.runStartedAt as number | null)
+        : this.self?.runStartedAt;
+    const runEndsAt =
+      rec.runEndsAt === null || typeof rec.runEndsAt === 'number'
+        ? (rec.runEndsAt as number | null)
+        : this.self?.runEndsAt;
+    const runPts = typeof rec.runPts === 'number' ? rec.runPts : this.self?.runPts;
+    const runDeliveries =
+      typeof rec.runDeliveries === 'number' ? rec.runDeliveries : this.self?.runDeliveries;
+    const runFinished =
+      typeof rec.runFinished === 'boolean' ? rec.runFinished : this.self?.runFinished;
+    const stunnedUntil =
+      typeof rec.stunnedUntil === 'number' ? rec.stunnedUntil : this.self?.stunnedUntil;
+    const streak = typeof rec.streak === 'number' ? rec.streak : this.self?.streak;
+    const bestStreak =
+      typeof rec.bestStreak === 'number' ? rec.bestStreak : this.self?.bestStreak;
     const prevCargoCount = this.self?.cargoCount ?? 0;
     const guide =
       rec.guide && typeof rec.guide === 'object'
@@ -552,10 +842,20 @@ export class FreightFloorAgentClient {
       angle,
       speedNow,
       battery,
+      ...(humanCharging !== undefined ? { humanCharging } : {}),
       cargoCount,
       inRange,
       shipped,
       points,
+      ...(runMode !== undefined ? { runMode } : {}),
+      ...(runStartedAt !== undefined ? { runStartedAt } : {}),
+      ...(runEndsAt !== undefined ? { runEndsAt } : {}),
+      ...(runPts !== undefined ? { runPts } : {}),
+      ...(runDeliveries !== undefined ? { runDeliveries } : {}),
+      ...(runFinished !== undefined ? { runFinished } : {}),
+      ...(stunnedUntil !== undefined ? { stunnedUntil } : {}),
+      ...(streak !== undefined ? { streak } : {}),
+      ...(bestStreak !== undefined ? { bestStreak } : {}),
       ...(fareOfferOrderIds && fareOfferOrderIds.length > 0 ? { fareOfferOrderIds } : {}),
       guide,
     };

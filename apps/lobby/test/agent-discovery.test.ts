@@ -74,6 +74,9 @@ describe('@warehouse/lobby: agent discovery', () => {
     expect(spec.statusCode).toBe(200);
     const doc = JSON.parse(spec.body);
     expect(doc.openapi).toBe('3.1.0');
+    expect(doc.components?.securitySchemes?.agentKey?.scheme).toBe('bearer');
+    expect(doc.paths['/api/agents/register']?.post?.requestBody).toBeDefined();
+    expect(doc.paths['/api/agents/join']?.post?.requestBody).toBeDefined();
     expect(Object.keys(doc.paths)).toEqual([
       '/api/network',
       '/api/daily',
@@ -95,6 +98,8 @@ describe('@warehouse/lobby: agent discovery', () => {
     const md = await app.inject({ method: 'GET', url: new URL(skill.url).pathname, headers });
     expect(md.statusCode).toBe(200);
     expect(md.headers['content-type']).toContain('text/markdown');
+    expect(md.body).toContain('`den-1`');
+    expect(md.body).not.toContain('site-den-1');
     expect(skill.digest).toBe(`sha256:${createHash('sha256').update(md.body, 'utf8').digest('hex')}`);
   });
 

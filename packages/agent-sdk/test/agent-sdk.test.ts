@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import type { FastifyInstance } from 'fastify';
-import { signTicket } from '@warehouse/protocol';
+import { signTicket, type SiteId } from '@warehouse/protocol';
+import { buildMap } from '@warehouse/sim';
 import { buildLobbyServer, InMemoryLobbyStore } from '@warehouse/lobby';
 import { createSiteServer, InMemoryPersistenceStore, type SiteServerInstance } from '@warehouse/site';
 import {
+  computeSteeringControls,
+  extractOrdersFromWire,
   FreightFloorAgentClient,
   PilotLoop,
   registerAgent,
@@ -200,5 +203,359 @@ describe('@warehouse/agent-sdk: E2E BYO external agent', () => {
 
     humanWs.close();
     client.close();
+  });
+
+  it('decodes dealt Blitz cards from hand.offer, keeps them, exposes stats/chargers/hazards, receives light-delta telemetry, and handles runEvicted', async () => {
+    const persistence = new InMemoryPersistenceStore();
+    const site = await createSiteServer({
+      siteId: 'den-1',
+      ticketSecret: TEST_SECRET,
+      persistence,
+      enableIntervals: false,
+      restoreFromPersistence: false,
+      subscribeTransfers: false,
+      requireProxyAuth: false,
+    });
+    sites.push(site);
+    const siteAddr = await site.app.listen({ port: 0, host: '127.0.0.1' });
+    const siteWsUrl = siteAddr.replace(/^http/, 'ws') + '/ws';
+
+    const now = Date.now();
+    const lobbyStore = new InMemoryLobbyStore([
+      {
+        id: 'den-1',
+        state: 'live',
+        phase: 'running',
+        drivers: 0,
+        spectators: 0,
+        tier: 0,
+        shipped: 42,
+        maxDrivers: 32,
+        wsUrl: siteWsUrl,
+        updatedAt: now,
+      },
+    ]);
+    const lobby = await buildLobbyServer({
+      store: lobbyStore,
+      ticketSecret: TEST_SECRET,
+      gaMeasurementId: null,
+    });
+    lobbies.push(lobby);
+    const lobbyAddress = await lobby.listen({ port: 0, host: '127.0.0.1' });
+
+    const reg = await registerAgent(lobbyAddress, { name: 'CardPilot', model: 'test-model' });
+    const evictedEvents: Array<{ reason: string; pts: number; shipped: number }> = [];
+    let deltaWaiter: (() => void) | null = null;
+    const waitForNextDelta = () =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          deltaWaiter = null;
+          reject(new Error('Timed out waiting for delta'));
+        }, 2_000);
+        deltaWaiter = () => {
+          clearTimeout(timer);
+          deltaWaiter = null;
+          resolve();
+        };
+      });
+
+    const client = new FreightFloorAgentClient({
+      lobbyUrl: lobbyAddress,
+      apiKey: reg.apiKey,
+      prefer: 'den-1',
+      model: 'test-model',
+      wsUrlOverride: siteWsUrl,
+      onMessage: (msg) => {
+        if (msg.type === 'delta') deltaWaiter?.();
+      },
+      onRunEvicted: (summary) => evictedEvents.push(summary),
+    });
+
+    await client.connect();
+    const welcomeObs = client.getObservation()!;
+    // Welcome snapshot immediately exposes dealt Blitz offer cards and chargers
+    expect(welcomeObs.dealtCards.length).toBeGreaterThan(0);
+    expect(welcomeObs.offerCards.length).toBe(welcomeObs.dealtCards.length);
+    expect(welcomeObs.chargers.length).toBeGreaterThanOrEqual(20);
+    expect(welcomeObs.self?.runMode).toBe('blitz');
+
+    // Keep dealt cards via client: optimistically clears dealtCards immediately (preventing double keepCards)
+    // and updates activeCards on the next full delta
+    const offerIds = welcomeObs.dealtCards.slice(0, 3);
+    client.keepCards(offerIds);
+    expect(client.getObservation()!.dealtCards).toEqual([]);
+    expect(client.getObservation()!.offerCards).toEqual([]);
+    // Advance ticks until full delta reflects kept cards
+    for (let i = 0; i < 12; i++) {
+      const next = waitForNextDelta();
+      await site.stepTick(Date.now());
+      await next;
+      if (client.getObservation()!.activeCards.length > 0) break;
+    }
+    const afterKeep = client.getObservation()!;
+    expect(afterKeep.dealtCards).toEqual([]);
+    expect(afterKeep.activeCards.length).toBeGreaterThan(0);
+
+    // Light delta still preserves external agent battery, guide, and runMode
+    const v = site.world.vehicles.find((x) => x.ownerClientId === reg.agentId)!;
+    v.battery = 54.3;
+    const nextLight = waitForNextDelta();
+    await site.stepTick(Date.now());
+    await nextLight;
+    const afterLightDelta = client.getObservation()!;
+    expect(afterLightDelta.self?.battery).toBeCloseTo(54.3, 0);
+    expect(afterLightDelta.self?.runMode).toBe('blitz');
+
+    // Verify runEvicted updates observation and invokes onRunEvicted
+    const evictedDone = new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        if (evictedEvents.length > 0) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 10);
+    });
+    site.broadcast({
+      type: 'runEvicted',
+      vid: v.id,
+      reason: 'run_complete',
+      pts: 75,
+      shipped: 5,
+      incidents: 0,
+      bestStreak: 3,
+      runMode: 'blitz',
+    });
+    await evictedDone;
+    expect(evictedEvents[0]).toMatchObject({ reason: 'run_complete', pts: 75, shipped: 5 });
+    expect(client.getObservation()?.evicted?.reason).toBe('run_complete');
+    expect(client.getObservation()?.self?.runFinished).toBe(true);
+
+    // Verify site records recentExternalDisconnects array entry on clean socket close
+    client.close();
+    await new Promise((r) => setTimeout(r, 80));
+    await site.flushHeartbeat(Date.now());
+    const hbs = await persistence.getHeartbeats();
+    expect(hbs[0]?.externalAgentClientIds).not.toContain(reg.agentId);
+    const disconnectEntry = hbs[0]?.recentExternalDisconnects?.find((d) => d.id === reg.agentId);
+    expect(typeof disconnectEntry?.at).toBe('number');
+  });
+
+  it('extracts RET bay and putaway coords, matches buildMap() layout, gates boost safely, and reverses out when boxed in', () => {
+    // Parity check: RET bay coords match sim buildMap() across all 4 regional sites
+    for (const siteId of ['den-1', 'slc-2', 'phx-3', 'abq-4'] as SiteId[]) {
+      const map = buildMap(0, siteId);
+      const simRet = map.bays.find((b) => b.id === 'RET')!;
+      const [parsed] = extractOrdersFromWire(
+        [{ id: 101, state: 'open', slot: { ax: 2, ay: 34, zone: 'A' }, bay: 'RET', value: 15, p0: false }],
+        undefined,
+        siteId,
+      );
+      expect(parsed.dropX).toBe(simRet.dropX);
+      expect(parsed.dropY).toBe(simRet.y);
+    }
+
+    const orders = extractOrdersFromWire(
+      [
+        {
+          id: 102,
+          state: 'open',
+          slot: { ax: 2, ay: 10, zone: 'A' },
+          putaway: { ax: 34, ay: 35 },
+          xdockBay: 'E3',
+          xdockDue: 5900,
+          value: 12,
+          p0: false,
+        },
+      ],
+      undefined,
+      'slc-2',
+    );
+    expect(orders[0]).toMatchObject({ id: 102, dropX: 34, dropY: 35, putawayX: 34, putawayY: 35, xdockBay: 'E3' });
+
+    // Charger arrival uses tighter arrivalRadius so forklift actually drives onto the charger tile
+    const nearChargerDefault = computeSteeringControls({
+      vx: 12.5,
+      vy: 39.5,
+      angle: Math.PI / 2,
+      speedNow: 2,
+      targetX: 12,
+      targetY: 40,
+      stuckTicks: 0,
+    });
+    expect(nearChargerDefault.controls.up).toBe(false);
+
+    const nearChargerTight = computeSteeringControls({
+      vx: 12.5,
+      vy: 39.5,
+      angle: Math.PI / 2,
+      speedNow: 2,
+      targetX: 12,
+      targetY: 40,
+      stuckTicks: 0,
+      arrivalRadius: 0.4,
+    });
+    expect(nearChargerTight.controls.up).toBe(true);
+
+    // Boost safety: clear aligned straight highway leg allows boost, but adjacent/ahead obstacle or standstill forbids it
+    const clearHighway = computeSteeringControls({
+      vx: 15,
+      vy: 12,
+      angle: 0,
+      speedNow: 4,
+      targetX: 40,
+      targetY: 12,
+      stuckTicks: 0,
+    });
+    expect(clearHighway.clearAhead).toBe(true);
+
+    const adjacentObstacle = computeSteeringControls({
+      vx: 15,
+      vy: 12,
+      angle: 0,
+      speedNow: 4,
+      targetX: 40,
+      targetY: 12,
+      stuckTicks: 0,
+      obstacles: [{ x: 15.8, y: 13.1 }],
+    });
+    expect(adjacentObstacle.clearAhead).toBe(false);
+
+    const standstill = computeSteeringControls({
+      vx: 15,
+      vy: 12,
+      angle: 0,
+      speedNow: 0,
+      targetX: 40,
+      targetY: 12,
+      stuckTicks: 0,
+    });
+    expect(standstill.clearAhead).toBe(false);
+
+    // PilotLoop sends boost: false when an adjacent stationary obstacle is present even if decide() requests boost: true
+    const sentInputs: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      isConnected: true,
+      getObservation: () => ({
+        siteId: 'den-1' as SiteId,
+        tick: 10,
+        phase: 'running' as const,
+        tier: 0,
+        self: {
+          id: 'DRV-01',
+          x: 50,
+          y: 30,
+          angle: 0,
+          speedNow: 3.5,
+          battery: 90,
+          cargoCount: 1,
+          inRange: false,
+          shipped: 0,
+          points: 0,
+        },
+        otherVehicles: [{ id: 'TU-18', x: 50.9, y: 30.8 }],
+        orders: [],
+        hazards: [],
+        chargers: [],
+        dealtCards: [],
+        offerCards: [],
+        activeCards: [],
+        evicted: null,
+        stats: { shipped: 0, backlog: 0 },
+      }),
+      sendInput: (cmd: Record<string, unknown>) => sentInputs.push(cmd),
+      interact: () => {},
+      keepCards: () => {},
+      chooseOrder: () => {},
+    };
+    const pilot = new PilotLoop(fakeClient as unknown as FreightFloorAgentClient, {
+      decide: () => ({ action: 'driveTo', x: 58, y: 30, boost: true }),
+      decisionIntervalMs: 200,
+      steeringIntervalMs: 50,
+    });
+    // Trigger one decision + steerStep directly via start/stop
+    pilot.start();
+    // Run synchronously via private steerStep after initial decision resolves
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        pilot.stop();
+        expect(sentInputs.length).toBeGreaterThan(0);
+        expect(sentInputs.every((inp) => inp.boost === false)).toBe(true);
+
+        // Stuck-escape reverses without moveAngle when boxed in at a charger
+        const reverseEscape = computeSteeringControls({
+          vx: 31.5,
+          vy: 40.5,
+          angle: -Math.PI / 2,
+          speedNow: 0,
+          targetX: 20,
+          targetY: 20,
+          stuckTicks: 4,
+          obstacles: [{ x: 31.5, y: 39.2 }],
+        });
+        expect(reverseEscape.inEscape).toBe(true);
+        expect(reverseEscape.clearAhead).toBe(false);
+        expect(reverseEscape.controls.down).toBe(true);
+        expect(reverseEscape.controls.up).toBe(false);
+        expect(reverseEscape.controls.moveAngle).toBeUndefined();
+
+        // Close-contact speed cap (finding 2b): obstacle 0.9 tiles ahead at speedNow 1.4 releases `up` and omits `moveAngle`
+        const closeSlowCap = computeSteeringControls({
+          vx: 20,
+          vy: 12,
+          angle: 0,
+          speedNow: 1.4,
+          targetX: 35,
+          targetY: 12,
+          stuckTicks: 0,
+          obstacles: [{ x: 20.9, y: 12 }],
+        });
+        expect(closeSlowCap.controls.up).toBe(false);
+        expect(closeSlowCap.controls.moveAngle).toBeUndefined();
+        expect(closeSlowCap.clearAhead).toBe(false);
+
+        // Phase-2 escape also caps speed (omits moveAngle) when a close vehicle is within 1.85 tiles
+        const phase2CloseCap = computeSteeringControls({
+          vx: 20,
+          vy: 12,
+          angle: 0,
+          speedNow: 1.4,
+          targetX: 35,
+          targetY: 12,
+          stuckTicks: 10,
+          obstacles: [{ x: 20.8, y: 12.1 }],
+        });
+        expect(phase2CloseCap.controls.up).toBe(false);
+        expect(phase2CloseCap.controls.moveAngle).toBeUndefined();
+
+        // Stunned state pauses stuckTicks and sends neutral input
+        const whileStunned = computeSteeringControls({
+          vx: 20,
+          vy: 12,
+          angle: 0,
+          speedNow: 0,
+          targetX: 35,
+          targetY: 12,
+          stuckTicks: 5,
+          stunned: true,
+        });
+        expect(whileStunned.nextStuckTicks).toBe(0);
+        expect(whileStunned.controls.up).toBe(false);
+
+        // Hazard directly ahead deflects steering heading and blocks boost
+        const withHazard = computeSteeringControls({
+          vx: 20,
+          vy: 12,
+          angle: 0,
+          speedNow: 4,
+          targetX: 35,
+          targetY: 12,
+          stuckTicks: 0,
+          hazards: [{ x: 21, y: 11.5 }],
+        });
+        expect(withHazard.clearAhead).toBe(false);
+        expect(Math.abs((withHazard.controls.moveAngle ?? 0) - (clearHighway.controls.moveAngle ?? 0))).toBeGreaterThan(0.2);
+        resolve();
+      }, 120);
+    });
   });
 });

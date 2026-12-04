@@ -5,10 +5,14 @@ export {
   joinAgent,
   registerAgent,
   type AgentClientOptions,
+  type CardObservation,
+  type ChargerObservation,
   type FloorObservation,
+  type HazardObservation,
   type InputCommand,
   type NearbyVehicleObservation,
   type OrderObservation,
+  type RunEvictedSummary,
   type VehicleObservation,
 } from './client.js';
 export {

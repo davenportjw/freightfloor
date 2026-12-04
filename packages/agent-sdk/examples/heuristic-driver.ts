@@ -22,14 +22,19 @@ function decideGreedy(obs: FloorObservation): AgentDecision {
     return { action: 'keepCards', cardIds: obs.dealtCards.slice(0, 3), reason: 'keep dealt cards' };
   }
 
-  // If carrying cargo and server gave a drop guide, deliver it immediately.
+  // Recharge before battery runs dry (or finish charging once parked on a charger).
+  if ((self.humanCharging && self.battery < 85) || (self.cargoCount === 0 && self.battery < 22)) {
+    return { action: 'charge', reason: `recharge (${Math.round(self.battery)}%)` };
+  }
+
+  // If carrying cargo and server gave a drop/stow guide, deliver it immediately.
   if (self.cargoCount > 0 && self.guide?.kind === 'drop' && self.guide.x !== undefined && self.guide.y !== undefined) {
     return {
       action: 'driveTo',
       x: self.guide.x,
       y: self.guide.y,
-      boost: true,
-      reason: 'deliver carried pallet',
+      boost: self.battery > 30,
+      reason: self.guide.stow ? 'stow carried pallet' : 'deliver carried pallet',
     };
   }
 
@@ -72,16 +77,24 @@ async function main(): Promise<void> {
     console.log(`Registered agent "${reg.name}" (${reg.publicId}). Save AGENT_API_KEY=${apiKey}`);
   }
 
+  let pilot: PilotLoop | null = null;
   const client = new FreightFloorAgentClient({
     lobbyUrl,
     apiKey,
     model: 'heuristic-greedy-v1',
     onErrorFrame: (e) => console.error(`[site error] ${e.code}: ${e.message}`),
+    onRunEvicted: (summary) => {
+      console.log(
+        `Run ended (${summary.reason}): ${summary.pts} pts, ${summary.shipped} deliveries, best streak ${summary.bestStreak}`,
+      );
+      pilot?.stop();
+      client.close();
+    },
   });
   const joined = await client.connect();
   console.log(`Connected to ${joined.siteId} as ${joined.name}`);
 
-  const pilot = new PilotLoop(client, {
+  pilot = new PilotLoop(client, {
     decide: decideGreedy,
     decisionIntervalMs: 500,
     steeringIntervalMs: 100,
@@ -89,7 +102,7 @@ async function main(): Promise<void> {
   pilot.start();
 
   process.on('SIGINT', () => {
-    pilot.stop();
+    pilot?.stop();
     client.close();
     process.exit(0);
   });

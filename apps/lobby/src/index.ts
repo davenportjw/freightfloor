@@ -179,6 +179,8 @@ export interface StoredSiteDoc {
   driverClientIds?: string[];
   /** Connected BYO external agent clientIds reported by the site heartbeat. */
   externalAgentClientIds?: string[];
+  /** Recent BYO external agent clean disconnects/evictions, pruned after 60s on the shard. */
+  recentExternalDisconnects?: Array<{ id: string; at: number }>;
   /**
    * clientIds the site heartbeat itself reports as connected drivers (excludes this instance's
    * pending assignments). A `claimed` seat hold for a clientId listed here is released at once:
@@ -631,14 +633,36 @@ export class FirestoreLobbyStore implements LobbyStore {
           )
         : [];
 
+      const recentExternalDisconnects: Array<{ id: string; at: number }> = [];
+      const recentDisconnectById = new Map<string, number>();
+      if (Array.isArray(data.recentExternalDisconnects)) {
+        for (const item of data.recentExternalDisconnects as unknown[]) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.id === 'string' && rec.id.length > 0 && typeof rec.at === 'number' && Number.isFinite(rec.at)) {
+            recentExternalDisconnects.push({ id: rec.id, at: rec.at });
+            recentDisconnectById.set(rec.id, Math.max(recentDisconnectById.get(rec.id) ?? 0, rec.at));
+          }
+        }
+      } else if (data.recentExternalDisconnects && typeof data.recentExternalDisconnects === 'object') {
+        for (const [cid, ts] of Object.entries(data.recentExternalDisconnects as Record<string, unknown>)) {
+          if (typeof ts === 'number' && Number.isFinite(ts)) {
+            recentExternalDisconnects.push({ id: cid, at: ts });
+            recentDisconnectById.set(cid, ts);
+          }
+        }
+      }
+
       const pendingMap = this.pendingDrivers.get(id);
       if (pendingMap) {
         for (const cid of driverClientIds) {
           pendingMap.delete(cid);
         }
         for (const [cid, assignedAt] of pendingMap.entries()) {
+          const disconnectedAt = recentDisconnectById.get(cid);
           if (
             nowMs - assignedAt > 45_000 ||
+            (disconnectedAt !== undefined && disconnectedAt >= assignedAt) ||
             (hasDriverClientIds && updatedAt > assignedAt + 2_000)
           ) {
             pendingMap.delete(cid);
@@ -681,6 +705,9 @@ export class FirestoreLobbyStore implements LobbyStore {
         drivers,
         driverClientIds: countedDriverIds,
         externalAgentClientIds,
+        ...(recentExternalDisconnects.length > 0
+          ? { recentExternalDisconnects }
+          : {}),
         connectedDriverClientIds: driverClientIds,
         spectators: typeof data.spectators === 'number' ? data.spectators : 0,
         tier: typeof data.tier === 'number' ? data.tier : 0,

@@ -595,14 +595,14 @@ export type VehicleDetail = Pick<
   | 'runFinished'
 >;
 
-export function vehicleDetail(v: Vehicle): VehicleDetail {
+export function vehicleDetail(v: Vehicle, includeExternalRunTelemetry = false): VehicleDetail {
   const path: number[] = [];
   const n = Math.min(MAX_PATH_WAYPOINTS, v.path.length);
   for (let i = 0; i < n; i++) {
     path.push(Math.round(v.path[i].x), Math.round(v.path[i].y));
   }
   const t = v.tactics;
-  const includeRunTelemetry = v.human && !v.isBot;
+  const includeRunTelemetry = v.human && (!v.isBot || includeExternalRunTelemetry);
   const out: VehicleDetail = {
     incidents: v.incidents,
     nearMisses: v.nearMisses,
@@ -896,6 +896,7 @@ export async function createSiteServer(
     perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
   });
   const clients = new Set<ConnectedClient>();
+  const recentExternalDisconnects = new Map<string, number>();
   const pendingEvents: SimEvent[] = [];
   const relocationCooldownUntil = new Map<string, number>();
   const persistedFinishedRuns = new Set<string>();
@@ -1190,9 +1191,18 @@ export async function createSiteServer(
     const pendingByAgent = new Set(
       world.pendingDecisions.map((r) => r.agentId),
     );
+    const externalAgentOwners = new Set<string>();
+    for (const c of clients) {
+      if (c.authenticated && c.externalAgent && c.clientId) {
+        externalAgentOwners.add(c.clientId);
+      }
+    }
     const vehicles: QuantisedVehicleDelta[] = world.vehicles.map((v) => {
+      const isExternalAgentVehicle = Boolean(
+        v.ownerClientId && externalAgentOwners.has(v.ownerClientId),
+      );
       if (!includeFullState) {
-        if (!v.human || v.isBot) {
+        if (!v.human || (v.isBot && !isExternalAgentVehicle)) {
           return {
             id: v.id,
             qx: quantiseCoord(v.px),
@@ -1252,12 +1262,6 @@ export async function createSiteServer(
         };
       }
 
-      const isExternalAgentVehicle = Boolean(
-        v.ownerClientId &&
-          Array.from(clients).some(
-            (c) => c.authenticated && c.externalAgent && c.clientId === v.ownerClientId,
-          ),
-      );
       const needGuide = v.human && (!v.isBot || isExternalAgentVehicle || clients.size <= 8);
       const g = needGuide ? guide(world, v) : null;
       const inRange = g
@@ -1319,7 +1323,7 @@ export async function createSiteServer(
               ...guideExtras(g),
             }
           : null,
-        ...vehicleDetail(v),
+        ...vehicleDetail(v, isExternalAgentVehicle),
       };
     });
 
@@ -1642,6 +1646,15 @@ export async function createSiteServer(
           .map((c) => c.clientId),
       ),
     );
+    const activeExtSet = new Set(externalAgentClientIds);
+    const recentDisconnectsList: Array<{ id: string; at: number }> = [];
+    for (const [cid, ts] of recentExternalDisconnects.entries()) {
+      if (nowMs - ts > 60_000 || activeExtSet.has(cid)) {
+        recentExternalDisconnects.delete(cid);
+      } else {
+        recentDisconnectsList.push({ id: cid, at: ts });
+      }
+    }
     const region =
       siteId === 'den-1'
         ? 'us-central1'
@@ -1668,6 +1681,7 @@ export async function createSiteServer(
       tier: world.tier,
       driverClientIds,
       externalAgentClientIds,
+      recentExternalDisconnects: recentDisconnectsList,
       brainHealth: brainScheduler.getBrainHealth(nowMs),
       updatedAt: nowMs,
     });
@@ -1858,6 +1872,9 @@ export async function createSiteServer(
 
     for (const c of clients) {
       if (!c.authenticated || c.clientId !== clientId) continue;
+      if (c.externalAgent) {
+        recentExternalDisconnects.set(clientId, nowMs);
+      }
       c.vid = null;
       c.role = 'spectator';
       c.evictedReason = reason;
@@ -2377,6 +2394,9 @@ export async function createSiteServer(
     conn.name = nameCheck.name;
     conn.isBot = payload.isBot;
     conn.externalAgent = Boolean(payload.externalAgent);
+    if (conn.externalAgent) {
+      recentExternalDisconnects.delete(conn.clientId);
+    }
     conn.agentModel = payload.agentModel;
     conn.ticketRole = payload.role === 'spectator' ? 'spectator' : 'driver';
     conn.ticketJti = payload.jti ?? null;
@@ -3553,6 +3573,9 @@ export async function createSiteServer(
             );
           }
           removePlayerVehicle(world, conn.clientId);
+          if (conn.externalAgent) {
+            recentExternalDisconnects.set(conn.clientId, Date.now());
+          }
         }
         broadcast(buildPresenceMessage());
         scheduleHeartbeatFlush();

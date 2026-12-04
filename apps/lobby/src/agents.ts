@@ -109,10 +109,27 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const site = byId.get(siteId);
       const liveIds = new Set([
         ...(site?.externalAgentClientIds ?? []),
-        ...(site?.driverClientIds ?? []),
+        ...(site?.connectedDriverClientIds ?? site?.driverClientIds ?? []),
       ]);
+      const disconnectAtById = new Map<string, number>();
+      for (const rec of site?.recentExternalDisconnects ?? []) {
+        disconnectAtById.set(rec.id, Math.max(disconnectAtById.get(rec.id) ?? 0, rec.at));
+      }
       for (const [agentId, heldAt] of map.entries()) {
-        if (liveIds.has(agentId) || nowMs - heldAt > SEAT_HOLD_MS) {
+        const disconnectedAt = disconnectAtById.get(agentId);
+        const confirmedDisconnected =
+          disconnectedAt !== undefined && disconnectedAt >= heldAt && !liveIds.has(agentId);
+        const heartbeatPastGrace =
+          site !== undefined &&
+          Array.isArray(site.externalAgentClientIds) &&
+          site.updatedAt > heldAt + 2_000 &&
+          !liveIds.has(agentId);
+        if (
+          liveIds.has(agentId) ||
+          confirmedDisconnected ||
+          heartbeatPastGrace ||
+          nowMs - heldAt > SEAT_HOLD_MS
+        ) {
           map.delete(agentId);
         }
       }
@@ -137,8 +154,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     for (const s of sites) {
       if (!isFreshSite(s, nowMs)) continue;
       if (s.externalAgentClientIds?.includes(agentId)) return true;
-      if (s.connectedDriverClientIds?.includes(agentId)) return true;
-      if (s.driverClientIds?.includes(agentId)) return true;
+      const connectedDrivers = s.connectedDriverClientIds ?? s.driverClientIds;
+      if (connectedDrivers?.includes(agentId)) return true;
     }
     return false;
   };

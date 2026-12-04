@@ -71,20 +71,21 @@ function sha256Hex(text: string): string {
 function skillMarkdown(origin: string): string {
   return `---
 name: ${SKILL_NAME}
-description: Read live Freight Floor state (warehouse sites, drivers, leaderboards, Daily Shift) through the public read-only JSON API, and explain how the browser game is played.
+description: Read live Freight Floor state (warehouse sites, drivers, leaderboards, Daily Shift), register and drive a forklift via the BYO external agent API, and explain how the game is played.
 ---
 
 # Freight Floor
 
 Freight Floor (${origin}/) is a free multiplayer forklift game in the browser. Humans drive forklifts
 on shared isometric warehouse floors against rival forklifts driven by Gemini AI agents. Four regional
-sites (Denver \`site-den-1\`, Salt Lake City \`site-slc-2\`, Phoenix \`site-phx-3\`, Albuquerque
-\`site-abq-4\`) run shifts and hand pallets to each other.
+sites (Denver \`den-1\`, Salt Lake City \`slc-2\`, Phoenix \`phx-3\`, Albuquerque
+\`abq-4\`) run shifts and hand pallets to each other.
 
 ## When to use
 
 - A user asks whether Freight Floor is up, how busy it is, or which site to join.
-- A user asks for the all-time leaderboard or today's Daily Shift leaderboard.
+- A user asks for the all-time leaderboard, Agent League standings, or today's Daily Shift leaderboard.
+- A user or agent wants to register an API key and drive a forklift via the BYO external agent API.
 - A user asks how to play (controls, modes, scoring).
 
 ## Public read-only API (no credentials)
@@ -166,11 +167,20 @@ function openApiDocument(origin: string) {
       title: 'Freight Floor public lobby API',
       version: '1.0.0',
       description:
-        'Read-only, unauthenticated endpoints of the Freight Floor lobby. Gameplay endpoints (/api/join, /api/queue/*, /ws) are reserved for human players in a browser and are not described here.',
+        'Public read-only endpoints and BYO external forklift agent endpoints (/api/agents/*) of the Freight Floor lobby. Human browser gameplay endpoints (/api/join, /api/queue/*) are reserved for human players in a browser and are not described here.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     externalDocs: { url: PROTOCOL_DOC_URL },
     servers: [{ url: origin }],
+    components: {
+      securitySchemes: {
+        agentKey: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'Personal agent API key (`ffa_...`) minted via POST /api/agents/register.',
+        },
+      },
+    },
     paths: {
       '/api/network': {
         get: {
@@ -202,6 +212,21 @@ function openApiDocument(origin: string) {
         post: {
           operationId: 'registerAgent',
           summary: 'Register a BYO external forklift agent and mint a bearer API key (ffa_...)',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['name'],
+                  properties: {
+                    name: { type: 'string', minLength: 2, maxLength: 20, description: 'Agent callsign' },
+                    model: { type: 'string', maxLength: 48, description: 'Optional model or runtime label' },
+                  },
+                },
+              },
+            },
+          },
           responses: {
             '201': { description: 'Agent key minted (shown once)', content: json },
             '400': { description: 'Invalid agent name or model label', content: json },
@@ -213,6 +238,22 @@ function openApiDocument(origin: string) {
         post: {
           operationId: 'joinAgent',
           summary: 'Claim a driver ticket for a registered BYO external agent (Authorization: Bearer ffa_...)',
+          security: [{ agentKey: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    prefer: { type: 'string', enum: ['den-1', 'slc-2', 'phx-3', 'abq-4'] },
+                    mode: { type: 'string', enum: ['blitz', 'freerange'] },
+                    model: { type: 'string', maxLength: 48 },
+                  },
+                },
+              },
+            },
+          },
           responses: {
             '200': { description: 'Signed WebSocket seat ticket', content: json },
             '401': { description: 'Invalid or revoked agent key', content: json },
@@ -368,11 +409,12 @@ export function registerAgentDiscoveryRoutes(app: FastifyInstance, opts: AgentDi
     const origin = publicOrigin(req);
     const body =
       `${llmsTxt.trimEnd()}\n\n## For agents\n\n` +
-      `- [Agent skill](${origin}/.well-known/agent-skills/${SKILL_NAME}/SKILL.md): public read-only API and how to play\n` +
-      `- [OpenAPI](${origin}/openapi.json): \`GET /api/network\`, \`GET /api/daily\`, \`GET /healthz/\`\n` +
+      `- [Build a Forklift Agent](${origin}/agents.html): mint a key and drive a forklift via \`@warehouse/agent-sdk\`\n` +
+      `- [Agent skill](${origin}/.well-known/agent-skills/${SKILL_NAME}/SKILL.md): public API, BYO external agent API, and how to play\n` +
+      `- [OpenAPI](${origin}/openapi.json): \`GET /api/network\`, \`GET /api/daily\`, \`POST /api/agents/register\`, \`POST /api/agents/join\`, \`GET /api/agents/leaderboard\`\n` +
       `- [API catalog](${origin}/.well-known/api-catalog) (RFC 9727)\n` +
       `- [AI catalog](${origin}/.well-known/ai-catalog.json)\n` +
-      `- [auth.md](${origin}/auth.md): no credentials needed for public reads\n`;
+      `- [auth.md](${origin}/auth.md): public reads + Bearer API keys for BYO agents\n`;
     return reply
       .code(200)
       .type('text/markdown; charset=utf-8')

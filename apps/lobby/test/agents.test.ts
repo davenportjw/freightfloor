@@ -178,6 +178,24 @@ describe('@warehouse/lobby: BYO external agents API', () => {
     });
     expect(capHit.statusCode).toBe(503);
     expect(capHit.json().error).toBe('agent_capacity_full');
+
+    // Once the site heartbeat confirms AgentOne cleanly disconnected, rejoining succeeds immediately
+    store.setSite(
+      liveSite('den-1', now + 500, {
+        externalAgentClientIds: [],
+        connectedDriverClientIds: [],
+        driverClientIds: [],
+        recentExternalDisconnects: [{ id: reg1.agentId, at: now + 300 }],
+      }),
+    );
+    const rejoin = await app.inject({
+      method: 'POST',
+      url: '/api/agents/join',
+      headers: { authorization: `Bearer ${reg1.apiKey}` },
+      payload: {},
+    });
+    expect(rejoin.statusCode).toBe(200);
+    expect(rejoin.json().siteId).toBe('den-1');
   });
 
   it('keeps external agents on /api/agents/leaderboard and out of the human /api/network leaderboard', async () => {
