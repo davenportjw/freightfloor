@@ -3,7 +3,7 @@
  * taught by levels 1–6, then the last few combine them. All coordinates are on the real
  * Denver (`den-1`) base map; tests prove every level is routable and clearable.
  */
-import type { TrialLevel } from './trials.js';
+import type { TrialLevel } from './trialTypes.js';
 
 const E = 0;
 const W = Math.PI;
