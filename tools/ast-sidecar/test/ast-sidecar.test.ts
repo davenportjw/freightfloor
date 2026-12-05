@@ -31,12 +31,14 @@ function perfBudgetMs(strictMs: number): number {
   return STRICT_PERF ? strictMs : strictMs * 10;
 }
 
+const HUMAN_STEP_FILE = 'packages/sim/src/engine/humanStep.ts';
+
 /**
- * 1-based [startLine, endLine] of a top-level function in packages/sim/src/engine.ts,
- * computed with the TypeScript compiler so assertions don't break whenever engine.ts is edited.
+ * 1-based [startLine, endLine] of a top-level function in packages/sim/src/engine/humanStep.ts,
+ * computed with the TypeScript compiler so assertions don't break whenever humanStep.ts is edited.
  */
 function engineFnSpan(name: string): { startLine: number; endLine: number } {
-  const file = path.join(WORKSPACE_ROOT, 'packages/sim/src/engine.ts');
+  const file = path.join(WORKSPACE_ROOT, HUMAN_STEP_FILE);
   const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name) {
@@ -46,7 +48,7 @@ function engineFnSpan(name: string): { startLine: number; endLine: number } {
       };
     }
   }
-  throw new Error(`function ${name} not found in engine.ts`);
+  throw new Error(`function ${name} not found in ${HUMAN_STEP_FILE}`);
 }
 const HI = engineFnSpan('humanInteract');
 const IA = engineFnSpan('interactAt');
@@ -217,7 +219,7 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
     const interactNeighborhood = db.getSymbolNeighborhood('humanInteract');
     expect(interactNeighborhood.symbol).not.toBeNull();
     expect(interactNeighborhood.symbol?.name).toBe('humanInteract');
-    expect(interactNeighborhood.symbol?.filePath).toBe('packages/sim/src/engine.ts');
+    expect(interactNeighborhood.symbol?.filePath).toBe(HUMAN_STEP_FILE);
     expect(interactNeighborhood.symbol?.startLine).toBe(HI.startLine);
     expect(interactNeighborhood.symbol?.endLine).toBe(HI.endLine);
     expect(interactNeighborhood.callers.length).toBeGreaterThan(0);
@@ -229,12 +231,12 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
     const simNeighborhood = db.getSymbolNeighborhood('SimEngine');
     expect(simNeighborhood.symbol).toBeNull();
     expect(simNeighborhood.matches.length).toBeGreaterThan(0);
-    expect(simNeighborhood.matches.some((m) => m.filePath === 'packages/sim/src/engine.ts')).toBe(true);
+    expect(simNeighborhood.matches.some((m) => m.filePath.startsWith('packages/sim/src/engine/'))).toBe(true);
 
-    // File Outline with filter (`packages/sim/src/engine.ts`, filter: `interact`)
-    const engineOutline = db.getFileOutline('packages/sim/src/engine.ts', { filter: 'interact' });
-    expect(engineOutline.filePath).toBe('packages/sim/src/engine.ts');
-    expect(engineOutline.totalSymbolsInFile).toBeGreaterThan(30);
+    // File Outline with filter (`packages/sim/src/engine/humanStep.ts`, filter: `interact`)
+    const engineOutline = db.getFileOutline(HUMAN_STEP_FILE, { filter: 'interact' });
+    expect(engineOutline.filePath).toBe(HUMAN_STEP_FILE);
+    expect(engineOutline.totalSymbolsInFile).toBeGreaterThanOrEqual(15);
     const interactAtOutline = engineOutline.symbols.find((s) => s.name === 'interactAt');
     const humanInteractOutline = engineOutline.symbols.find((s) => s.name === 'humanInteract');
     expect(interactAtOutline).toBeDefined();
@@ -259,8 +261,8 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
     expect(blast.recommendedTests.length).toBeGreaterThan(0);
     expect(blast.vitestCommand).toContain('npx vitest run');
 
-    // 3c. Targeted Test Selection (`packages/sim/src/engine.ts` and `sanitizeDirective`)
-    const engineTests = db.getTestsForChange('packages/sim/src/engine.ts');
+    // 3c. Targeted Test Selection (`packages/sim/src/engine/humanStep.ts` and `sanitizeDirective`)
+    const engineTests = db.getTestsForChange(HUMAN_STEP_FILE);
     expect(engineTests.resolvedSymbols.length).toBeGreaterThan(0);
     expect(engineTests.directTests.length).toBeGreaterThan(0);
     expect(engineTests.testFiles.some((f) => f.includes('packages/sim/test/'))).toBe(true);
@@ -303,8 +305,8 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
     expect(runEndsAtRefs.resolvedSymbols.some((s) => s.kind === 'Property' && s.name === 'runEndsAt')).toBe(true);
     expect(runEndsAtRefs.writes.length).toBeGreaterThan(0);
     expect(runEndsAtRefs.reads.length).toBeGreaterThan(0);
-    expect(runEndsAtRefs.writes.some((w) => w.callSiteFile === 'packages/sim/src/engine.ts')).toBe(true);
-    expect(runEndsAtRefs.reads.some((r) => r.callSiteFile === 'packages/sim/src/engine.ts')).toBe(true);
+    expect(runEndsAtRefs.writes.some((w) => w.callSiteFile.startsWith('packages/sim/src/engine/'))).toBe(true);
+    expect(runEndsAtRefs.reads.some((r) => r.callSiteFile.startsWith('packages/sim/src/engine/'))).toBe(true);
 
     const runFinishedRefs = db.getSymbolReferences('runFinished');
     expect(runFinishedRefs.resolvedSymbols.some((s) => s.kind === 'Property' && s.name === 'runFinished')).toBe(true);
@@ -546,10 +548,10 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
       expect((simSuggest.matches as unknown[]).length).toBeGreaterThan(0);
 
       const outlineData = callTool('ast_outline', {
-        filePath: 'packages/sim/src/engine.ts',
+        filePath: HUMAN_STEP_FILE,
         filter: 'interact',
       });
-      expect(outlineData.filePath).toBe('packages/sim/src/engine.ts');
+      expect(outlineData.filePath).toBe(HUMAN_STEP_FILE);
       const outlineSymbols = outlineData.symbols as Array<{ name: string; startLine: number; endLine: number }>;
       expect(outlineSymbols.some((s) => s.name === 'interactAt' && s.startLine === IA.startLine && s.endLine === IA.endLine)).toBe(true);
       expect(outlineSymbols.some((s) => s.name === 'humanInteract' && s.startLine === HI.startLine && s.endLine === HI.endLine)).toBe(true);
@@ -610,13 +612,13 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
       expect(simJson.symbol).toBeNull();
       expect(simJson.matches.length).toBeGreaterThan(0);
 
-      const outlineRes = await fetch(`${baseUrl}/outline?file=packages/sim/src/engine.ts&filter=interact`);
+      const outlineRes = await fetch(`${baseUrl}/outline?file=${HUMAN_STEP_FILE}&filter=interact`);
       expect(outlineRes.status).toBe(200);
       const outlineJson = (await outlineRes.json()) as {
         filePath: string;
         symbols: Array<{ name: string; startLine: number; endLine: number }>;
       };
-      expect(outlineJson.filePath).toBe('packages/sim/src/engine.ts');
+      expect(outlineJson.filePath).toBe(HUMAN_STEP_FILE);
       expect(outlineJson.symbols.some((s) => s.name === 'interactAt' && s.startLine === IA.startLine && s.endLine === IA.endLine)).toBe(true);
       expect(outlineJson.symbols.some((s) => s.name === 'humanInteract' && s.startLine === HI.startLine && s.endLine === HI.endLine)).toBe(true);
 
@@ -656,7 +658,7 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
       expect(cliSym.exitCode).toBe(0);
       expect(cliSym.output.split('\n').length).toBeLessThan(90);
       expect(cliSym.output).toContain('=== TARGET SUMMARY (REPEAT FOR TAIL VISIBILITY) ===');
-      expect(cliSym.output).toContain(`packages/sim/src/engine.ts#L${HI.startLine}-L${HI.endLine}`);
+      expect(cliSym.output).toContain(`${HUMAN_STEP_FILE}#L${HI.startLine}-L${HI.endLine}`);
 
       const cliRefs = await executeCliCommand(['refs', 'runEndsAt', 'depletedRunVid'], {
         workspaceRoot: WORKSPACE_ROOT,
@@ -672,7 +674,7 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
       expect(cliRefs.output).toContain('=== TARGET SUMMARY (REPEAT FOR TAIL VISIBILITY) ===');
 
       const cliOutline = await executeCliCommand(
-        ['outline', 'packages/sim/src/engine.ts', '--filter', 'interact'],
+        ['outline', HUMAN_STEP_FILE, '--filter', 'interact'],
         {
           workspaceRoot: WORKSPACE_ROOT,
           dbPath,
@@ -683,8 +685,8 @@ describe('@warehouse/ast-sidecar — Multi-Compiler AST & Cross-Layer Lineage Gr
       expect(cliOutline.exitCode).toBe(0);
       expect(cliOutline.output.split('\n').length).toBeLessThan(90);
       expect(cliOutline.output).toContain('=== TARGET SUMMARY (REPEAT FOR TAIL VISIBILITY) ===');
-      expect(cliOutline.output).toContain(`packages/sim/src/engine.ts#L${IA.startLine}-L${IA.endLine}`);
-      expect(cliOutline.output).toContain(`packages/sim/src/engine.ts#L${HI.startLine}-L${HI.endLine}`);
+      expect(cliOutline.output).toContain(`${HUMAN_STEP_FILE}#L${IA.startLine}-L${IA.endLine}`);
+      expect(cliOutline.output).toContain(`${HUMAN_STEP_FILE}#L${HI.startLine}-L${HI.endLine}`);
 
       const cliBlast = await executeCliCommand(['blast-radius', 'humanInteract'], {
         workspaceRoot: WORKSPACE_ROOT,

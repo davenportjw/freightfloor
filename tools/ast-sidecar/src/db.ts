@@ -1113,6 +1113,7 @@ export class AstGraphDatabase {
            JOIN edges e ON e.dst_id = u.node_id
            WHERE u.hop < ?
              AND e.kind IN ('CALLS', 'REFERENCES', 'READS_PROPERTY', 'WRITES_PROPERTY', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'VALIDATES_SCHEMA', 'HANDLES_ROUTE', 'CONNECTS_ENDPOINT', 'TESTS_SYMBOL', 'TESTS_FILE')
+             AND (e.kind != 'IMPORTS' OR u.edge_kind = 'IMPORTS')
          )
          SELECT
            n.id, n.name, n.qualified_name, n.kind, n.package_name, n.file_path, n.start_line, n.end_line,
