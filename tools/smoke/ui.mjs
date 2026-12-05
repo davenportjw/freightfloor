@@ -479,16 +479,21 @@ try {
     await blur();
     await page.keyboard.press('KeyH');
 
-    // Cab View (P): the lazy three.js chunk loads, the first-person canvas shows and draws, drive
-    // input still moves the truck (server acks), and P returns to the iso view.
+    // Cab View (P): the unified WebGL canvas switches to Cab View (or the legacy three.js chunk
+    // loads), canvas.cab-canvas is visible and draws, drive input still moves the truck (server
+    // acks), and P returns to the iso view without waiting on a missing selector.
     await blur();
     await page.keyboard.press('KeyP');
     let cabShown = false;
     for (let i = 0; i < 20 && !cabShown; i++) {
       await page.waitForTimeout(250);
       cabShown = await page
-        .locator('canvas.cab-canvas')
-        .evaluate((c) => getComputedStyle(c).display !== 'none' && c.width > 0)
+        .evaluate(() => {
+          const c = document.querySelector('canvas.cab-canvas');
+          if (!(c instanceof HTMLCanvasElement) || c.hidden) return false;
+          const cs = getComputedStyle(c);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && c.width > 0;
+        })
         .catch(() => false);
     }
     check('Cab View (P) shows the first-person canvas', cabShown);
@@ -502,12 +507,32 @@ try {
       await page.screenshot({ path: join(outDir, 'ui-1280-cab.png') });
     }
     await page.keyboard.press('KeyP');
-    await page.waitForTimeout(400);
-    const cabHidden = await page
-      .locator('canvas.cab-canvas')
-      .evaluate((c) => getComputedStyle(c).display === 'none')
-      .catch(() => true);
-    check('P again returns to the iso view', cabHidden);
+    let cabHidden = false;
+    let isoExitDetail = '';
+    for (let i = 0; i < 10 && !cabHidden; i++) {
+      await page.waitForTimeout(200);
+      const state = await page
+        .evaluate(() => {
+          const isVisibleCanvas = (el) => {
+            if (!(el instanceof HTMLCanvasElement) || el.hidden) return false;
+            const cs = getComputedStyle(el);
+            return cs.display !== 'none' && cs.visibility !== 'hidden' && el.width > 0;
+          };
+          const glIso = document.querySelector('canvas.world-gl[data-view="iso"]');
+          const cab = document.querySelector('canvas.cab-canvas');
+          const unifiedIsoOk = isVisibleCanvas(glIso) && !isVisibleCanvas(cab);
+          const legacyHidden = cab instanceof HTMLCanvasElement && getComputedStyle(cab).display === 'none';
+          return {
+            ok: unifiedIsoOk || legacyHidden,
+            glView: document.querySelector('canvas.world-gl')?.getAttribute('data-view') ?? 'none',
+            cabDisplay: cab ? getComputedStyle(cab).display : 'absent',
+          };
+        })
+        .catch(() => ({ ok: false, glView: 'err', cabDisplay: 'err' }));
+      cabHidden = state.ok;
+      isoExitDetail = `world-gl=${state.glView} cab=${state.cabDisplay}`;
+    }
+    check('P again returns to the iso view', cabHidden, isoExitDetail);
 
     // HUD Minimal (V) persists across reload; the intro still opens on a subsequent visit,
     // and dismissing it never opens a second blocking #pickSheet modal even for returning players.
