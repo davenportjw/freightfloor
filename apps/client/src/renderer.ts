@@ -24,9 +24,7 @@ import {
 } from '@warehouse/sim';
 import {
   computeRackLiftGaugeLayout,
-  rackLiftFlashAlpha,
   type RackLiftController,
-  type RackLiftFlash,
   type RackLiftGaugeLayout,
 } from './ui/rackLiftMinigame.js';
 export { computeRackLiftGaugeLayout, type RackLiftGaugeLayout };
@@ -46,33 +44,30 @@ import {
   type DriveCameraMode,
 } from './render/iso.js';
 export { headingUpRotation, type DriveCameraMode };
-import { markerFade, pickNearest, VehiclePoseResolver, wrapAngle, type Pose } from './render/motion.js';
-import { WheelOdometer, type WheelMotion } from './render/wheels.js';
+import { markerFade, pickNearest, wrapAngle, type Pose } from './render/motion.js';
 import { PointerSet, pinchStep, type Pt } from './render/gestures.js';
 import { watchDevicePixelRatio, watchElementSize } from './render/dpr.js';
 import { Painter } from './render/painter.js';
-import { beamTopM, isoZ } from './render/liftGeometry.js';
+import { beamTopM, ISO_PX_PER_M, isoZ } from './render/liftGeometry.js';
 import { coneTileError, dispatchRackZones } from './render/orders.js';
+import { arrowColor, guideUrgency, type Callout, type RivalBubble } from './render/fx.js';
+import { PresentationState } from './render/presentationState.js';
 import {
-  arrowColor,
-  BUBBLE_MS,
-  CALLOUT_MS,
-  calloutColor,
-  guideUrgency,
-  wrapBubbleText,
-  type Callout,
-  type RivalBubble,
-} from './render/fx.js';
+  drawCalloutStack,
+  drawParticles2D,
+  drawRackLiftFlash,
+  drawRivalLabels,
+  drawSkids2D,
+  drawSpeechBubbles,
+} from './render/overlay2d.js';
+import type { PresentationFrame, ProjectFn, VisualSettings } from './render/types.js';
 import {
-  BG,
   drawCargoItem,
   conveyorTotes,
   drawConveyorItem,
   drawRack,
   drawStruct,
   getSiteVisuals,
-  KFLOOR,
-  KOUT,
   NET_COLOR,
   drawCharger,
   drawCone,
@@ -87,7 +82,7 @@ import {
   type CargoLean,
   type ChargeCueFrame,
 } from './render/vehicles.js';
-import { dockTruckFrame, drawDockRig, SimClock, TRAILER_LEN, TRAILER_TOP } from './render/trucks.js';
+import { dockTruckFrame, drawDockRig, TRAILER_LEN, TRAILER_TOP } from './render/trucks.js';
 
 export {
   CHARGE_CUE_PERIOD_MS,
@@ -189,6 +184,8 @@ export interface RenderOptions {
   minimalChrome?: boolean;
   /** Optional filter for floor markers (Floor Trials holds a strike ring back until its pallet lands). */
   markerFilter?: (m: { x: number; y: number; kind: string }) => boolean;
+  /** Optional per-frame visual settings override (applied on top of PresentationState defaults). */
+  visualSettings?: Partial<VisualSettings>;
 }
 
 export interface WarehouseRendererInit {
@@ -199,6 +196,8 @@ export interface WarehouseRendererInit {
   onRightClickTile?: (x: number, y: number) => void;
   /** Optional: the floor-view Follow target was dropped (drag, panTo, or vehicle gone). */
   onFollowLost?: () => void;
+  /** Optional shared client presentation state; a private instance is created when omitted. */
+  presentation?: PresentationState;
 }
 
 interface SceneItem {
@@ -224,15 +223,18 @@ export class WarehouseRenderer {
     return { ...this.cam };
   }
   private readonly painter: Painter;
-  private readonly tracker = new VehiclePoseResolver();
-  /** Smoothed world time for the east-dock truck cycle (avoids 10 Hz stepping). */
-  private readonly dockClock = new SimClock();
-  private poses = new Map<string, Pose>();
-  private readonly wheels = new WheelOdometer();
-  private wheelMotion = new Map<string, WheelMotion>();
+  private readonly presentation: PresentationState;
+  private readonly ownsPresentation: boolean;
+  /** Project grid `(gx, gy)` at height `zM` metres into screen CSS px. */
+  private readonly projectM: ProjectFn = (gx, gy, zM) => this.painter.P(gx, gy, isoZ(zM));
   /** Poses drawn last frame (motion diagnostics via `?motionlog=1`). */
   renderedPoses(): ReadonlyMap<string, Pose> {
-    return this.poses;
+    return this.presentation.poses;
+  }
+
+  /** Shared (or private) presentation state backing this renderer. */
+  getPresentation(): PresentationState {
+    return this.presentation;
   }
 
   private VW = 0;
@@ -261,15 +263,9 @@ export class WarehouseRenderer {
   private pinch: [Pt, Pt] | null = null;
   /** True while this client drives (camera follows the forklift; pinch zoom is Floor-only). */
   private driving = false;
-  private reducedMotion = false;
   private nowMs = 0;
   private lastRenderMs = 0;
   private readonly cleanup: Array<() => void> = [];
-  /** Floating driver callouts (fare ratings, combo resets, ...) with their spawn time. */
-  private callouts: Array<Callout & { born: number; slot?: number }> = [];
-  private lastCalloutMs = 0;
-  /** Rival speech bubbles (real Gemini reason / event text) keyed to a vehicle id. */
-  private bubbles: Array<RivalBubble & { born: number }> = [];
 
   constructor(o: WarehouseRendererInit) {
     this.canvas = o.canvas;
@@ -277,19 +273,12 @@ export class WarehouseRenderer {
     if (!ctx) throw new Error('WarehouseRenderer: Canvas2D context unavailable');
     this.ctx = ctx;
     this.painter = new Painter(ctx, this.cam);
+    this.ownsPresentation = !o.presentation;
+    this.presentation = o.presentation ?? new PresentationState();
     this.onSelectVehicle = o.onSelectVehicle;
     this.onClickTile = o.onClickTile;
     this.onRightClickTile = o.onRightClickTile;
     this.onFollowLost = o.onFollowLost;
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-      this.reducedMotion = mq.matches;
-      const onMq = (e: MediaQueryListEvent) => {
-        this.reducedMotion = e.matches;
-      };
-      mq.addEventListener('change', onMq);
-      this.cleanup.push(() => mq.removeEventListener('change', onMq));
-    }
     this.attachPointer();
     this.resize();
     // Follow the container (drawer/sidebar toggles), not just window.resize, and re-measure when
@@ -306,21 +295,12 @@ export class WarehouseRenderer {
 
   /** Float a callout above the driven forklift for CALLOUT_MS (newest stacks on top). */
   pushCallout(c: Callout, nowMs: number): void {
-    this.callouts = this.callouts.filter((x) => nowMs - x.born < CALLOUT_MS);
-    // Over the 3-callout cap: fast-forward the oldest into their fade instead of deleting them
-    // at full opacity mid-rise.
-    const excess = this.callouts.length - 2;
-    for (let i = 0; i < excess; i++) {
-      const old = this.callouts[i]!;
-      old.born = Math.min(old.born, nowMs - CALLOUT_MS * 0.7);
-    }
-    this.callouts.push({ ...c, born: nowMs });
+    this.presentation.pushCallout(c, nowMs);
   }
 
   /** Speech bubble over another vehicle (the rival) for BUBBLE_MS; one bubble per vehicle. */
   pushBubble(b: RivalBubble, nowMs: number): void {
-    this.bubbles = this.bubbles.filter((x) => nowMs - x.born < BUBBLE_MS && x.vid !== b.vid);
-    this.bubbles.push({ ...b, born: nowMs });
+    this.presentation.pushBubble(b, nowMs);
   }
 
   /** Fit the iso bounds of the current map into the viewport. */
@@ -407,8 +387,7 @@ export class WarehouseRenderer {
 
   destroy(): void {
     for (const fn of this.cleanup.splice(0)) fn();
-    this.tracker.clear();
-    this.poses.clear();
+    if (this.ownsPresentation) this.presentation.destroy();
     this.canvas.style.cursor = '';
   }
 
@@ -531,7 +510,7 @@ export class WarehouseRenderer {
         this.onClickTile(Math.floor(g.x), Math.floor(g.y));
         return;
       }
-      this.onSelectVehicle(pickNearest(this.poses, g.x, g.y, PICK_RADIUS));
+      this.onSelectVehicle(pickNearest(this.presentation.poses, g.x, g.y, PICK_RADIUS));
     };
     this.on('pointerup', (e) => end(e, true));
     this.on('pointercancel', (e) => end(e, false));
@@ -561,7 +540,7 @@ export class WarehouseRenderer {
 
   /** 0..1 sine pulse; constant 0.5 under prefers-reduced-motion. */
   private pulse = (periodMs: number, phase = 0): number =>
-    this.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin((this.nowMs / periodMs) * Math.PI * 2 + phase);
+    this.presentation.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin((this.nowMs / periodMs) * Math.PI * 2 + phase);
 
   render(world: World, opts: RenderOptions, nowMs: number): void {
     const dtMs = this.lastRenderMs > 0 ? Math.max(1, Math.min(100, nowMs - this.lastRenderMs)) : 16.67;
@@ -580,21 +559,11 @@ export class WarehouseRenderer {
     this.coneMode = opts.coneMode;
     this.updateCursor();
 
-    // Remote vehicles play back on the jitter-buffered server timeline; the driven (locally
-    // predicted) vehicle uses its smoothed predicted pose when active, or interpolates during
-    // server-driven phases (e.g. auto-docking on E), with source switches blended, not jumped.
-    const poses = this.tracker.resolve(
-      world.t,
-      world.vehicles,
-      nowMs,
-      opts.myVid,
-      opts.myPose,
-      opts.rackLift?.active ? (opts.myVid ?? null) : null,
-    );
-    this.poses = poses;
-    const wheelMotion = new Map<string, WheelMotion>();
-    for (const [id, p] of poses) wheelMotion.set(id, this.wheels.update(id, p, nowMs));
-    this.wheelMotion = wheelMotion;
+    // Shared presentation step: remote poses on jitter-buffered server timeline, local predicted
+    // pose with seamless handover, eased forks, wheel odometer, live cargo lean, particles & skids.
+    const frame = this.presentation.step(world, opts, nowMs);
+    const poses = frame.poses;
+    const reducedMotion = frame.reducedMotion;
 
     // Camera follow: the vehicle this client drives, else the floor-view Follow target
     // (set via follow(), cleared by a drag or panTo()), with frame-rate-independent smoothing.
@@ -613,7 +582,7 @@ export class WarehouseRenderer {
       if (this.cam.rot) {
         const curCenter = unproject(this.cam, this.VW / 2, this.VH / 2);
         const rotDiff = wrapAngle(0 - this.cam.rot);
-        const rotAlpha = this.reducedMotion ? 1 : 1 - Math.exp(-dtMs / 65);
+        const rotAlpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / 65);
         this.cam.rot = Math.abs(rotDiff) < 1e-4 ? 0 : this.cam.rot + rotDiff * rotAlpha;
         const t = centreOn(this.cam, curCenter.x, curCenter.y, this.VW, this.VH);
         this.cam.x = t.x;
@@ -630,7 +599,7 @@ export class WarehouseRenderer {
         // New follow target (start driving, Follow a rival, switch vehicles): glide over to it,
         // easing zoom in too. Hard cut only after a re-fit (site change / map rebuild) or under
         // reduced motion.
-        cut = fitted || this.reducedMotion;
+        cut = fitted || reducedMotion;
         if (cut) {
           if (this.cam.zoom < 0.9) this.cam.zoom = 1;
           this.cam.rot = targetRot;
@@ -650,7 +619,7 @@ export class WarehouseRenderer {
         const curRot = this.cam.rot ?? 0;
         const rotDiff = wrapAngle(targetRot - curRot);
         if (Math.abs(rotDiff) >= 1e-4) {
-          const rotAlpha = this.reducedMotion ? 1 : 1 - Math.exp(-dtMs / (gliding ? FOLLOW_GLIDE_TAU_MS : 45));
+          const rotAlpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / (gliding ? FOLLOW_GLIDE_TAU_MS : 45));
           const beforePivot = project(this.cam, p.x, p.y);
           this.cam.rot = curRot + rotDiff * rotAlpha;
           const afterPivot = project(this.cam, p.x, p.y);
@@ -659,7 +628,7 @@ export class WarehouseRenderer {
         } else {
           this.cam.rot = targetRot;
         }
-        const alpha = this.reducedMotion ? 1 : 1 - Math.exp(-dtMs / (gliding ? FOLLOW_GLIDE_TAU_MS : 65));
+        const alpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / (gliding ? FOLLOW_GLIDE_TAU_MS : 65));
         const anchorSy = this.VH * this.followAnchorY;
         const curCenter = unproject(this.cam, this.VW / 2, anchorSy);
         if (this.followZoomTarget !== null) {
@@ -670,7 +639,7 @@ export class WarehouseRenderer {
         const fx = curCenter.x + (p.x - curCenter.x) * alpha;
         const fy = curCenter.y + (p.y - curCenter.y) * alpha;
         // Ease the screen anchor itself so toggling camera modes slides rather than snaps.
-        const anchorAlpha = this.reducedMotion ? 1 : 1 - Math.exp(-dtMs / 180);
+        const anchorAlpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / 180);
         this.followAnchorY += (targetAnchorY - this.followAnchorY) * anchorAlpha;
         if (Math.abs(targetAnchorY - this.followAnchorY) < 1e-4) this.followAnchorY = targetAnchorY;
         const t = anchorOn(this.cam, fx, fy, this.VW / 2, this.VH * this.followAnchorY);
@@ -685,24 +654,26 @@ export class WarehouseRenderer {
     ctx.globalAlpha = 1;
     ctx.fillStyle = vis.bg;
     ctx.fillRect(0, 0, this.VW, this.VH);
-    this.drawFloor(world, opts);
+    this.drawFloor(world, opts, frame);
     if (opts.dispatchPreview) this.drawDispatchPreview(world, opts.dispatchPreview);
-    if (opts.layers.routes) this.drawRoutes(world, opts);
+    if (opts.layers.routes) this.drawRoutes(world, opts, frame);
     // The ghost path is floor paint: draw it before the scene so trucks and racks cover it (it used
     // to be drawn last, so the dashes crossed over the player's own forklift). Its label stays on top.
     const showGhost = Boolean(me && opts.layers.ghost && opts.ghost && opts.ghost.points.length >= 2);
     if (showGhost) this.drawGhostPath(opts.ghost!);
+    drawSkids2D(this.painter, frame.skids);
     opts.floorFx?.(this.painter, this.nowMs);
-    const items = this.sceneItems(world, opts);
+    const items = this.sceneItems(world, opts, frame);
     items.sort((a, b) => a.d - b.d);
     for (const it of items) it.fn();
+    drawParticles2D(this.painter, frame.particles);
     opts.worldFx?.(this.painter, this.nowMs);
     this.drawConeOverlay(world, opts);
-    this.drawLabels(world, opts);
+    this.drawLabels(world, opts, frame);
     if (showGhost) this.drawGhostLabel(opts.ghost!);
-    if (me) this.drawGuide(world, me, opts);
-    if (me) this.drawCallouts(me);
-    this.drawBubbles(world);
+    if (me) this.drawGuide(world, me, opts, frame);
+    if (me) this.drawCallouts(me, frame);
+    this.drawBubbles(frame);
   }
 
   /** Is grid point (gx, gy) on screen (with an iso-pixel margin for tall objects)? */
@@ -779,7 +750,7 @@ export class WarehouseRenderer {
     ctx.restore();
   }
 
-  private drawFloor(world: World, opts: RenderOptions): void {
+  private drawFloor(world: World, opts: RenderOptions, frame: PresentationFrame): void {
     const pt = this.painter;
     const ctx = this.ctx;
     const map = world.map;
@@ -989,7 +960,7 @@ export class WarehouseRenderer {
     }
     // pulsing incident / near-miss markers
     const mp = this.pulse(150 * Math.PI * 2);
-    const smoothT = this.dockClock.update(world.t, this.nowMs);
+    const smoothT = frame.smoothT;
     for (const m of world.markers) {
       const fade = markerFade(m.until, smoothT);
       if (fade <= 0 || !this.visible(m.x + 0.5, m.y + 0.5, TW)) continue;
@@ -1006,7 +977,7 @@ export class WarehouseRenderer {
     }
   }
 
-  private sceneItems(world: World, opts: RenderOptions): SceneItem[] {
+  private sceneItems(world: World, opts: RenderOptions, frame: PresentationFrame): SceneItem[] {
     const pt = this.painter;
     const ctx = this.ctx;
     const map = world.map;
@@ -1037,7 +1008,7 @@ export class WarehouseRenderer {
       });
     }
     // totes riding the conveyor line (positions are a pure function of smoothed sim time)
-    const dockT = this.dockClock.update(world.t, this.nowMs);
+    const dockT = frame.smoothT;
     for (const tote of conveyorTotes(map.conveyors, dockT)) {
       if (!this.visible(tote.x + 0.5, tote.y)) continue;
       items.push({
@@ -1068,7 +1039,7 @@ export class WarehouseRenderer {
             fill: Math.min(1, waiting / 3),
             frame: parked,
             nowMs: this.nowMs,
-            reducedMotion: this.reducedMotion,
+            reducedMotion: frame.reducedMotion,
             doorPallets: waiting > 0 ? waiting : null,
           }),
       });
@@ -1078,7 +1049,7 @@ export class WarehouseRenderer {
     for (const bay of map.bays) {
       if (bay.id === 'RET') continue;
       const b = world.bays.find((s) => s.id === bay.id);
-      const frame = dockTruckFrame(dockT, b?.departUntil ?? 0);
+      const rigFrame = dockTruckFrame(dockT, b?.departUntil ?? 0);
       const net = bay.isTransferBay || !!b?.isTransferBay;
       const fill = b && b.cap > 0 ? Math.max(0, Math.min(1, b.load / b.cap)) : 0;
       const cy = bay.y + 0.5;
@@ -1091,11 +1062,11 @@ export class WarehouseRenderer {
             cy,
             kind: net ? 'net' : 'ship',
             fill,
-            frame,
+            frame: rigFrame,
             nowMs: this.nowMs,
-            reducedMotion: this.reducedMotion,
+            reducedMotion: frame.reducedMotion,
           });
-          if (frame.phase === 'docked' && b && b.cap > 0) {
+          if (rigFrame.phase === 'docked' && b && b.cap > 0) {
             const [lx, ly] = pt.P(dockX + TRAILER_LEN / 2, cy, TRAILER_TOP + 12);
             ctx.fillStyle = '#CBD5E1';
             ctx.fillRect(lx - 24, ly - 5, 48, 7);
@@ -1159,24 +1130,24 @@ export class WarehouseRenderer {
     // vehicles
     const hl = opts.highlightStrategy;
     for (const v of world.vehicles) {
-      const p = this.poses.get(v.id)!;
+      const p = frame.poses.get(v.id)!;
       if (!this.visible(p.x, p.y, TW * 1.5)) continue;
       const strat = stratOf(v);
       const ov = opts.overlays.get(v.id);
       items.push({
         d: rot ? isoDepth(p.x, p.y, rot) - 0.5 : p.x + p.y + 0.5,
         fn: () =>
-          drawVehicle(pt, this.tracker.withFork(v), p, {
+          drawVehicle(pt, this.presentation.withFork(v), p, {
             worldT: world.t,
             dim: !!hl && hl !== strat,
             emphasised: v.human || opts.selectedVid === v.id || (!!hl && hl === strat),
             brainError: !!(ov?.brainError || v.brainError),
             pulse: this.pulse,
             nowMs: this.nowMs,
-            reducedMotion: this.reducedMotion,
+            reducedMotion: frame.reducedMotion,
             siteId: world.siteId,
-            motion: this.reducedMotion ? undefined : this.wheelMotion.get(v.id),
-            lean: v.id === opts.myVid ? opts.cargoLean : undefined,
+            motion: frame.wheelMotion.get(v.id),
+            lean: frame.cargoLean.get(v.id),
           }),
       });
     }
@@ -1245,7 +1216,7 @@ export class WarehouseRenderer {
     ctx.restore();
   }
 
-  private drawRoutes(world: World, opts: RenderOptions): void {
+  private drawRoutes(world: World, opts: RenderOptions, frame: PresentationFrame): void {
     const pt = this.painter;
     const ctx = this.ctx;
     const hl = opts.highlightStrategy;
@@ -1256,7 +1227,7 @@ export class WarehouseRenderer {
     for (const v of world.vehicles) {
       if (v.human || !v.path?.length) continue;
       if (hl && hl !== stratOf(v)) continue;
-      const p = this.poses.get(v.id)!;
+      const p = frame.poses.get(v.id)!;
       const gold = (v.orders ?? []).some((o) => o.p0) || (v.cargo ?? []).some((o) => o.p0);
       ctx.strokeStyle = gold ? '#D97706' : teamColor(v);
       ctx.globalAlpha = opts.selectedVid === v.id ? 1 : 0.55;
@@ -1272,7 +1243,7 @@ export class WarehouseRenderer {
     ctx.restore();
   }
 
-  private drawLabels(world: World, opts: RenderOptions): void {
+  private drawLabels(world: World, opts: RenderOptions, frame: PresentationFrame): void {
     const pt = this.painter;
     const ctx = this.ctx;
     const map = world.map;
@@ -1305,7 +1276,7 @@ export class WarehouseRenderer {
       }
     }
     for (const m of opts.minimalChrome ? [] : world.markers) {
-      const fade = markerFade(m.until, this.dockClock.value(this.nowMs));
+      const fade = markerFade(m.until, frame.smoothT);
       if (m.kind !== 'incident' || fade <= 0) continue;
       const [sx, sy] = pt.P(m.x + 0.5, m.y + 0.5, 46);
       ctx.save();
@@ -1314,34 +1285,18 @@ export class WarehouseRenderer {
       ctx.restore();
     }
     if (labels && z > 1.1 && !opts.minimalChrome) {
-      for (const v of world.vehicles) {
-        const p = this.poses.get(v.id)!;
-        const [sx, sy] = pt.P(p.x, p.y, 44);
-        ctx.font = '700 11px Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(255,255,255,0.9)';
-        ctx.fillStyle = '#334155';
-        ctx.strokeText(v.id, sx, sy);
-        ctx.fillText(v.id, sx, sy);
-        const bw = 26;
-        const bx = sx - bw / 2;
-        const by = sy + 7;
-        const bat = Math.max(0, Math.min(100, v.battery));
-        ctx.fillStyle = 'rgba(15,23,42,0.18)';
-        ctx.fillRect(bx, by, bw, 4);
-        ctx.fillStyle = bat < 20 ? '#DC2626' : bat < 40 ? '#D97706' : '#16A34A';
-        ctx.fillRect(bx, by, (bw * bat) / 100, 4);
-        if (isVehicleCharging(v)) {
-          ctx.strokeStyle = '#22C55E';
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(bx - 0.5, by - 0.5, bw + 1, 5);
-        }
-      }
+      drawRivalLabels(ctx, {
+        vehicles: world.vehicles,
+        poses: frame.poses,
+        project: this.projectM,
+        viewport: { w: this.VW, h: this.VH },
+        includeSelf: true,
+        zM: 44 / ISO_PX_PER_M,
+        showChargeOutline: true,
+      });
     }
     for (const v of world.vehicles) {
-      const p = this.poses.get(v.id)!;
+      const p = frame.poses.get(v.id)!;
       const carryP0 = (v.cargo ?? []).some((o: Order) => o.p0);
       const named = !opts.minimalChrome && (v.human || opts.selectedVid === v.id || carryP0);
       const [sx, sy] = pt.P(p.x, p.y, 60);
@@ -1352,7 +1307,7 @@ export class WarehouseRenderer {
       const by = named ? sy - 24 : sy;
       if (err) pt.pill('! BRAIN ERR', sx, by, '#BE123C');
       else if (ov?.brainThinking && labels) pt.pill('⋯ AI', sx, by, '#4F46E5');
-      const cue = computeChargeVisualCue(v, this.nowMs, this.reducedMotion);
+      const cue = computeChargeVisualCue(v, this.nowMs, frame.reducedMotion);
       if (cue.active) {
         const [cx, cy] = pt.P(p.x, p.y, (named ? 78 : 54) + cue.zOffset);
         ctx.save();
@@ -1370,10 +1325,15 @@ export class WarehouseRenderer {
     }
   }
 
-  private drawGuide(world: World, me: Vehicle, opts: RenderOptions): void {
-    const p = this.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
+  private drawGuide(world: World, me: Vehicle, opts: RenderOptions, frame: PresentationFrame): void {
+    const p = frame.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
     if (opts.rackLiftEnabled && opts.rackLift) {
-      this.drawRackLiftFlash(p, opts.rackLift);
+      drawRackLiftFlash(this.ctx, {
+        rackLift: opts.rackLift,
+        nowMs: this.nowMs,
+        reducedMotion: frame.reducedMotion,
+        anchor: this.painter.P(p.x, p.y, 44),
+      });
     }
     const g: GuideInfo | null = opts.guide !== undefined ? opts.guide : (simGuide(world, me) as GuideInfo | null);
     if (!g || g.x == null || g.y == null) {
@@ -1659,23 +1619,6 @@ export class WarehouseRenderer {
     ctx.restore();
   }
 
-  /** Rising floating feedback flash badge after completing a rack lift. */
-  private drawRackLiftFlash(p: Pose, rackLift: RackLiftController): void {
-    const now = performance.now();
-    const flash = rackLift.lastFlash(now);
-    if (!flash) return;
-    const pt = this.painter;
-    const age = Math.max(0, now - flash.at);
-    const rise = this.reducedMotion ? 0 : Math.min(28, (age / 1350) * 26);
-    const [fx, fy] = pt.P(p.x, p.y, 44);
-    const col = flash.grade === 'perfect' ? '#16A34A' : flash.grade === 'clean' ? '#0284C7' : '#EA580C';
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.globalAlpha = rackLiftFlashAlpha(age); // fade out instead of vanishing at full opacity
-    pt.pill(flash.label, fx, fy - rise, col);
-    ctx.restore();
-  }
-
   /** Arrow hovering above the forklift, pointing (in screen space) at the guide target. */
   private drawOverheadArrow(p: Pose, tx: number, ty: number, col: string): void {
     const pt = this.painter;
@@ -1688,7 +1631,7 @@ export class WarehouseRenderer {
     if (Math.hypot(dx, dy) < 4) return;
     const ang = Math.atan2(dy, dx);
     const [hx, hy] = pt.P(p.x, p.y, 92);
-    const bob = this.reducedMotion ? 0 : 3 * Math.sin(this.nowMs / 220);
+    const bob = this.presentation.reducedMotion ? 0 : 3 * Math.sin(this.nowMs / 220);
     const s = 13 * z;
     ctx.save();
     ctx.translate(hx, hy + bob);
@@ -1709,39 +1652,15 @@ export class WarehouseRenderer {
   }
 
   /** Floating callouts above the forklift; each rises and fades over CALLOUT_MS. */
-  private drawCallouts(me: Vehicle): void {
-    const now = this.nowMs;
-    this.callouts = this.callouts.filter((c) => now - c.born < CALLOUT_MS);
-    if (!this.callouts.length) return;
-    const pt = this.painter;
-    const ctx = this.ctx;
-    const p = this.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
-    const [sx, sy] = pt.P(p.x, p.y, 120);
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = '900 18px Inter, system-ui, sans-serif';
-    ctx.lineJoin = 'round';
-    const n = this.callouts.length;
-    const dt = this.lastCalloutMs > 0 ? Math.max(0, Math.min(100, now - this.lastCalloutMs)) : 0;
-    this.lastCalloutMs = now;
-    const ease = this.reducedMotion ? 1 : 1 - Math.exp(-dt / 90);
-    this.callouts.forEach((c, i) => {
-      const k = (now - c.born) / CALLOUT_MS;
-      const rise = this.reducedMotion ? 0 : 28 * k;
-      ctx.globalAlpha = k < 0.7 ? 1 : Math.max(0, 1 - (k - 0.7) / 0.3);
-      // Stack slot eases toward its target so a new callout nudges the others up instead of
-      // shoving them 22 px in one frame.
-      const target = n - 1 - i;
-      c.slot = c.slot === undefined ? target : c.slot + (target - c.slot) * ease;
-      const y = sy - rise - c.slot * 22;
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = 'rgba(255,251,240,0.95)';
-      ctx.strokeText(c.text, sx, y);
-      ctx.fillStyle = calloutColor(c.tone);
-      ctx.fillText(c.text, sx, y);
+  private drawCallouts(me: Vehicle, frame: PresentationFrame): void {
+    const p = frame.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
+    drawCalloutStack(this.ctx, {
+      callouts: frame.callouts,
+      nowMs: this.nowMs,
+      reducedMotion: frame.reducedMotion,
+      anchor: this.painter.P(p.x, p.y, 120),
+      style: 'text',
     });
-    ctx.restore();
   }
 
   /** Ghost planner (floor layer): faint dashed line along the planner's cells + a hollow end marker. */
@@ -1794,52 +1713,16 @@ export class WarehouseRenderer {
   }
 
   /** Speech bubbles over the rival's forklift (sepia card, ≥ 13px text, tail to the vehicle). */
-  private drawBubbles(world: World): void {
-    const now = this.nowMs;
-    this.bubbles = this.bubbles.filter((b) => now - b.born < BUBBLE_MS);
-    if (!this.bubbles.length) return;
-    const pt = this.painter;
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.font = '600 13px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    for (const b of this.bubbles) {
-      const v = world.vehicles.find((x) => x.id === b.vid);
-      if (!v) continue;
-      const p = this.poses.get(v.id) ?? { x: v.px, y: v.py, a: v.angle };
-      const [ax, ay] = pt.P(p.x, p.y, 70);
-      const lines = [`${b.vid}:`, ...wrapBubbleText(b.text)];
-      const lh = 17;
-      const padX = 10;
-      const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + padX * 2;
-      const h = lines.length * lh + 10;
-      const bx = Math.max(6, Math.min(this.VW - w - 6, ax - w / 2));
-      const by = Math.max(6, ay - h - 14);
-      const k = (now - b.born) / BUBBLE_MS;
-      ctx.globalAlpha = k < 0.85 ? 1 : Math.max(0, 1 - (k - 0.85) / 0.15);
-      ctx.fillStyle = '#FFF8E7';
-      ctx.strokeStyle = '#8B6F47';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(bx, by, w, h, 8);
-      ctx.fill();
-      ctx.stroke();
-      const tx = Math.max(bx + 10, Math.min(bx + w - 10, ax));
-      ctx.beginPath();
-      ctx.moveTo(tx - 7, by + h - 0.5);
-      ctx.lineTo(ax, ay - 2);
-      ctx.lineTo(tx + 7, by + h - 0.5);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      lines.forEach((l, i) => {
-        ctx.fillStyle = i === 0 ? '#B91C1C' : '#3F2E1C';
-        ctx.font = i === 0 ? '800 13px Inter, system-ui, sans-serif' : '600 13px Inter, system-ui, sans-serif';
-        ctx.fillText(l, bx + padX, by + 5 + lh / 2 + i * lh);
-      });
-    }
-    ctx.restore();
+  private drawBubbles(frame: PresentationFrame): void {
+    drawSpeechBubbles(this.ctx, {
+      bubbles: frame.bubbles,
+      poses: frame.poses,
+      project: this.projectM,
+      viewport: { w: this.VW, h: this.VH },
+      nowMs: this.nowMs,
+      zM: 70 / ISO_PX_PER_M,
+      theme: 'sepia',
+    });
   }
 }
 

@@ -6,6 +6,31 @@
  */
 import type { Painter } from '../render/painter.js';
 import { ISO_PX_PER_M, TILE_M } from '../render/liftGeometry.js';
+import type { MaterialFinish } from '../render/types.js';
+import type { PartRole } from '../render/vehicles.js';
+
+/** Map a semantic vehicle `PartRole` onto a 3D PBR material finish bucket. */
+export function roleToMaterial(role?: PartRole): MaterialFinish {
+  switch (role) {
+    case 'wheel':
+    case 'cargo':
+      return 'matte';
+    case 'mast':
+    case 'mastTie':
+    case 'liftCylinder':
+    case 'fork':
+    case 'forkTip':
+    case 'hub':
+      return 'metal';
+    case 'light':
+    case 'beacon':
+    case 'brake':
+    case 'sensor':
+      return 'emissive';
+    default:
+      return 'satin';
+  }
+}
 
 export interface Prim {
   /** `wheel` = cylinder with its axle along the local Z (across the heading). */
@@ -29,6 +54,8 @@ export interface Prim {
   b: number;
   /** 0..1 opacity. */
   alpha: number;
+  /** Optional PBR surface finish hint set via `PrimRecorder.material`. */
+  material?: MaterialFinish;
 }
 
 const colorCache = new Map<string, [number, number, number, number]>();
@@ -63,14 +90,21 @@ export class PrimRecorder {
   readonly cam = { x: 0, y: 0, zoom: 1, rot: 0 };
   /** Multiplies every recorded primitive's opacity (e.g. see-through carried cargo). */
   alphaMul = 1;
+  /** Optional PBR material finish tag stamped onto subsequently recorded primitives. */
+  material: MaterialFinish | undefined = undefined;
 
   clear(): void {
     this.prims.length = 0;
   }
 
-  private push(p: Omit<Prim, 'r' | 'g' | 'b' | 'alpha'>, hex: string): void {
+  private push(p: Omit<Prim, 'r' | 'g' | 'b' | 'alpha' | 'material'>, hex: string): void {
     const [r, g, b, a] = parseColor(hex);
-    this.prims.push({ ...p, r, g, b, alpha: a * this.alphaMul });
+    const mat = this.material;
+    this.prims.push(
+      mat !== undefined
+        ? { ...p, r, g, b, alpha: a * this.alphaMul, material: mat }
+        : { ...p, r, g, b, alpha: a * this.alphaMul },
+    );
   }
 
   aaBox(x: number, y: number, w: number, d: number, z0: number, h: number, hex: string): void {
