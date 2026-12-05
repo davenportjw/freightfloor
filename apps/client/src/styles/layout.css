@@ -1,0 +1,229 @@
+/*
+ * Stage canvases, glass containers, persistent top-left chrome, drawer shell, and shared primitives.
+ * z-index ladder: HUD 20 · menu/flyouts/drawer 30 · a2ui 35 · scrim 38 · sheets 39 · overlays 40.
+ */
+@layer layout {
+  /* ---- stage ---- */
+  #stage { position: fixed; inset: 0; }
+  canvas#world { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  canvas#world.cone-mode { cursor: crosshair; }
+  /* Cab View (first-person): WebGL scene + 2D overlay stacked over the iso canvas. */
+  canvas.cab-canvas,
+  canvas.cab-overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  canvas.cab-canvas { cursor: default; }
+  canvas.cab-overlay { pointer-events: none; }
+
+  /* ---- glass ---- */
+  .hud {
+    background: var(--glass-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-shadow);
+    border-radius: 14px;
+  }
+
+  .zone { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+  .zone > * { pointer-events: auto; }
+
+  /* ---- menu button, github button, brand badge sub-elements ---- */
+  #menuBtn {
+    position: fixed; left: var(--gap); top: var(--gap); z-index: 30;
+    width: 46px; height: 46px; display: grid; place-items: center;
+    font-size: 20px; color: var(--ink); padding: 0;
+  }
+  #menuBtn:hover, #menuBtn.on { background: var(--blue-l); color: var(--blue-d); border-color: var(--blue); }
+
+  #githubBtn {
+    position: fixed; left: calc(var(--gap) + 54px); top: var(--gap); z-index: 30;
+    width: 46px; height: 46px; display: grid; place-items: center;
+    color: var(--ink); padding: 0; text-decoration: none;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  #githubBtn:hover, #githubBtn:focus-visible { background: var(--blue-l); color: var(--blue-d); border-color: var(--blue); }
+
+  .brand-badge__icon {
+    width: 26px; height: 26px; border-radius: 6px; display: block; flex-shrink: 0;
+  }
+  .brand-badge__text {
+    display: flex; flex-direction: column; justify-content: center; line-height: 1.1; gap: 2px; min-width: 0;
+  }
+  .brand-badge__wordmark {
+    font-size: 12px; font-weight: 900; letter-spacing: 0.03em; color: var(--ink); white-space: nowrap;
+  }
+  .brand-badge__wordmark em {
+    font-style: normal; color: var(--site-accent);
+  }
+  .brand-badge__byline {
+    pointer-events: auto;
+    font-size: 9.5px; font-weight: 600; color: var(--muted); text-decoration: none; white-space: nowrap;
+    transition: color 0.15s ease;
+  }
+  .brand-badge__byline:hover,
+  .brand-badge__byline:focus-visible {
+    color: var(--blue-d); text-decoration: underline;
+  }
+
+  /* ---- history drawer ---- */
+  .drawer { position: fixed; right: var(--gap); top: 70px; bottom: var(--gap); z-index: 30; width: 400px; display: flex; flex-direction: column; transition: transform 0.2s ease; }
+  .drawer.closed { transform: translateX(calc(100% + 24px)); }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .drawer-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 8px 12px; font-size: 12.5px; user-select: text; }
+  .drawer-foot { padding: 8px 12px; border-top: 1px solid var(--line); }
+  .day { margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .day-head { display: flex; justify-content: space-between; }
+  .day-grid { display: grid; grid-template-columns: 1fr 44px 48px 30px; gap: 0 4px; margin-top: 4px; }
+  .day-grid .swatch { margin-right: 4px; width: 8px; height: 8px; }
+  .log-row { padding: 4px 0; border-bottom: 1px solid var(--soft); line-height: 1.4; }
+}
+
+@layer components {
+  /* ---- shared text & control primitives ---- */
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .label { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; color: var(--muted); text-transform: uppercase; }
+  .label.sub { display: block; padding: 8px 6px 2px; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    background: var(--soft);
+    border: 1px solid var(--line-2);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 0 5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .b { font-weight: 700; }
+  .big { font-size: 14px; }
+  .small { font-size: 12px; }
+  .muted { color: var(--muted); }
+  .bad { color: var(--red); }
+  .violet { color: var(--violet); }
+  .r { text-align: right; }
+  .grow { flex: 1; min-width: 0; }
+  .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hint { padding: 4px 6px 0; font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .empty { padding: 10px 6px; color: var(--muted); font-size: 12.5px; }
+  .form-error { color: var(--red); font-size: 12px; padding: 4px 6px 0; min-height: 0; }
+  .form-error:empty { display: none; }
+  .vsep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; flex: none; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .pill { padding: 2px 8px; border-radius: 7px; background: var(--soft); color: var(--ink-2); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  .pill[data-tone='ok'] { background: #dcfce7; color: var(--green); }
+  .pill[data-tone='warn'] { background: #fef3c7; color: var(--amber); }
+  .pill[data-tone='bad'] { background: #fee2e2; color: var(--red); }
+  .tag { font-size: 12px; font-weight: 700; text-transform: uppercase; padding: 0 5px; border-radius: 5px; background: var(--soft); color: var(--muted); }
+  .text-input {
+    font: inherit;
+    font-size: 12.5px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--line-2);
+    background: var(--soft-2);
+    color: var(--ink);
+    user-select: text;
+    min-width: 0;
+  }
+  .text-input:focus { outline: 2px solid var(--blue); outline-offset: 0; background: #fff; }
+  .text-input:disabled { color: var(--faint); }
+  .row-hl { background: var(--blue-l); }
+  /* Agent Designer NL input (kept from the old command dock). */
+  .nl-input { width: 100%; }
+
+  /* ---- shared HUD v3 button & layout primitives ---- */
+  .go, .ghost, .primary, .x, .step, .chip, .seg-btn, .obtn, .menu-item, .ct-head, .menu-btn, .pcard, .rep, .fare-pill, .touch-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    text-decoration: none;
+    font: inherit;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .go {
+    background: var(--ink); color: #fff; border: 1px solid var(--ink);
+    border-radius: 10px; padding: 8px 16px; font-weight: 700; font-size: 14px;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .go:hover { background: var(--ink-2); }
+  .go .kbd { background: rgba(255, 255, 255, 0.16); color: #fff; border-color: rgba(255, 255, 255, 0.3); }
+  .go.small { padding: 5px 12px; font-size: 13px; border-radius: 9px; }
+  .go:disabled, .go:disabled:hover { opacity: 0.45; cursor: not-allowed; background: var(--ink); }
+  .ghost {
+    background: #fff; color: var(--ink-2); border: 1px solid var(--line-2);
+    border-radius: 10px; padding: 8px 14px; font-weight: 600; font-size: 13px; white-space: nowrap;
+  }
+  .ghost:hover { border-color: var(--blue); color: var(--blue-d); background: var(--blue-l); }
+  .ghost.on, .ghost.active { background: var(--blue-l); border-color: var(--blue); color: var(--blue-d); }
+  .primary {
+    background: var(--teal); color: #fff; border: 1px solid var(--teal-d);
+    border-radius: 10px; padding: 7px 14px; font-weight: 700; font-size: 13px; white-space: nowrap;
+  }
+  .primary:hover { background: var(--teal-d); }
+  .primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .x {
+    border: 0; background: none; color: var(--muted); font-size: 14px; line-height: 1;
+    width: 28px; height: 28px; border-radius: 8px; display: inline-grid; place-items: center; flex: none;
+  }
+  .x:hover { background: var(--soft); color: var(--ink); }
+  .step {
+    width: 26px; height: 26px; border-radius: 8px; border: 1px solid var(--line-2);
+    background: #fff; color: var(--ink-2); font-weight: 800; font-size: 14px; display: inline-grid; place-items: center;
+  }
+  .step:hover:not(:disabled) { border-color: var(--blue); color: var(--blue-d); }
+  .step:disabled { opacity: 0.4; cursor: not-allowed; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    border: 1px solid var(--line-2); background: #fff; color: var(--ink-2);
+    border-radius: 999px; padding: 4px 10px; font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  }
+  .chip:hover { border-color: var(--blue); color: var(--blue-d); }
+  .chip.on, .chip.active { background: var(--blue); border-color: var(--blue-d); color: #fff; }
+  .seg-toggle { display: inline-flex; background: var(--soft); border-radius: 9px; padding: 2px; gap: 2px; }
+
+  .go:focus-visible, .ghost:focus-visible, .primary:focus-visible, .x:focus-visible, .step:focus-visible,
+  .chip:focus-visible, .seg-btn:focus-visible, .obtn:focus-visible, .menu-item:focus-visible, .ct-head:focus-visible,
+  .menu-btn:focus-visible, .pcard:focus-visible, .q:focus-visible, .rep:focus-visible,
+  .hint-key:focus-visible, .fare-pill:focus-visible, #dash .meter.boost:focus-visible,
+  .ad-persona-chip:focus-visible, .touch-btn:focus-visible, #run button.seg:focus-visible {
+    outline: 2px solid var(--blue); outline-offset: 1px;
+  }
+
+  .fly-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; margin-bottom: 8px; }
+  .fly-head h3 { margin: 0; font-size: 15px; }
+  .fly-section { padding: 8px 0; border-top: 1px solid var(--line); }
+  .fly-section:first-of-type { border-top: 0; }
+  .headline { font-weight: 700; font-size: 14px; color: var(--ink); }
+  .note { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .layer-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 13px; cursor: pointer; }
+  .flyout .row, .dispatch-pop .row, .menu .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .dash-sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 0; }
+
+  /* Inline text-action button primitive (no underline; distinct from pill buttons). */
+  .textlink {
+    appearance: none; -webkit-appearance: none;
+    background: none; border: 0; padding: 2px 4px; font: inherit; font-size: 14px; font-weight: 600; color: var(--blue-d);
+    text-decoration: none; cursor: pointer;
+  }
+  .textlink:hover { color: var(--blue); text-decoration: underline; }
+
+  /* Inline SVG forklift (ui/forkliftIcon.ts) used in place of the emoji on Drive buttons. */
+  .forklift-icon { display: inline-block; vertical-align: -0.2em; flex: none; }
+}
