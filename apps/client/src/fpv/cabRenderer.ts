@@ -11,26 +11,34 @@ import * as THREE from 'three';
 import {
   guide as simGuide,
   isRackSlot,
-  laneDir,
-  RACK_LEVEL_FORK_TARGETS,
   RACK_LEVEL_LABELS,
   rackLiftWindows,
   type Vehicle,
   type World,
-  type WorldMap,
 } from '@warehouse/sim';
 import type { GuideInfo, RenderOptions } from '../renderer.js';
-import { rackLiftFlashAlpha } from '../ui/rackLiftMinigame.js';
-import { arrowColor, BUBBLE_MS, CALLOUT_MS, calloutColor, guideUrgency, wrapBubbleText, type Callout, type RivalBubble } from '../render/fx.js';
+import { arrowColor, guideUrgency, type Callout, type RivalBubble } from '../render/fx.js';
+import { paintWarehouseFloor } from '../render/floorCanvas.js';
 import { forkHeightM, isoZ, ISO_PX_PER_M, liftWindowM, beamTopM, TILE_M } from '../render/liftGeometry.js';
-import { markerFade, VehiclePoseResolver, type Pose } from '../render/motion.js';
-import { Painter } from '../render/painter.js';
+import { markerFade, type Pose } from '../render/motion.js';
+import {
+  drawCalloutStack,
+  drawDockedLiftGauge,
+  drawEdgeChevron,
+  drawP0Stars,
+  drawPill,
+  drawPipFrame,
+  drawRackLiftFlash,
+  drawRivalLabels,
+  drawSpeechBubbles,
+} from '../render/overlay2d.js';
+import { PresentationState } from '../render/presentationState.js';
 import { conveyorTotes, drawCargoItem, drawCharger, drawCone, drawConveyorItem, drawRack, drawStruct, getSiteVisuals, teamColor } from '../render/scenery.js';
-import { dockParts, dockTruckFrame, rigParts, SimClock, type RigBox } from '../render/trucks.js';
+import { dockParts, dockTruckFrame, rigParts, type RigBox } from '../render/trucks.js';
+import type { PresentationFrame, ProjectFn } from '../render/types.js';
 import { footprintOf, modelOf, vehicleParts, type Part } from '../render/vehicles.js';
-import { WheelOdometer, type WheelMotion } from '../render/wheels.js';
 import { watchDevicePixelRatio, watchElementSize } from '../render/dpr.js';
-import { PrimRecorder, parseColor, type Prim } from './boxSink.js';
+import { PrimRecorder, parseColor, roleToMaterial, type Prim } from './boxSink.js';
 import {
   CAB_FOV,
   cabEye,
@@ -213,16 +221,22 @@ class ShadowBatch {
 
 /** Record one vehicle part into a prim recorder (wheels as true-scale axle cylinders). */
 function recordPart(rec: PrimRecorder, q: Part, a: number): void {
+  const prevMat = rec.material;
+  rec.material = roleToMaterial(q.role);
   const ya = a + (q.yaw ?? 0);
   if (q.shape === 'wheel' && q.axleM !== undefined) rec.axleWheel(q.cx, q.cy, q.len, q.wid, ya, q.axleM, q.hex);
   else if (q.shape === 'cyl') rec.cyl(q.cx, q.cy, q.len / 2, q.z0, q.h, q.hex);
   else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0);
+  rec.material = prevMat;
 }
 
 /** Record one dock-rig box (tyres / rims as true-scale wheels; rigs always drive along x). */
 function recordRigBox(rec: PrimRecorder, b: RigBox): void {
+  const prevMat = rec.material;
+  rec.material = b.wheel ? (b.wheel.role === 'tyre' ? 'matte' : 'metal') : 'satin';
   if (b.wheel) rec.axleWheel(b.x + b.w / 2, b.y + b.d / 2, b.w, b.d, 0, b.wheel.axleM, b.hex);
   else rec.aaBox(b.x, b.y, b.w, b.d, b.z0, b.h, b.hex);
+  rec.material = prevMat;
 }
 
 /** Instanced batch of unit boxes or cylinders with per-instance colour. */
@@ -368,6 +382,8 @@ class FlatBatch {
 export interface CabRendererInit {
   /** Element the cab canvases are stacked into (the iso canvas's parent, `#stage`). */
   container: HTMLElement;
+  /** Optional shared client presentation state; a private instance is created when omitted. */
+  presentation?: PresentationState;
 }
 
 export class CabRenderer {
@@ -375,12 +391,12 @@ export class CabRenderer {
   private readonly glCanvas: HTMLCanvasElement;
   private readonly overlay: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
-  private readonly pill: Painter;
   private readonly scene = new THREE.Scene();
   private readonly camera: THREE.PerspectiveCamera;
   private readonly forkCam: THREE.PerspectiveCamera;
-  private readonly tracker = new VehiclePoseResolver();
-  private readonly dockClock = new SimClock();
+  private readonly presentation: PresentationState;
+  private readonly ownsPresentation: boolean;
+  private readonly projectOverlay: ProjectFn = (gx, gy, zM) => this.worldToScreen(gx, gy, zM);
   private readonly rec = new PrimRecorder();
   private readonly meRec = new PrimRecorder();
   private readonly cleanup: Array<() => void> = [];
@@ -395,7 +411,6 @@ export class CabRenderer {
   private readonly glassRoundMat = shadedMaterial({ edges: false, transparent: true, opacity: 0.4 });
   /** Near-invisible faces with outlined edges for my own chassis (the hood must not hide the forks). */
   private readonly faintMat = shadedMaterial({ edges: true, transparent: true, opacity: 0.025 });
-  private readonly wheels = new WheelOdometer();
   private readonly sun = new THREE.DirectionalLight(0xffffff, 1.1);
   private shadowCatcher: THREE.Mesh | null = null;
 
@@ -431,12 +446,7 @@ export class CabRenderer {
   private dpr = 1;
   private pitch = REST_PITCH;
   private lastMs = 0;
-  private reducedMotion = false;
   private visible = false;
-  private callouts: Array<Callout & { born: number; slot?: number }> = [];
-  private lastCalloutMs = 0;
-  private bubbles: Array<RivalBubble & { born: number }> = [];
-  private poses = new Map<string, Pose>();
   /** Free-look offsets (rad) from dragging the cab view; spring back to 0 on release. */
   private lookYaw = 0;
   private lookPitch = 0;
@@ -454,7 +464,8 @@ export class CabRenderer {
     const ctx = this.overlay.getContext('2d');
     if (!ctx) throw new Error('Cab view: Canvas2D overlay context unavailable');
     this.ctx = ctx;
-    this.pill = new Painter(ctx, { x: 0, y: 0, zoom: 1 });
+    this.ownsPresentation = !o.presentation;
+    this.presentation = o.presentation ?? new PresentationState();
 
     // Throws a real error (caught by main.ts → falls back to iso with a notice) without WebGL.
     this.gl = new THREE.WebGLRenderer({ canvas: this.glCanvas, antialias: true, powerPreference: 'high-performance' });
@@ -529,20 +540,16 @@ export class CabRenderer {
       this.scene.add(m);
     }
 
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-      this.reducedMotion = mq.matches;
-      const onMq = (e: MediaQueryListEvent) => {
-        this.reducedMotion = e.matches;
-      };
-      mq.addEventListener('change', onMq);
-      this.cleanup.push(() => mq.removeEventListener('change', onMq));
-    }
     this.attachFreeLook();
     this.cleanup.push(watchElementSize(o.container, () => this.resize()));
     if (typeof window !== 'undefined') this.cleanup.push(watchDevicePixelRatio(window, () => this.resize()));
     this.resize();
     this.setVisible(false);
+  }
+
+  /** Shared (or private) presentation state backing this renderer. */
+  getPresentation(): PresentationState {
+    return this.presentation;
   }
 
   /** Drag (mouse / one finger) on the cab view to look around; releases spring back to the mast. */
@@ -596,18 +603,11 @@ export class CabRenderer {
   }
 
   pushCallout(c: Callout, nowMs: number): void {
-    this.callouts = this.callouts.filter((x) => nowMs - x.born < CALLOUT_MS);
-    // Over the cap: fade the oldest out quickly instead of deleting it at full opacity.
-    for (let i = 0; i < this.callouts.length - 3; i++) {
-      const old = this.callouts[i]!;
-      old.born = Math.min(old.born, nowMs - CALLOUT_MS * 0.85);
-    }
-    this.callouts.push({ ...c, born: nowMs });
+    this.presentation.pushCallout(c, nowMs);
   }
 
   pushBubble(b: RivalBubble, nowMs: number): void {
-    this.bubbles = this.bubbles.filter((x) => x.vid !== b.vid);
-    this.bubbles.push({ ...b, born: nowMs });
+    this.presentation.pushBubble(b, nowMs);
   }
 
   resize(): void {
@@ -634,6 +634,7 @@ export class CabRenderer {
 
   destroy(): void {
     for (const fn of this.cleanup.splice(0)) fn();
+    if (this.ownsPresentation) this.presentation.destroy();
     for (const b of [this.staticBox, this.staticCyl, this.dynBox, this.dynCyl, this.dynGlass, this.dynWheel, this.dynGlassCyl, this.dynGlassWheel, this.meBox, this.meCyl, this.meWheel, this.meGlass, this.meGlassCyl, this.meFaint]) b.dispose();
     this.shadows.dispose();
     this.floor?.geometry.dispose();
@@ -678,7 +679,8 @@ export class CabRenderer {
       mat.map?.dispose();
       mat.dispose();
     }
-    const tex = new THREE.CanvasTexture(this.paintFloor(map, world.siteId));
+    const { colorCanvas } = paintWarehouseFloor(map, world.siteId, { pxPerTile: FLOOR_PX_PER_TILE });
+    const tex = new THREE.CanvasTexture(colorCanvas);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = this.gl.capabilities.getMaxAnisotropy();
     this.floor = new THREE.Mesh(
@@ -706,125 +708,6 @@ export class CabRenderer {
     this.scene.add(this.shadowCatcher);
   }
 
-  /** Top-down replica of the iso `drawFloor` static layers (same palette & markings). */
-  private paintFloor(map: WorldMap, siteId: string | undefined): HTMLCanvasElement {
-    const vis = getSiteVisuals(siteId);
-    const W = map.w;
-    const H = map.h;
-    const S = Math.max(8, Math.min(FLOOR_PX_PER_TILE, Math.floor(4096 / Math.max(W, H))));
-    const cv = document.createElement('canvas');
-    cv.width = W * S;
-    cv.height = H * S;
-    const g = cv.getContext('2d')!;
-    const rect = (x0: number, y0: number, x1: number, y1: number, col: string) => {
-      g.fillStyle = col;
-      g.fillRect(x0 * S, y0 * S, (x1 - x0) * S, (y1 - y0) * S);
-    };
-    rect(0, 0, W, H, vis.floorBorder);
-    if (W > 2 && H > 2) {
-      rect(1, 1, W - 1, H - 1, vis.kfloor.ambient);
-      for (const a of map.areas) {
-        const col = vis.kfloor[a.kind];
-        if (col && col !== vis.kfloor.ambient) {
-          rect(Math.max(1, a.x), Math.max(1, a.y), Math.min(W - 1, a.x + a.w), Math.min(H - 1, a.y + a.h), col);
-        }
-      }
-      for (const h of map.hwyY) if (h >= 1 && h + 2 <= H - 1) rect(1, h, W - 1, h + 2, vis.hwyFill);
-      rect(4, 1, 6, H - 1, vis.hwyFill);
-      for (const hx of map.hwyX) if (hx >= 1 && hx + 1 <= W - 1) rect(hx, 1, hx + 1, H - 1, vis.hwyFill);
-    }
-    // grid
-    g.strokeStyle = vis.gridStroke;
-    g.lineWidth = 1;
-    g.beginPath();
-    for (let x = 0; x <= W; x++) {
-      g.moveTo(x * S + 0.5, 0);
-      g.lineTo(x * S + 0.5, H * S);
-    }
-    for (let y = 0; y <= H; y++) {
-      g.moveTo(0, y * S + 0.5);
-      g.lineTo(W * S, y * S + 0.5);
-    }
-    g.stroke();
-    // Baked ambient occlusion: soft dark halos where racks / structures meet the floor.
-    g.save();
-    g.shadowColor = 'rgba(15,23,42,0.45)';
-    g.shadowBlur = S * 0.35;
-    g.shadowOffsetX = W * S + S * 4;
-    g.fillStyle = '#000';
-    const off = -(W * S + S * 4);
-    for (const r of map.racks) g.fillRect(off + (r.x + 0.04) * S, (r.y + 0.04) * S, S * 0.92, S * 0.92);
-    for (const st of map.structs) g.fillRect(off + st.x * S, st.y * S, st.w * S, st.h * S);
-    g.restore();
-    // one-way lane chevrons
-    g.strokeStyle = 'rgba(71,85,105,0.55)';
-    g.lineWidth = Math.max(1, S * 0.05);
-    g.lineJoin = 'round';
-    g.beginPath();
-    for (let y = 1; y < H - 1; y++) {
-      for (let x = 1; x < W - 1; x++) {
-        if ((x + y) % 3) continue;
-        const d = laneDir(map, x, y);
-        if (!d) continue;
-        const cx = x + 0.5;
-        const cy = y + 0.5;
-        const px = -d[1];
-        const py = d[0];
-        g.moveTo((cx - d[0] * 0.1 + px * 0.15) * S, (cy - d[1] * 0.1 + py * 0.15) * S);
-        g.lineTo((cx + d[0] * 0.2) * S, (cy + d[1] * 0.2) * S);
-        g.lineTo((cx - d[0] * 0.1 - px * 0.15) * S, (cy - d[1] * 0.1 - py * 0.15) * S);
-      }
-    }
-    g.stroke();
-    // dashed highway centre lines
-    g.save();
-    g.setLineDash([S * 0.25, S * 0.25]);
-    g.strokeStyle = vis.hwyLaneDash;
-    g.lineWidth = Math.max(1, S * 0.05);
-    g.beginPath();
-    for (const h of map.hwyY) {
-      g.moveTo(1 * S, (h + 1) * S);
-      g.lineTo((W - 1) * S, (h + 1) * S);
-    }
-    g.moveTo(5 * S, 1 * S);
-    g.lineTo(5 * S, (H - 1) * S);
-    g.stroke();
-    // district outlines
-    g.setLineDash([S * 0.22, S * 0.18]);
-    g.lineWidth = Math.max(1.5, S * 0.07);
-    for (const a of map.areas) {
-      if (a.kind === 'office') continue;
-      g.strokeStyle = vis.kout[a.kind];
-      g.strokeRect(a.x * S, a.y * S, a.w * S, a.h * S);
-    }
-    g.restore();
-    // bay pads + charger pads
-    for (const b of map.bays) {
-      const isRet = b.id === 'RET';
-      const net = b.isTransferBay;
-      for (const t of b.tiles) {
-        g.fillStyle = isRet ? '#FEF3C7' : net ? '#C7D2FE' : '#BFD3F2';
-        g.fillRect(t.x * S, t.y * S, S, S);
-        g.strokeStyle = isRet ? '#D97706' : net ? '#6366F1' : '#3B82F6';
-        g.lineWidth = 1.5;
-        g.strokeRect(t.x * S + 1, t.y * S + 1, S - 2, S - 2);
-      }
-    }
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.font = `700 ${Math.round(S * 0.5)}px sans-serif`;
-    for (const c of map.chargers) {
-      g.fillStyle = '#BBF7D0';
-      g.fillRect(c.x * S, c.y * S, S, S);
-      g.strokeStyle = '#16A34A';
-      g.lineWidth = 1.5;
-      g.strokeRect(c.x * S + 1, c.y * S + 1, S - 2, S - 2);
-      g.fillStyle = '#15803D';
-      g.fillText('⚡', (c.x + 0.5) * S, (c.y + 0.5) * S);
-    }
-    return cv;
-  }
-
   // -------------------------------------------------------------------------------------------
   // Per frame
   // -------------------------------------------------------------------------------------------
@@ -840,19 +723,13 @@ export class CabRenderer {
       this.rebuildStatic(world);
     }
 
-    // Poses: same smoothing as the iso renderer (predicted pose for me, interpolation for rivals).
-    const poses = this.tracker.resolve(
-      world.t,
-      world.vehicles,
-      nowMs,
-      opts.myVid,
-      opts.myPose,
-      opts.rackLift?.active ? (opts.myVid ?? null) : null,
-    );
-    this.poses = poses;
+    // Shared presentation step: same smoothing, forks, wheels, and cargo lean as the iso view.
+    const frame = this.presentation.step(world, opts, nowMs);
+    const poses = frame.poses;
+    const reducedMotion = frame.reducedMotion;
     const meRaw = opts.myVid ? world.vehicles.find((v) => v.id === opts.myVid) : undefined;
     // Eased fork height for the cab camera, mast and fork-cam (the server steps it at 10 Hz).
-    const me = meRaw ? this.tracker.withFork(meRaw) : undefined;
+    const me = meRaw ? this.presentation.withFork(meRaw) : undefined;
     if (!me) {
       // Cab view only makes sense while driving; main.ts switches back to iso, draw nothing.
       this.gl.clear();
@@ -866,10 +743,10 @@ export class CabRenderer {
     const target = liftOn ? resolveLiftTarget(world, me, g, opts.rackLift) : null;
     const showLift = Boolean(target && (target.active || g?.inRange));
 
-    this.buildDynamic(world, opts, me, nowMs);
-    this.buildMe(me, myPose, world.siteId, nowMs);
-    this.buildFloorMarks(world, g, nowMs);
-    this.placeGuideBeam(g, world, me);
+    this.buildDynamic(world, opts, me, frame, nowMs);
+    this.buildMe(me, myPose, world.siteId, frame, nowMs);
+    this.buildFloorMarks(world, g, frame, nowMs);
+    this.placeGuideBeam(g, world, me, frame);
     this.placeLiftVisuals(me, myPose, target, showLift);
 
     // Camera.
@@ -879,13 +756,13 @@ export class CabRenderer {
       lifting: Boolean(target?.active),
       fork: me.fork ?? 0,
       pocketM,
-      reducedMotion: this.reducedMotion,
+      reducedMotion,
     });
-    this.pitch = this.reducedMotion ? tilt : damp(this.pitch, tilt, dtMs);
+    this.pitch = reducedMotion ? tilt : damp(this.pitch, tilt, dtMs);
     if (!this.looking) {
       // Spring the free-look back to straight down the mast.
-      this.lookYaw = this.reducedMotion ? 0 : damp(this.lookYaw, 0, dtMs, 260);
-      this.lookPitch = this.reducedMotion ? 0 : damp(this.lookPitch, 0, dtMs, 260);
+      this.lookYaw = reducedMotion ? 0 : damp(this.lookYaw, 0, dtMs, 260);
+      this.lookPitch = reducedMotion ? 0 : damp(this.lookPitch, 0, dtMs, 260);
     }
     this.camera.position.set(eye.x, eye.y, eye.z);
     this.camera.rotation.set(
@@ -901,13 +778,19 @@ export class CabRenderer {
     this.gl.clear();
     this.gl.render(this.scene, this.camera);
 
-    const pip = showLift && target && !this.reducedMotion ? this.pipRect() : null;
+    const pip = showLift && target && !reducedMotion ? this.pipRect() : null;
     if (pip && target) this.renderForkCam(me, myPose, pip);
 
-    this.drawOverlay(world, opts, me, g, target, showLift, pip, nowMs);
+    this.drawOverlay(world, opts, me, g, target, showLift, pip, frame, nowMs);
   }
 
-  private buildDynamic(world: World, opts: RenderOptions, me: Vehicle, nowMs: number): void {
+  private buildDynamic(
+    world: World,
+    opts: RenderOptions,
+    me: Vehicle,
+    frame: PresentationFrame,
+    nowMs: number,
+  ): void {
     const rec = this.rec;
     rec.clear();
     rec.alphaMul = 1;
@@ -926,14 +809,14 @@ export class CabRenderer {
       if (z0 === 0) this.shadows.add(px + 0.5, py + 0.5, 0.64, 0.64, 0);
     }
     // Conveyor totes.
-    const dockT = this.dockClock.update(world.t, nowMs);
+    const dockT = frame.smoothT;
     for (const tote of conveyorTotes(map.conveyors, dockT)) {
       rec.alphaMul = tote.alpha;
       drawConveyorItem(rec.asPainter(), tote.x, tote.y, 8.5, tote.index, world.siteId);
     }
     rec.alphaMul = 1;
     // Dock rigs (west receiving + east shipping).
-    const blink = this.reducedMotion ? true : Math.floor(nowMs / 380) % 2 === 0;
+    const blink = frame.reducedMotion ? true : Math.floor(nowMs / 380) % 2 === 0;
     const rigs: Array<{ dockX: number; cy: number; dir: 1 | -1; kind: 'ship' | 'net' | 'receive'; fill: number; departUntil: number; doorPallets: number | null }> = [];
     const parkedT = 0;
     for (const dk of map.westDocks) {
@@ -948,21 +831,21 @@ export class CabRenderer {
       rigs.push({ dockX: map.w - 0.95, cy: bay.y + 0.5, dir: 1, kind: net ? 'net' : 'ship', fill, departUntil: b?.departUntil ?? 0, doorPallets: null });
     }
     for (const r of rigs) {
-      const frame = r.dir < 0 ? dockTruckFrame(0, 0) : dockTruckFrame(dockT, r.departUntil);
-      if (!frame.visible || frame.alpha <= 0.01) continue;
-      rec.alphaMul = frame.alpha;
+      const rigFrame = r.dir < 0 ? dockTruckFrame(0, 0) : dockTruckFrame(dockT, r.departUntil);
+      if (!rigFrame.visible || rigFrame.alpha <= 0.01) continue;
+      rec.alphaMul = rigFrame.alpha;
       for (const b of rigParts({
         dockX: r.dockX,
         cy: r.cy,
-        dx: frame.dx,
+        dx: rigFrame.dx,
         dir: r.dir,
         kind: r.kind,
         fill: r.fill,
         blink,
-        gear: frame.gear,
-        braking: frame.braking,
-        chocked: frame.phase === 'docked',
-        doorPallets: frame.phase === 'docked' ? r.doorPallets : null,
+        gear: rigFrame.gear,
+        braking: rigFrame.braking,
+        chocked: rigFrame.phase === 'docked',
+        doorPallets: rigFrame.phase === 'docked' ? r.doorPallets : null,
       })) {
         recordRigBox(rec, b);
       }
@@ -985,14 +868,21 @@ export class CabRenderer {
     }
     // Rival vehicles: soft footprint shadows + full models.
     for (const v of world.vehicles) {
-      const p = this.poses.get(v.id);
+      const p = frame.poses.get(v.id);
       if (!p) continue;
       // No blob under my own truck: from the seat it reads as a grey pane over the floor.
       if (v.id === me.id) continue;
       const fp = footprintOf(modelOf(v.type));
       this.shadows.add(p.x + Math.cos(p.a) * fp.ox, p.y + Math.sin(p.a) * fp.ox, fp.len, fp.wid, p.a);
-      const motion = this.motionFor(v.id, p, nowMs);
-      for (const q of vehicleParts(this.tracker.withFork(v), p, nowMs, world.siteId, true, 0, { motion, lugs: Boolean(motion) })) recordPart(rec, q, p.a);
+      const motion = frame.wheelMotion.get(v.id);
+      const lean = frame.cargoLean.get(v.id);
+      for (const q of vehicleParts(this.presentation.withFork(v), p, nowMs, world.siteId, true, 0, {
+        motion,
+        lugs: Boolean(motion),
+        lean,
+      })) {
+        recordPart(rec, q, p.a);
+      }
     }
     this.shadows.end();
     const opaque = rec.prims.filter((p) => p.alpha >= 0.99);
@@ -1022,12 +912,6 @@ export class CabRenderer {
     this.sun.target.updateMatrixWorld();
   }
 
-  /** Wheel roll / steer for a vehicle (none under reduced motion: wheels sit still and straight). */
-  private motionFor(id: string, p: Pose, nowMs: number): WheelMotion | undefined {
-    const m = this.wheels.update(id, p, nowMs);
-    return this.reducedMotion ? undefined : m;
-  }
-
   /**
    * My own truck, seen from the seat. Same parts as the iso model, re-styled by `role`:
    * - mast rails / tie bars, forks + high-vis tips, wheels and hubs: solid (they are what you aim
@@ -1039,11 +923,22 @@ export class CabRenderer {
    * - overhead-guard posts / roof and the centre lift cylinder: dropped (at eye distance they
    *   filled half the screen).
    */
-  private buildMe(me: Vehicle, p: Pose, siteId: string | undefined, nowMs: number): void {
+  private buildMe(
+    me: Vehicle,
+    p: Pose,
+    siteId: string | undefined,
+    frame: PresentationFrame,
+    nowMs: number,
+  ): void {
     const rec = this.meRec;
     rec.clear();
-    const motion = this.motionFor(me.id, p, nowMs);
-    const parts = vehicleParts(me, p, nowMs, siteId, true, 0, { motion, lugs: Boolean(motion) });
+    const motion = frame.wheelMotion.get(me.id);
+    const lean = frame.cargoLean.get(me.id);
+    const parts = vehicleParts(me, p, nowMs, siteId, true, 0, {
+      motion,
+      lugs: Boolean(motion),
+      lean,
+    });
     const mastTop = Math.max(0, ...parts.filter((q) => q.role === 'mast').map((q) => q.z0 + q.h));
     for (const q of parts) {
       switch (q.role) {
@@ -1083,7 +978,12 @@ export class CabRenderer {
     this.meFaint.fill(rec.prims.filter((x) => x.alpha < 0.3));
   }
 
-  private buildFloorMarks(world: World, g: GuideInfo | null, nowMs: number): void {
+  private buildFloorMarks(
+    world: World,
+    g: GuideInfo | null,
+    frame: PresentationFrame,
+    nowMs: number,
+  ): void {
     this.rings.begin();
     this.discs.begin();
     for (const o of world.orders) {
@@ -1099,8 +999,8 @@ export class CabRenderer {
     }
     // Same pulse periods as the iso renderer (~0.94 s / ~1.6 s); these used to cycle every 150 /
     // 260 ms, a 4-7 Hz strobe in Cab View.
-    const mp = this.reducedMotion ? 0.5 : (Math.sin(nowMs / 150) + 1) / 2;
-    const smoothT = this.dockClock.update(world.t, nowMs);
+    const mp = frame.reducedMotion ? 0.5 : (Math.sin(nowMs / 150) + 1) / 2;
+    const smoothT = frame.smoothT;
     for (const m of world.markers) {
       const fade = markerFade(m.until, smoothT); // fade out over the last half game-minute
       if (fade <= 0) continue;
@@ -1108,7 +1008,7 @@ export class CabRenderer {
       this.rings.add(m.x + 0.5, m.y + 0.5, 0.5 + 0.35 * mp * (inc ? 1 : 0.6), inc ? '#DC2626' : '#D97706', fade);
     }
     if (g && g.x != null && g.y != null) {
-      const pulse = this.reducedMotion ? 0.5 : (Math.sin(nowMs / 260) + 1) / 2;
+      const pulse = frame.reducedMotion ? 0.5 : (Math.sin(nowMs / 260) + 1) / 2;
       this.rings.add(g.x + 0.5, g.y + 0.5, g.inRange ? 0.75 : 0.55 + 0.15 * pulse, g.inRange ? '#16A34A' : '#2563EB');
     }
     this.rings.end();
@@ -1122,13 +1022,18 @@ export class CabRenderer {
     return g.inRange ? '#16A34A' : arrowColor(g.kind, urgency);
   }
 
-  private placeGuideBeam(g: GuideInfo | null, world: World, me: Vehicle): void {
+  private placeGuideBeam(
+    g: GuideInfo | null,
+    world: World,
+    me: Vehicle,
+    frame: PresentationFrame,
+  ): void {
     if (!g || g.x == null || g.y == null) {
       this.guideBeam.visible = false;
       return;
     }
     // Up close the beam would wrap the camera in a coloured haze: only show it from a distance.
-    const p = this.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
+    const p = frame.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
     if (g.inRange || Math.hypot(g.x + 0.5 - p.x, g.y + 0.5 - p.y) < 2.2) {
       this.guideBeam.visible = false;
       return;
@@ -1234,11 +1139,13 @@ export class CabRenderer {
     target: LiftTarget | null,
     showLift: boolean,
     pip: { x: number; y: number; w: number; h: number } | null,
+    frame: PresentationFrame,
     nowMs: number,
   ): void {
     const ctx = this.ctx;
     const VW = this.VW;
     const VH = this.VH;
+    const viewport = { w: VW, h: VH };
     ctx.clearRect(0, 0, VW, VH);
 
     // Guide label / off-screen chevron.
@@ -1248,110 +1155,81 @@ export class CabRenderer {
       const s = this.worldToScreen(g.x + 0.5, g.y + 0.5, 3.4);
       const onScreen = s && s[0] > 40 && s[0] < VW - 40 && s[1] > 70 && s[1] < VH - 40;
       if (onScreen && s) {
-        if (label) this.pill.pill(label, s[0], s[1], col);
+        if (label) drawPill(ctx, label, s[0], s[1], col);
       } else {
-        this.drawEdgeChevron(me, g, col, label);
+        const myP = frame.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
+        drawEdgeChevron(ctx, {
+          myPose: myP,
+          targetX: g.x + 0.5,
+          targetY: g.y + 0.5,
+          color: col,
+          label,
+          viewport,
+        });
       }
     }
 
     // Rival callsigns + battery (Labels layer), like the zoomed-in iso view; nearby trucks only.
     if (opts.layers.labels) {
-      const myP = this.poses.get(me.id);
-      ctx.save();
-      ctx.font = '700 11px Inter, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      for (const v of world.vehicles) {
-        if (v.id === me.id) continue;
-        const p = this.poses.get(v.id);
-        if (!p || !myP || Math.hypot(p.x - myP.x, p.y - myP.y) > 14) continue;
-        const s = this.worldToScreen(p.x, p.y, 5.6);
-        if (!s || s[0] < 0 || s[0] > VW || s[1] < 0 || s[1] > VH) continue;
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = 'rgba(255,255,255,0.9)';
-        ctx.fillStyle = '#334155';
-        ctx.strokeText(v.id, s[0], s[1]);
-        ctx.fillText(v.id, s[0], s[1]);
-        const bat = Math.max(0, Math.min(100, v.battery));
-        ctx.fillStyle = 'rgba(15,23,42,0.18)';
-        ctx.fillRect(s[0] - 13, s[1] + 7, 26, 4);
-        ctx.fillStyle = bat < 20 ? '#DC2626' : bat < 40 ? '#D97706' : '#16A34A';
-        ctx.fillRect(s[0] - 13, s[1] + 7, (26 * bat) / 100, 4);
-      }
-      ctx.restore();
+      drawRivalLabels(ctx, {
+        vehicles: world.vehicles,
+        poses: frame.poses,
+        project: this.projectOverlay,
+        viewport,
+        myVid: me.id,
+        maxDistTiles: 14,
+        zM: 5.6,
+        includeSelf: false,
+        showChargeOutline: false,
+      });
     }
 
     // P0 stars over pallets in view.
-    for (const o of world.orders) {
-      if (!o.p0 || o.state === 'picked' || o.state === 'done') continue;
-      const s = o.slot;
-      const elevated = Boolean(opts.rackLiftEnabled && isRackSlot(s));
-      const zM = (elevated ? beamTopM((s.level ?? 0) as 0 | 1 | 2) : 0) + 2.1;
-      const px = elevated ? s.rx * 0.65 + s.ax * 0.35 : s.ax;
-      const py = elevated ? s.ry * 0.65 + s.ay * 0.35 : s.ay;
-      const pt = this.worldToScreen(px + 0.5, py + 0.5, zM);
-      if (pt) this.pill.star(pt[0], pt[1], 8, '#FBBF24');
-    }
-
-    // Rack-lift: fork cam frame + docked gauge + prompts.
-    if (showLift && target) {
-      if (pip) this.drawPipFrame(pip, target, me);
-      this.drawDockedGauge(target, me, Boolean(target.active));
-    }
-    const flash = opts.rackLift?.lastFlash(performance.now());
-    if (flash) {
-      const age = Math.max(0, performance.now() - flash.at);
-      const col = flash.grade === 'perfect' ? '#16A34A' : flash.grade === 'clean' ? '#0284C7' : '#EA580C';
-      ctx.save();
-      ctx.globalAlpha = rackLiftFlashAlpha(age);
-      this.pill.pill(flash.label, VW / 2, VH * 0.3 - (this.reducedMotion ? 0 : Math.min(28, (age / 1350) * 26)), col);
-      ctx.restore();
-    }
-
-    // Callouts float up from the lower centre (where your forks are).
-    // Stack from the newest (slot 0) with eased slots, so neither a new callout nor the oldest
-    // expiring jumps the rest of the stack by a whole row.
-    this.callouts = this.callouts.filter((c) => nowMs - c.born < CALLOUT_MS);
-    const cdt = this.lastCalloutMs > 0 ? Math.max(0, Math.min(100, nowMs - this.lastCalloutMs)) : 0;
-    this.lastCalloutMs = nowMs;
-    const cease = this.reducedMotion ? 1 : 1 - Math.exp(-cdt / 90);
-    const cn = this.callouts.length;
-    this.callouts.forEach((c, i) => {
-      const k = (nowMs - c.born) / CALLOUT_MS;
-      const target = cn - 1 - i;
-      c.slot = c.slot === undefined ? target : c.slot + (target - c.slot) * cease;
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, 1 - k * k);
-      this.pill.pill(c.text, VW / 2, VH * 0.58 - (this.reducedMotion ? 0 : k * 40) - c.slot * 26, calloutColor(c.tone));
-      ctx.restore();
+    drawP0Stars(ctx, {
+      orders: world.orders,
+      project: this.projectOverlay,
+      viewport,
+      rackLiftEnabled: opts.rackLiftEnabled,
+      hiddenOrders: opts.hiddenOrders,
+      radius: 8,
+      zOffsetM: 2.1,
     });
 
-    // Rival speech bubbles.
-    this.bubbles = this.bubbles.filter((b) => nowMs - b.born < BUBBLE_MS);
-    for (const b of this.bubbles) {
-      const p = this.poses.get(b.vid);
-      if (!p) continue;
-      const s = this.worldToScreen(p.x, p.y, 4.2);
-      if (!s) continue;
-      const lines = wrapBubbleText(b.text);
-      ctx.save();
-      ctx.font = '600 12px sans-serif';
-      const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 16;
-      const h = lines.length * 15 + 10;
-      const x = Math.max(8, Math.min(VW - w - 8, s[0] - w / 2));
-      const y = Math.max(8, s[1] - h);
-      ctx.fillStyle = 'rgba(255,255,255,0.95)';
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(x, y, w, h, 8);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#0F172A';
-      ctx.textBaseline = 'top';
-      lines.forEach((l, i) => ctx.fillText(l, x + 8, y + 6 + i * 15));
-      ctx.restore();
+    // Rack-lift: fork cam frame + docked gauge + flash badge (strictly using injected `nowMs`).
+    if (showLift && target) {
+      if (pip) drawPipFrame(ctx, { rect: pip, target, fork: me.fork ?? 0 });
+      drawDockedLiftGauge(ctx, {
+        target,
+        fork: me.fork ?? 0,
+        active: Boolean(target.active),
+        viewport,
+      });
     }
+    drawRackLiftFlash(ctx, {
+      rackLift: opts.rackLift,
+      nowMs,
+      reducedMotion: frame.reducedMotion,
+      anchor: [VW / 2, VH * 0.3],
+    });
+
+    // Floating driver callouts & rival speech bubbles (strictly timed by `nowMs`).
+    drawCalloutStack(ctx, {
+      callouts: frame.callouts,
+      nowMs,
+      reducedMotion: frame.reducedMotion,
+      anchor: [VW / 2, VH * 0.58],
+      style: 'pill',
+    });
+
+    drawSpeechBubbles(ctx, {
+      bubbles: frame.bubbles,
+      poses: frame.poses,
+      project: this.projectOverlay,
+      viewport,
+      nowMs,
+      zM: 4.2,
+      theme: 'card',
+    });
   }
 
   private guideLabel(world: World, me: Vehicle, g: GuideInfo, target: LiftTarget | null, opts: RenderOptions): string {
@@ -1373,128 +1251,5 @@ export class CabRenderer {
     }
     if (g.kind === 'charge') return g.inRange ? 'E · Charge' : 'Charger';
     return g.inRange ? 'Press E' : '';
-  }
-
-  /** Target behind / beside you: chevron on the screen edge pointing the way to turn. */
-  private drawEdgeChevron(me: Vehicle, g: GuideInfo, col: string, label: string): void {
-    const p = this.poses.get(me.id) ?? { x: me.px, y: me.py, a: me.angle };
-    const bearing = Math.atan2((g.y ?? 0) + 0.5 - p.y, (g.x ?? 0) + 0.5 - p.x);
-    let rel = bearing - p.a;
-    rel = Math.atan2(Math.sin(rel), Math.cos(rel)); // −π..π, + = to the right (y-down grid)
-    const ctx = this.ctx;
-    const cx = this.VW / 2;
-    const cy = this.VH * 0.42;
-    const r = Math.min(this.VW, this.VH) * 0.36;
-    const x = cx + Math.sin(rel) * r;
-    const y = cy - Math.cos(rel) * r * 0.6;
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(rel);
-    ctx.fillStyle = col;
-    ctx.strokeStyle = 'rgba(15,23,42,0.6)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, -16);
-    ctx.lineTo(13, 10);
-    ctx.lineTo(0, 4);
-    ctx.lineTo(-13, 10);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-    if (label) this.pill.pill(label, Math.max(80, Math.min(this.VW - 80, x)), Math.max(90, Math.min(this.VH - 120, y + 30)), col);
-  }
-
-  private drawPipFrame(r: { x: number; y: number; w: number; h: number }, target: LiftTarget, me: Vehicle): void {
-    const ctx = this.ctx;
-    const nwin = rackLiftWindows(target.level, { forkLiftMul: target.forkLiftMul, district: target.district });
-    const grade = liftGradeAt(me.fork ?? 0, nwin);
-    ctx.save();
-    ctx.strokeStyle = GRADE_COL[grade];
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.roundRect(r.x - 1.5, r.y - 1.5, r.w + 3, r.h + 3, 6);
-    ctx.stroke();
-    // Crosshair: the fork cam rides the carriage, so dead-centre = where the blades go.
-    ctx.strokeStyle = 'rgba(248,250,252,0.85)';
-    ctx.lineWidth = 1.25;
-    const cx = r.x + r.w / 2;
-    const cy = r.y + r.h / 2;
-    ctx.beginPath();
-    ctx.moveTo(cx - 18, cy);
-    ctx.lineTo(cx - 5, cy);
-    ctx.moveTo(cx + 5, cy);
-    ctx.lineTo(cx + 18, cy);
-    ctx.moveTo(cx, cy - 12);
-    ctx.lineTo(cx, cy - 4);
-    ctx.moveTo(cx, cy + 4);
-    ctx.lineTo(cx, cy + 12);
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(15,20,28,0.85)';
-    ctx.fillRect(r.x, r.y, r.w, 18);
-    ctx.font = '700 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#e2e8f0';
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    ctx.fillText(`FORK CAM · TARGET L${target.level + 1}`, r.x + 6, r.y + 9);
-    ctx.restore();
-  }
-
-  /** Compact mast gauge docked at the right edge, drawn from the server's grading windows. */
-  private drawDockedGauge(target: LiftTarget, me: Vehicle, active: boolean): void {
-    const ctx = this.ctx;
-    const nwin = rackLiftWindows(target.level, { forkLiftMul: target.forkLiftMul, district: target.district });
-    const fork = Math.max(0, Math.min(1, me.fork ?? 0));
-    const grade = liftGradeAt(fork, nwin);
-    const compact = this.VW <= 680;
-    const trackH = compact ? 150 : 180;
-    const trackW = 18;
-    const cardW = trackW + 44;
-    const cardH = trackH + 30;
-    const x = this.VW - cardW - 16;
-    const y = Math.max(compact ? 96 : 104, Math.min(this.VH - cardH - (compact ? 170 : 72), this.VH * 0.5 - cardH / 2 + 60));
-    const tx = x + 8;
-    const ty = y + 22;
-    const yOf = (f: number) => ty + (1 - Math.max(0, Math.min(1, f))) * trackH;
-    ctx.save();
-    ctx.fillStyle = 'rgba(15,20,28,0.92)';
-    ctx.strokeStyle = active ? GRADE_COL[grade] : '#64748b';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(x, y, cardW, cardH, 8);
-    ctx.fill();
-    ctx.stroke();
-    ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = active ? '#6ee7b7' : '#e2e8f0';
-    ctx.fillText(`LIFT L${target.level + 1}`, x + cardW / 2, y + 11);
-    ctx.fillStyle = 'rgba(9,13,20,0.96)';
-    ctx.fillRect(tx, ty, trackW, trackH);
-    const band = (half: number, fill: string) => {
-      const top = yOf(nwin.targetFork + half);
-      const bot = yOf(nwin.targetFork - half);
-      ctx.fillStyle = fill;
-      ctx.fillRect(tx + 1.5, top, trackW - 3, Math.max(3, bot - top));
-    };
-    band(nwin.cleanWindow, 'rgba(245,158,11,0.42)');
-    band(nwin.perfectWindow, 'rgba(16,185,129,0.88)');
-    ctx.font = '700 11px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.textAlign = 'left';
-    const levels = target.district === 'fast' ? 2 : 3;
-    for (let l = 0; l < levels; l++) {
-      const ly = yOf(RACK_LEVEL_FORK_TARGETS[l]);
-      ctx.fillStyle = l === target.level ? '#6ee7b7' : '#94a3b8';
-      ctx.fillText(`L${l + 1}`, tx + trackW + 6, ly);
-    }
-    const cy = yOf(fork);
-    ctx.fillStyle = '#f8fafc';
-    ctx.strokeStyle = GRADE_COL[grade];
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.roundRect(tx - 4, cy - 3, trackW + 8, 6, 2.5);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
   }
 }
