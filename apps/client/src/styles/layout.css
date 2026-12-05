@@ -7,10 +7,16 @@
   #stage { position: fixed; inset: 0; }
   canvas#world { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
   canvas#world.cone-mode { cursor: crosshair; }
-  /* Cab View (first-person): WebGL scene + 2D overlay stacked over the iso canvas. */
+  /* Unified 3D WebGL scene + 2D overlay stacked over the fallback iso canvas. */
+  canvas.world-gl,
+  canvas.world-overlay,
   canvas.cab-canvas,
   canvas.cab-overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  canvas.world-gl { cursor: grab; }
+  canvas.world-gl.cone-mode { cursor: crosshair; }
+  canvas.world-gl.cab-canvas,
   canvas.cab-canvas { cursor: default; }
+  canvas.world-overlay,
   canvas.cab-overlay { pointer-events: none; }
 
   /* ---- glass ---- */

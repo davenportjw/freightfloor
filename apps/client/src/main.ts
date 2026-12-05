@@ -23,7 +23,9 @@ import { guardedFrame } from './frameLoop.js';
 import { NetworkPoller } from './networkPoller.js';
 import { blocksDriving } from './ui/modal.js';
 import { WarehouseRenderer, type RenderGhost } from './renderer.js';
-import type { CabRenderer } from './fpv/cabRenderer.js';
+import { PresentationState } from './render/presentationState.js';
+import { Soundscape } from './audio/soundscape.js';
+import type { UnifiedWebGLRenderer } from './webgl/unifiedRenderer.js';
 import { GhostPlanner, ghostPolyline, ghostTarget } from './render/ghost.js';
 import {
   ClientStore,
@@ -283,8 +285,7 @@ function boot(): void {
         store.ui.orderNote = { text, until: now + ORDER_NOTE_MS };
         break;
       case 'popup':
-        renderer.pushCallout({ text, tone: kind === 'runSummary' ? 'good' : 'info' }, performance.now());
-        cab?.pushCallout({ text, tone: kind === 'runSummary' ? 'good' : 'info' }, performance.now());
+        presentation.pushCallout({ text, tone: kind === 'runSummary' ? 'good' : 'info' }, performance.now());
         break;
       default:
         // 'banner' is derived from state (floor banner); 'drop' shows nothing.
@@ -311,23 +312,45 @@ function boot(): void {
     },
   );
 
-  // ---- renderer -----------------------------------------------------------
+  // ---- shared presentation, soundscape, and renderers ----------------------
+  const presentation = new PresentationState({
+    visualSettings: {
+      shiftLighting: store.isShiftLightingEnabled(),
+      visualFx: store.isVisualFxEnabled(),
+    },
+  });
+  const soundscape = new Soundscape({
+    enabled: store.isSoundEnabled(),
+    volume: store.soundVolume(),
+  });
+  const unlockSound = (): void => soundscape.unlock();
+  window.addEventListener('pointerdown', unlockSound, { passive: true });
+  window.addEventListener('keydown', unlockSound, { passive: true });
+
+  const onSelectVehicle = (vid: string | null) => store.select(vid);
+  const onClickTile = (x: number, y: number) => {
+    send({ type: 'manager', op: 'cone', x, y });
+  };
+  // Right-click removes one of *my* cones (a left-click on any cone also toggles it off).
+  const onRightClickTile = (x: number, y: number) => {
+    const mine = store.floorOrdersNow()?.cones.mine ?? [];
+    if (mine.includes(`${x},${y}`)) send({ type: 'manager', op: 'cone', x, y });
+  };
+  const onFollowLost = () => {
+    if (store.ui.followVid === null) return;
+    store.ui.followVid = null;
+    store.changed();
+  };
+
+  // Lean Canvas2D renderer shares PresentationState: renders instant boot frames and serves
+  // as automatic emergency fallback when ?gfx=2d is set or WebGL is unavailable.
   const renderer = new WarehouseRenderer({
     canvas,
-    onSelectVehicle: (vid) => store.select(vid),
-    onClickTile: (x, y) => {
-      send({ type: 'manager', op: 'cone', x, y });
-    },
-    // Right-click removes one of *my* cones (a left-click on any cone also toggles it off).
-    onRightClickTile: (x, y) => {
-      const mine = store.floorOrdersNow()?.cones.mine ?? [];
-      if (mine.includes(`${x},${y}`)) send({ type: 'manager', op: 'cone', x, y });
-    },
-    onFollowLost: () => {
-      if (store.ui.followVid === null) return;
-      store.ui.followVid = null;
-      store.changed();
-    },
+    presentation,
+    onSelectVehicle,
+    onClickTile,
+    onRightClickTile,
+    onFollowLost,
   });
 
   // ---- actions & polling --------------------------------------------------
@@ -390,29 +413,75 @@ function boot(): void {
 
   const rackLift = new RackLiftController();
 
-  // ---- Cab View (first-person) ----------------------------------------------
-  // three.js + the cab renderer are a separate chunk, fetched the first time the player drives in
-  // the cab. A missing WebGL context is a real error: we switch back to iso and say so.
-  let cab: CabRenderer | null = null;
-  let cabLoading = false;
-  let cabFailed = false;
-  function ensureCab(): void {
-    if (cab || cabLoading || cabFailed) return;
-    cabLoading = true;
-    import('./fpv/cabRenderer.js')
+  // ---- Unified 3D WebGL Engine (Iso + Cab + 450 ms CameraMorph) -------------
+  // Three.js + UnifiedWebGLRenderer stay in a lazy chunk for fast initial paint. Default is 3D
+  // WebGL (unless `?gfx=2d`); Canvas2D handles boot frames and automatic fallback if WebGL fails.
+  const preferWebGL = store.gfxOverride() !== '2d';
+  let unified: UnifiedWebGLRenderer | null = null;
+  let unifiedLoading = false;
+  let unifiedFailed = false;
+  let unifiedError = '';
+  const activeCameraRenderer = () => (preferWebGL && unified ? unified : renderer);
+
+  function ensureUnified(explicitCabRequest = false): void {
+    if (unified || unifiedLoading) return;
+    if (unifiedFailed) {
+      if (explicitCabRequest && store.isCabViewActive()) {
+        store.setCabView(false);
+        notify('error', 'Cab View unavailable on this device', unifiedError || 'WebGL unavailable');
+      }
+      return;
+    }
+    unifiedLoading = true;
+    import('./webgl/unifiedRenderer.js')
       .then((m) => {
-        cab = new m.CabRenderer({ container: canvas.parentElement ?? document.body });
+        const engine = new m.UnifiedWebGLRenderer({
+          container: canvas.parentElement ?? document.body,
+          anchorCanvas: canvas,
+          presentation,
+          initialViewMode: store.isCabViewActive() ? 'cab' : 'iso',
+          visualSettings: {
+            shiftLighting: store.isShiftLightingEnabled(),
+            visualFx: store.isVisualFxEnabled(),
+          },
+          onSelectVehicle,
+          onClickTile,
+          onRightClickTile,
+          onFollowLost,
+        });
+        const snap = renderer.cameraSnapshot();
+        if (snap.x !== 0 || snap.y !== 0) {
+          const w = store.world;
+          engine.syncCameraFrom(snap, `${w.siteId}:${w.map.w}x${w.map.h}`);
+        }
+        if (store.ui.followVid) {
+          engine.follow(store.ui.followVid);
+        }
+        unified = engine;
+        if (preferWebGL) {
+          canvas.style.display = 'none';
+          engine.setVisible(true);
+        } else {
+          const useCabNow = store.isCabViewActive();
+          engine.setVisible(useCabNow);
+          canvas.style.display = useCabNow ? 'none' : 'block';
+        }
       })
       .catch((err: unknown) => {
-        cabFailed = true;
-        console.error('Cab View failed to start', err);
-        store.setCabView(false);
-        notify('error', 'Cab View unavailable on this device', err instanceof Error ? err.message : String(err));
+        unifiedFailed = true;
+        unifiedError = err instanceof Error ? err.message : String(err);
+        canvas.style.display = 'block';
+        console.warn('Unified WebGL renderer unavailable; staying on Canvas2D fallback.', err);
+        if (explicitCabRequest || store.isCabViewActive()) {
+          store.setCabView(false);
+          notify('error', 'Cab View unavailable on this device', unifiedError);
+        }
       })
       .finally(() => {
-        cabLoading = false;
+        unifiedLoading = false;
       });
   }
+  if (preferWebGL) ensureUnified(false);
 
   const actions = createSessionActions({
     store,
@@ -422,10 +491,18 @@ function boot(): void {
     send,
     notify,
     setSwitching,
-    zoomBy: (f) => renderer.zoomBy(f),
-    fit: () => renderer.fit(),
-    follow: (vid) => renderer.follow(vid),
-    panTo: (x, y) => renderer.panTo(x, y),
+    zoomBy: (f) => activeCameraRenderer().zoomBy(f),
+    fit: () => activeCameraRenderer().fit(),
+    follow: (vid) => {
+      renderer.follow(vid);
+      unified?.follow(vid);
+    },
+    panTo: (x, y) => activeCameraRenderer().panTo(x, y),
+    onSoundEnabledChange: (on) => {
+      soundscape.setEnabled(on);
+      if (on) soundscape.unlock();
+    },
+    onSoundVolumeChange: (v) => soundscape.setVolume(v),
     pollNetwork,
     refreshDaily,
     switchHelpTab: (tab) => help.switchTab(tab),
@@ -520,6 +597,12 @@ function boot(): void {
       store.ui.dispatchOpen = false;
     }
     syncSiteTheme();
+    const visSettings = {
+      shiftLighting: store.isShiftLightingEnabled(),
+      visualFx: store.isVisualFxEnabled(),
+    };
+    presentation.setVisualSettings(visSettings);
+    unified?.setVisualSettings(visSettings);
     document.body.dataset.mode = mode;
     document.body.classList.toggle('hud-minimal', store.ui.hudMinimal);
     scrim.hidden = !(ov === 'pick' || ov === 'standings' || ov === 'results');
@@ -784,14 +867,20 @@ function boot(): void {
     send,
     notify,
     setSwitching,
-    clearFollow: () => renderer.follow(null),
+    clearFollow: () => {
+      renderer.follow(null);
+      unified?.follow(null);
+    },
     pushCallout: (c, nowMs) => {
-      renderer.pushCallout(c, nowMs);
-      cab?.pushCallout(c, nowMs);
+      presentation.pushCallout(c, nowMs);
     },
     pushBubble: (b, nowMs) => {
-      renderer.pushBubble(b, nowMs);
-      cab?.pushBubble(b, nowMs);
+      presentation.pushBubble(b, nowMs);
+    },
+    onSimEvent: (ev, nowMs) => {
+      const myVid = store.renderMyVid();
+      presentation.onSimEvent(ev, store.world, myVid, nowMs, store.you?.clientId ?? null);
+      soundscape.playEvent(ev, myVid);
     },
     getDisplayName: () => displayName,
     setDisplayName: (name) => {
@@ -824,6 +913,11 @@ function boot(): void {
 
   // ---- render loop --------------------------------------------------------
   let lastFrame = performance.now();
+  let lastRackFlashUntil = 0;
+  let lastSoundFork: number | null = null;
+  let lastSoundForkVid: string | null = null;
+  let lastSoundCargoCount: number | null = null;
+  let lastSoundCargoVid: string | null = null;
   // No per-welcome refit: the renderer refits itself when the map (site or size) changes.
   const ghostPlanner = new GhostPlanner();
   /** Opt-in per-frame motion diagnostics (`?motionlog=1`): rendered pose, ack error, camera. */
@@ -858,15 +952,53 @@ function boot(): void {
     if (me && predicting) input.predict(store.world, me, elapsed);
     input.tick(now, document.hasFocus(), Boolean(me && Math.abs(me.speedNow) > 0.001));
     const cabWanted = store.isCabViewActive();
-    if (cabWanted) ensureCab();
-    const useCab = Boolean(cabWanted && cab);
-    if (cab && cab.isVisible() !== useCab) cab.setVisible(useCab);
+    if (cabWanted) ensureUnified(true);
     // Lift Mode: the player's toggle, or forced on in the cab. Ungraded sites → PRACTICE flashes.
     const rackLiftEnabled = store.isRackLiftActive();
     rackLift.practice = rackLiftEnabled && !store.isRackLiftGraded();
     rackLift.step(elapsed, store.world, me, rackLiftEnabled);
+
+    // Strictly read-only procedural Web Audio hooks (muted by default; zero clock writes).
+    const liftFlash = rackLift.lastFlash(now);
+    if (liftFlash && liftFlash.untilMs !== lastRackFlashUntil) {
+      lastRackFlashUntil = liftFlash.untilMs;
+      soundscape.playRackLift(liftFlash.grade);
+    }
+    if (me) {
+      const curFork = presentation.fork(me.id, me.fork);
+      const forkRate =
+        lastSoundFork !== null && lastSoundForkVid === me.id && elapsed > 0
+          ? (curFork - lastSoundFork) / (elapsed / 1000)
+          : 0;
+      lastSoundFork = curFork;
+      lastSoundForkVid = me.id;
+      soundscape.updateMotion(Math.abs(me.speedNow), input.isBoostHeld(), forkRate, now);
+      const cargoCount = me.cargo?.length ?? 0;
+      if (lastSoundCargoVid === me.id && lastSoundCargoCount !== null && cargoCount !== lastSoundCargoCount) {
+        soundscape.playPickDrop(cargoCount > lastSoundCargoCount ? 'pick' : 'drop');
+      }
+      lastSoundCargoVid = me.id;
+      lastSoundCargoCount = cargoCount;
+    } else {
+      lastSoundFork = null;
+      lastSoundForkVid = null;
+      lastSoundCargoVid = null;
+      lastSoundCargoCount = null;
+      soundscape.updateMotion(0, false, 0, now);
+    }
+
     const myPose = me && predicting ? input.visualPose(me) : null;
-    (useCab && cab ? cab : renderer).render(
+    const useUnified = Boolean(unified && (preferWebGL || cabWanted));
+    if (unified) {
+      unified.setViewMode(cabWanted ? 'cab' : 'iso', now);
+      if (unified.isVisible() !== useUnified) unified.setVisible(useUnified);
+      const wantCanvas2d = !useUnified;
+      const canvasDisplay = wantCanvas2d ? 'block' : 'none';
+      if (canvas.style.display !== canvasDisplay) canvas.style.display = canvasDisplay;
+    }
+    const useCab = Boolean(useUnified && cabWanted);
+    const activeRenderer = useUnified && unified ? unified : renderer;
+    activeRenderer.render(
       store.world,
       {
         layers: store.layers,
@@ -889,7 +1021,7 @@ function boot(): void {
       now,
     );
     if (motionLog && me) {
-      const cam = renderer.cameraSnapshot();
+      const cam = activeCameraRenderer().cameraSnapshot();
       const p = myPose ?? { x: me.px, y: me.py, a: me.angle };
       motionLog.push({
         t: now,
@@ -907,7 +1039,7 @@ function boot(): void {
         s: me.speedNow,
         rivals: useCab
           ? 0
-          : [...renderer.renderedPoses()]
+          : [...activeCameraRenderer().renderedPoses()]
               .filter(([id]) => id !== me.id)
               .map(([id, rp]) => [id, Math.round(rp.x * 1e4) / 1e4, Math.round(rp.y * 1e4) / 1e4]),
       });
@@ -1171,6 +1303,7 @@ function boot(): void {
   });
   window.addEventListener('resize', () => {
     renderer.resize();
+    unified?.resize();
     for (const p of flyouts.panels) p.onViewportResize();
     help.update();
   });
