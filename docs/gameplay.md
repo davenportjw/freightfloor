@@ -265,7 +265,7 @@ The HUD has two layouts, chosen automatically (`hudMode` in `apps/client/src/ui/
 
 **Cab View (first person, `cabView`, default off)**:
 - Toggle with **`P`**, **☰ → View → Cab View**, **☰ → Settings → Camera → Cab View**, or **🪑 Cab View** on the `#help` Intro page (`[data-role="intro-cab-view"]`). Persisted in `localStorage['warehouse.camera.cabView']`; `?view=cab|iso` (or `?cab=1|0`) overrides. Cab View only draws while you drive. Floor mode always uses the iso view.
-- The camera sits at the operator seat looking down the mast (`apps/client/src/fpv/`). three.js is a separate lazily-loaded chunk, so iso-only players never download it. Without WebGL, the client switches back to iso and shows a "Cab View unavailable" error.
+- The camera sits at the operator seat looking down the mast on the unified Three.js WebGL stage (`apps/client/src/webgl/unifiedRenderer.ts`), transitioning smoothly via a 450 ms `CameraMorph` (instant under `prefers-reduced-motion`). Under `?gfx=2d` or without WebGL, the client uses the lean Canvas2D fallback and shows a "Cab View unavailable" error if Cab View is requested without WebGL.
 - The world uses the same shapes and site palettes as the iso view: racks, structs, pallets, dock rigs and forklifts are recorded from the same scenery builders (`drawRack`, `drawCargoItem`, `rigParts`, `vehicleParts`, …) into instanced 3D boxes.
 - Controls: keyboard tank steering is unchanged (W/S throttle, A/D steer). In the cab, the touch stick is **throttle + steer** (up = go, sideways = turn) instead of an absolute direction. The camera turns with the truck, so an absolute `moveAngle` would keep re-aiming as you turn.
 - Drag the cab view (mouse or one finger) to look around. Release, and it springs back down the mast. Nearby rival callsigns and battery bars follow the **Labels** layer.
@@ -308,7 +308,14 @@ The menu (`#menu`) opens flyouts beside it:
 | Floor | **Team Standings** (`B`) · Fleet · Drivers (online count) · Value created · Network (live sites, Switch) |
 | View | Layers ▸ (Routes · Traffic heat · Labels · Ghost planner) · Day history (`H`, the drawer) · HUD Full / Minimal (`V`) · Drive camera (`R`, `Fixed floor` / `Forklift up`) · Cab View (`P`, first person) |
 | Co-Pilot | Tune Co-Pilot (`G`, Co-Pilot & Agent Designer modal) |
-| Game | Settings (camera fit/zoom, Drive Camera orientation toggle, Rack Lift Minigame, Dispatcher's Call) · Leaderboard & awards (`L`) · How to play (`?`) |
+| Game | Settings (Camera, Visuals & Sound, Gameplay) · Leaderboard & awards (`L`) · How to play (`?`) · What's new |
+
+- **Settings (`☰ → Settings`) — Visuals & Sound**:
+  - **Shift Lighting** (default **ON**, `localStorage['warehouse.gfx.shiftLighting']`): subtle architectural daylight progression synced read-only to the shard's 480-minute shift clock (morning → midday → golden shift change → cool twilight with forklift headlights, amber beacons, and charger glows, maintaining a `>= 75%` readability floor). Turning it **OFF** locks constant midday daylight.
+  - **Particles & Lean** (default **ON**, `localStorage['warehouse.gfx.fx']`): tire skid marks, boost dust, delivery/impact bursts, and inertia-driven cargo stack lean while driving.
+  - **Sound FX** (default **OFF** — muted by default, `localStorage['warehouse.audio.enabled']`) + **Volume** slider (`0–100%`, default **45%**, `localStorage['warehouse.audio.volume']`): zero-asset procedural Web Audio synthesis for the electric forklift motor, hydraulic mast, and gameplay cues (ascending combo fares, precision stops, rack-lift grades, picks/drops, trailer closers, incidents). Unlocks only on a user gesture and auto-suspends while the tab is hidden.
+  - **2D Debug Fallback (`?gfx=2d`)**: the client renders on the unified Three.js WebGL engine by default (falling back automatically to Canvas2D if WebGL is unavailable). Append `?gfx=2d` to the URL to force the lean Canvas2D fallback renderer for debugging (`?gfx=3d` explicitly selects WebGL).
+  - **Reduced Motion (`prefers-reduced-motion: reduce`)**: automatically respected across the renderer and HUD — Iso ↔ Cab transitions snap without the 450 ms morph, particles/skids/live cargo lean and pulsing beacons are suppressed, Cab View skips head tilt and Fork Cam PiP, and CSS HUD micro-animations are disabled.
 
 - **Team Standings** (`#standFly`, formerly the Strategy board): every AI driving style and the Humans, ranked by orders/hr **per truck** (so a style does not win by headcount), from the server's `stats.board`. Clicking a row highlights that team on the floor.
 - **🏆 Leaderboard & awards** (`[data-action="open-leaderboard-modal"]`, `L`) opens the **Full-Screen Leaderboard & Silly Superlatives** modal (`#leaderboardModal`). It shows Live Shift Standings, Floor Superlatives & Silly Awards, and Cross-Site Network Champions & Shift Hall of Fame.
