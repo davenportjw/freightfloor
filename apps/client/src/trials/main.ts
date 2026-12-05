@@ -23,10 +23,20 @@ import {
   type TrialEvent,
   type TrialLevel,
 } from '@warehouse/sim';
-import { WarehouseRenderer, type RenderOptions } from '../renderer.js';
+import { WarehouseRenderer } from '../renderer.js';
+import { PresentationState } from '../render/presentationState.js';
 import type { Pose } from '../render/motion.js';
 import { forkHeightM, isoZ } from '../render/liftGeometry.js';
 import { CARGO_TIER_Z, cargoOffset } from '../render/vehicles.js';
+import { Soundscape } from '../audio/soundscape.js';
+import {
+  readShiftLightingPref,
+  readSoundEnabledPref,
+  readSoundVolumePref,
+  readVisualFxPref,
+  resolveGfxOverride,
+} from '../state/storage.js';
+import type { UnifiedRenderOptions, UnifiedWebGLRenderer } from '../webgl/unifiedRenderer.js';
 import { StackWhip, TrialFx } from './fx.js';
 import { batteryHud, challengeIntent, drawChallengeWorld, drawFog, mechanicTags, stackSummary } from './challenges.js';
 import { TrialGhosts } from './ghosts.js';
@@ -115,11 +125,63 @@ const GHOST_FOG_DIM = 0.75;
 /** Ghost clock (level seconds): follows the drawn player pose, keeps running after the finish. */
 let ghostT = 0;
 
+const presentation = new PresentationState({
+  visualSettings: {
+    shiftLighting: readShiftLightingPref(),
+    visualFx: readVisualFxPref(),
+  },
+});
+const soundscape = new Soundscape({
+  enabled: readSoundEnabledPref(),
+  volume: readSoundVolumePref(),
+});
+const unlockSound = (): void => soundscape.unlock();
+window.addEventListener('pointerdown', unlockSound, { passive: true });
+window.addEventListener('keydown', unlockSound, { passive: true });
+
 const renderer = new WarehouseRenderer({
   canvas: els.canvas,
+  presentation,
   onSelectVehicle: () => {},
   onClickTile: () => {},
 });
+
+const preferWebGL = resolveGfxOverride() !== '2d';
+let unified: UnifiedWebGLRenderer | null = null;
+if (preferWebGL) {
+  import('../webgl/unifiedRenderer.js')
+    .then((m) => {
+      const engine = new m.UnifiedWebGLRenderer({
+        container: els.canvas.parentElement ?? document.body,
+        anchorCanvas: els.canvas,
+        presentation,
+        initialViewMode: 'iso',
+        visualSettings: {
+          shiftLighting: readShiftLightingPref(),
+          visualFx: readVisualFxPref(),
+        },
+        onSelectVehicle: () => {},
+        onClickTile: () => {},
+      });
+      const snap = renderer.cameraSnapshot();
+      if (snap.x !== 0 || snap.y !== 0) {
+        const w = trial.world;
+        engine.syncCameraFrom(snap, `${w.siteId}:${w.map.w}x${w.map.h}`);
+      }
+      els.canvas.style.display = 'none';
+      engine.setVisible(true);
+      unified = engine;
+    })
+    .catch((err: unknown) => {
+      els.canvas.style.display = 'block';
+      console.warn('Floor Trials WebGL unavailable; using Canvas2D fallback.', err);
+    });
+}
+window.addEventListener('resize', () => {
+  renderer.resize();
+  unified?.resize();
+});
+let lastSoundFork: number | null = null;
 
 function poseOf(tr: Trial): Pose {
   return { x: tr.vehicle.px, y: tr.vehicle.py, a: tr.vehicle.angle };
@@ -177,6 +239,10 @@ function startLevel(id: string): void {
   freezeUntil = 0;
   whip.reset();
   fx.clear();
+  presentation.clear();
+  lastSoundFork = null;
+  renderer.onMapRebuilt();
+  unified?.onMapRebuilt();
   els.toasts.innerHTML = '';
   els.result.hidden = true;
   els.levelName.textContent = `${trial.level.num}. ${trial.level.name}`;
@@ -211,16 +277,57 @@ function drainEvents(now: number): void {
     if (ev.seq <= seenSeq) continue;
     seenSeq = ev.seq;
     if (ev.kind !== 'won' && ev.kind !== 'failed') toast(ev);
+    if (ev.kind === 'pick') soundscape.playPickDrop('pick');
+    if (ev.kind === 'drop' || ev.kind === 'stow') {
+      soundscape.playPickDrop('drop');
+      if (!reducedMotion() && readVisualFxPref()) {
+        const px = ev.x != null ? ev.x + 0.5 : trial.vehicle.px;
+        const py = ev.y != null ? ev.y + 0.5 : trial.vehicle.py;
+        presentation.particles.emitBurst('delivery', px, py, 0.9);
+      }
+    }
+    if (ev.kind === 'won') {
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'trailer_closer', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
+    }
+    if (ev.kind === 'topple') {
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'hazard', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
+    }
     if (ev.kind === 'rack_warn') fx.kick(4, now);
     if (ev.kind === 'rack_fall' && ev.x != null && ev.y != null) {
       fx.kick(10, now);
       fx.dust(ev.x + 0.5, ev.y + 0.5, 1.8, now);
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'incident', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
     }
-    if (ev.kind === 'crash') fx.kick(11, now);
-    if (ev.kind === 'traffic') fx.kick(8, now);
+    if (ev.kind === 'crash') {
+      fx.kick(11, now);
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'incident', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
+    }
+    if (ev.kind === 'traffic') {
+      fx.kick(8, now);
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'incident', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
+    }
     if (ev.kind === 'shatter' && ev.x != null && ev.y != null) {
       fx.kick(9, now);
       fx.dust(ev.x + 0.5, ev.y + 0.5, 1.4, now);
+      soundscape.playEvent(
+        { seq: ev.seq, t: ev.t, type: 'incident', vid: trial.vehicle.id, text: ev.text },
+        trial.vehicle.id,
+      );
     }
   }
 }
@@ -344,7 +451,17 @@ function frame(now: number): void {
   }
   whip.step(trial.state.sway, trial.vehicle.cargo.length, dt, reducedMotion());
   const shake = fx.shakeOffset(now);
-  els.canvas.style.transform = shake.x || shake.y ? `translate(${shake.x.toFixed(1)}px, ${shake.y.toFixed(1)}px)` : '';
+  const shakeTf = shake.x || shake.y ? `translate(${shake.x.toFixed(1)}px, ${shake.y.toFixed(1)}px)` : '';
+  if (unified) {
+    unified.setCanvasTransform(shakeTf);
+  } else {
+    els.canvas.style.transform = shakeTf;
+  }
+  const curFork = presentation.fork(trial.vehicle.id, trial.vehicle.fork);
+  const forkRate = lastSoundFork !== null && dt > 0 ? (curFork - lastSoundFork) / (dt / 1000) : 0;
+  lastSoundFork = curFork;
+  const boosting = keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('Space');
+  soundscape.updateMotion(live ? Math.abs(trial.vehicle.speedNow) : 0, live && boosting, forkRate, now);
   const cur = poseOf(trial);
   const k = Math.min(1, acc / STEP_MS);
   let da = cur.a - prevPose.a;
@@ -360,7 +477,7 @@ function frame(now: number): void {
   const guide = trialGuide(trial);
   const dark = trial.level.visibility;
   const simT = trial.state.t + (trial.state.status === 'running' ? k * 0.1 : 0);
-  const opts: RenderOptions = {
+  const opts: UnifiedRenderOptions = {
     layers: { routes: false, traffic: false, labels: !dark, ghost: false },
     highlightStrategy: null,
     selectedVid: null,
@@ -374,6 +491,7 @@ function frame(now: number): void {
     myPose: pose,
     cargoLean: whip.lean(trial.state.sway),
     hiddenOrders: fx.hidden,
+    darkVisibility: dark,
     // Ghost trails are floor paint (under racks and trucks). Under Lights Out fog they and the ghost
     // trucks are drawn over the fog, slightly dimmer, so the teaching ghost still shows the line.
     floorFx: dark ? undefined : (pt) => ghosts.drawFloor(pt, ghostT),
@@ -389,7 +507,7 @@ function frame(now: number): void {
     minimalChrome: true,
     markerFilter: (m) => !fx.landingOn(m.x, m.y),
   };
-  renderer.render(trial.world, opts, now);
+  (unified ?? renderer).render(trial.world, opts, now);
   updateHud();
   requestAnimationFrame(frame);
 }
