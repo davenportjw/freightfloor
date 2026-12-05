@@ -14,20 +14,9 @@
  * while `modalOpen`). So the layer named here is always the one actually visible on top, and
  * Enter never acts on an invisible sheet.
  */
-import type { ActiveOverlay } from './mode.js';
+import type { ActiveOverlay, TopLayer } from './types.js';
 
-export type TopLayer =
-  | 'intro'
-  | 'results'
-  | 'pick'
-  | 'agentDesigner'
-  | 'leaderboard'
-  | 'dispatchersCall'
-  | 'a2ui'
-  | 'chat'
-  | 'standings'
-  | 'menu'
-  | null;
+export type { ActiveOverlay, TopLayer } from './types.js';
 
 /** The documented priority list (highest first). */
 export const LAYER_PRIORITY: readonly Exclude<TopLayer, null>[] = [

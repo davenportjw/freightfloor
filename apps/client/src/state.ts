@@ -8,23 +8,21 @@
 import type { DriveCameraMode } from './render/iso.js';
 export type { DriveCameraMode };
 import {
-  dequantiseCoord,
   type A2uiScreenMessage,
   type AgentDirective,
   type BoardRow,
   type BrainHealthMessage,
   type CommandEchoMessage,
+  type DailyBoardResponse,
   type DeltaMessage,
   type DispatchSourceZone,
   type DispatchTargetBay,
   type EvictionReason,
   type FloorOrdersStatus,
-  type HeatLayer,
   type LeaderboardEntry,
   type Phase,
   type PlayerSessionInfo,
   type PresenceEntry,
-  type QuantisedVehicleDelta,
   type QueueStatus,
   type RelocationOfferMessage,
   type RunEvictedMessage,
@@ -32,28 +30,21 @@ import {
   type SiteId,
   type SiteLimits,
   type SiteStatus,
-  type ValueSample,
   type VehicleDecision,
   type WelcomeMessage,
-  type DailyBoardResponse,
-  isTimedRun,
 } from '@warehouse/protocol';
 import {
-  dcVisible,
   readDispatchersCallOverride,
   saveDispatchersCallPref,
   type DispatchersCallCard,
 } from './ui/dispatchersCall.js';
 import {
-  blitzLeaderboard,
   board as simBoard,
   buildMap,
   createWorld,
   dayIndex,
-  defaultTacticsFor,
   DIFFICULTY,
   flatPathFlag,
-  parseDriverRunInfo,
   restore,
   shiftIndex,
   type Archetype,
@@ -63,465 +54,179 @@ import {
   type FareOffer,
   type FareOption,
   type HallEntry,
-  type Point,
   type SimEvent,
   type Vehicle,
-  type VehicleType,
   type World,
   type WorldSnapshotV5,
 } from '@warehouse/sim';
 import type { RenderLayers, RenderVehicleOverlay } from './renderer.js';
+import type { RivalDecision, RunAiLog, ShieldCard } from './ui/aiInsight.js';
 import { fareOfferKey } from './ui/fareChoice.js';
-import { activeOverlay, hudMode, type ActiveOverlay, type HudMode } from './ui/mode.js';
-import { topLayer, type TopLayer } from './ui/modal.js';
-import type { AlertState, FeedNote } from './ui/notify.js';
-import type { AiRecap, RivalDecision, RunAiLog, ShieldCard } from './ui/aiInsight.js';
+import {
+  DRAWER_TABS,
+  FLYOUT_IDS,
+  type ActiveOverlay,
+  type AlertState,
+  type DrawerTab,
+  type FeedNote,
+  type FlyoutId,
+  type GfxOverride,
+  type HudMode,
+  type LeaderboardModalTab,
+  type TopLayer,
+  type UiOverlay,
+  type VisualPrefs,
+} from './ui/types.js';
+import {
+  appendSeries,
+  applyQuantisedDelta,
+  ARCHETYPES,
+  BRAIN_LOG_CAP,
+  brainEntryFromEvent,
+  createSideState,
+  denseHeat,
+  EVENT_CAP,
+  makeClientVehicle,
+  mergeEvents,
+  mergeOwnHand,
+  SERIES_CAP,
+  unflattenPath,
+  type ApplyDeltaOptions,
+  type BrainLogEntry,
+  type GuideInfo,
+  type VehicleSideState,
+} from './state/delta.js';
+import {
+  findMyHand,
+  formatRunDisplayName,
+  isLeaseEvictionReason,
+  nextRunDisplayName,
+  parseRunDisplayName,
+  selectActiveOverlay,
+  selectBotVids,
+  selectCanHandBack,
+  selectDispatchersCallVisible,
+  selectFloorOrdersNow,
+  selectHighlightedFareOption,
+  selectHudMode,
+  selectIsCabViewActive,
+  selectIsDispatchersCallEnabled,
+  selectIsDriving,
+  selectIsMyVehicleAutopilot,
+  selectIsRackLiftActive,
+  selectIsRackLiftGraded,
+  selectMyFareOffer,
+  selectMyGuide,
+  selectMyRival,
+  selectMyVehicle,
+  selectRenderMyVid,
+  selectRunEndRankStats,
+  selectSelfPublicId,
+  selectTopLayer,
+  selectVehicle,
+  type RunEndLeaderboardRow,
+  type RunEndSummary,
+} from './state/selectors.js';
+import {
+  CAB_VIEW_KEY,
+  clampSoundVolume,
+  DEFAULT_SOUND_VOLUME,
+  defaultContractsCollapsed,
+  DRIVE_CAMERA_KEY,
+  HUD_MINIMAL_KEY,
+  RACK_LIFT_KEY,
+  readCabViewPref,
+  readDriveCameraMode,
+  readHudMinimal,
+  readRackLiftOverride,
+  readShiftLightingPref,
+  readSoundEnabledPref,
+  readSoundVolumePref,
+  readVisualFxPref,
+  resolveGfxOverride,
+  saveCabViewPref,
+  saveDriveCameraMode,
+  saveHudMinimal,
+  saveRackLiftPref,
+  saveShiftLightingPref,
+  saveSoundEnabledPref,
+  saveSoundVolumePref,
+  saveVisualFxPref,
+  SHIFT_LIGHTING_KEY,
+  SOUND_ENABLED_KEY,
+  SOUND_VOLUME_KEY,
+  VISUAL_FX_KEY,
+} from './state/storage.js';
 
-export const EVENT_CAP = 120;
-export const BRAIN_LOG_CAP = 120;
-
-const RUN_SUFFIX_RE = /^(.*?)\s+Run\s+(\d+)$/i;
-
-/**
- * Parse a display name into its base screen name and run number (e.g. `"Alex Run 2"` -> `{ baseName: "Alex", runNumber: 2 }`).
- * If no `Run N` suffix is present, `runNumber` defaults to 1.
- */
-export function parseRunDisplayName(raw: string): { baseName: string; runNumber: number } {
-  const trimmed = raw.trim().replace(/\s+/g, ' ');
-  const m = RUN_SUFFIX_RE.exec(trimmed);
-  if (m) {
-    const base = m[1].trim();
-    const num = Math.max(1, Number.parseInt(m[2], 10) || 1);
-    return { baseName: base || 'Driver', runNumber: num };
-  }
-  return { baseName: trimmed || 'Driver', runNumber: 1 };
-}
-
-/**
- * Format a base screen name and run number so the combined name fits within the 18-char display name limit
- * (e.g. `"Alex"`, `1` -> `"Alex Run 1"`).
- */
-export function formatRunDisplayName(rawBase: string, runNumber: number): string {
-  const { baseName } = parseRunDisplayName(rawBase);
-  const runNum = Math.max(1, Math.floor(runNumber));
-  const suffix = ` Run ${runNum}`;
-  const maxBaseLen = Math.max(2, 18 - suffix.length);
-  const clippedBase = baseName.slice(0, maxBaseLen).trim() || 'Dr';
-  return `${clippedBase}${suffix}`;
-}
-
-/** Advance a screen name to its next run number (e.g. `"Alex Run 1"` -> `"Alex Run 2"`). */
-export function nextRunDisplayName(currentName: string): string {
-  const { baseName, runNumber } = parseRunDisplayName(currentName);
-  return formatRunDisplayName(baseName, runNumber + 1);
-}
-
-/** Check whether an eviction reason represents a contention or session lease expiration. */
-export function isLeaseEvictionReason(reason: string | null | undefined): boolean {
-  return (
-    reason === 'session_lease_expired' ||
-    reason === 'hard_cap_timeout' ||
-    reason === 'zero_deliveries_timeout'
-  );
-}
-
-export interface GuideInfo {
-  kind: string;
-  x?: number;
-  y?: number;
-  text?: string;
-  inRange?: boolean;
-  stow?: boolean;
-  order?: {
-    id: number;
-    bay?: string;
-    slot?: { rackId: string; level?: 0 | 1 | 2; key?: string; rx?: number; ry?: number; ax?: number; ay?: number };
-    putaway?: { rackId: string; level?: 0 | 1 | 2; key?: string; rx?: number; ry?: number; ax?: number; ay?: number } | null;
-  };
-}
-
-/** Per-vehicle data that the sim Vehicle type has no slot for. */
-export interface VehicleSideState {
-  /** Latest brain reason text (lastReason) — shown without model/latency unless a real decision matches. */
-  reasons: Map<string, string>;
-  /** Server-computed guidance for human-driven vehicles. */
-  guides: Map<string, GuideInfo>;
-  /** Real brain-call metadata (delta.decision or `decision` events). */
-  decisions: Map<string, VehicleDecision>;
-  /** Last real `cards` (contract draft) decision per vehicle; survives later contract/tactics calls. */
-  cardDecisions: Map<string, VehicleDecision>;
-}
-
-export function createSideState(): VehicleSideState {
-  return { reasons: new Map(), guides: new Map(), decisions: new Map(), cardDecisions: new Map() };
-}
-
-export interface ApplyDeltaOptions {
-  /** Accept the server pose for our own vehicle (no input in flight, so nothing to predict). */
-  acceptMyPose?: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// Pure helpers (unit-tested)
-// ---------------------------------------------------------------------------
-
-/** `[x0,y0,x1,y1,...]` → `[{x,y},...]` (drops a trailing odd value). */
-export function unflattenPath(flat: readonly number[]): Point[] {
-  const out: Point[] = [];
-  for (let i = 0; i + 1 < flat.length; i += 2) out.push({ x: flat[i], y: flat[i + 1] });
-  return out;
-}
-
-/**
- * Merge incoming server events (emit order = oldest-first) into a newest-first
- * list capped at `cap`.
- */
-export function mergeEvents<T>(existingNewestFirst: readonly T[], incomingOldestFirst: readonly T[], cap = EVENT_CAP): T[] {
-  const merged = [...incomingOldestFirst].reverse().concat(existingNewestFirst);
-  if (merged.length > cap) merged.length = cap;
-  return merged;
-}
-
-/** Client-side cap on the value series (the sim keeps 300 too). */
-export const SERIES_CAP = 300;
-
-/** Append value samples strictly newer than the last one we hold, then trim to `cap` (in place). */
-export function appendSeries(
-  series: ValueSample[],
-  samples: readonly ValueSample[],
-  cap = SERIES_CAP,
-): ValueSample[] {
-  let lastT = series.length ? series[series.length - 1].t : -Infinity;
-  for (const s of samples) {
-    if (s.t > lastT) {
-      series.push(s);
-      lastT = s.t;
-    }
-  }
-  if (series.length > cap) series.splice(0, series.length - cap);
-  return series;
-}
-
-/**
- * `delta.hands` carries ONLY the recipient's own hand (`{}` when it has none). Merge it into
- * the client's card map so the agent hands from the welcome snapshot survive (in place).
- */
-export function mergeOwnHand(
-  cards: Record<string, CardHand>,
-  incoming: Record<string, CardHand>,
-  myClientId: string | null | undefined,
-): Record<string, CardHand> {
-  for (const [k, hand] of Object.entries(incoming)) cards[k] = hand;
-  if (myClientId && !(myClientId in incoming)) delete cards[myClientId];
-  return cards;
-}
-
-/** Rebuild a dense `w*h` heat array from the sparse server layer. */
-export function denseHeat(layer: HeatLayer): Float32Array {
-  const dense = new Float32Array(layer.w * layer.h);
-  for (const [idx, value] of layer.cells) {
-    if (idx >= 0 && idx < dense.length) dense[idx] = value;
-  }
-  return dense;
-}
-
-/** The player's own card hand. Human hands are keyed by clientId on the server (sim takeWheel/dealCards). */
-export function findMyHand(
-  cards: Record<string, CardHand> | null | undefined,
-  you: Pick<PlayerSessionInfo, 'clientId'> | null | undefined,
-): CardHand | null {
-  if (!cards || !you) return null;
-  return cards[you.clientId] ?? null;
-}
-
-const VEHICLE_TYPES: VehicleType[] = ['reach', 'counterbalance', 'turret', 'pallet_jack', 'forklift', 'agv'];
-const ARCHETYPES: Archetype[] = ['Sprinter', 'Steady', 'Batcher', 'Opportunist', 'Strategist'];
-
-/**
- * Build a client-side Vehicle for an id that first appears in a delta (a vehicle that
- * joined after our welcome snapshot). Only structural defaults are used; every visible
- * field is overwritten from the delta immediately afterwards.
- */
-export function makeClientVehicle(d: QuantisedVehicleDelta): Vehicle {
-  const x = typeof d.qx === 'number' ? dequantiseCoord(d.qx) : (d.px ?? 0);
-  const y = typeof d.qy === 'number' ? dequantiseCoord(d.qy) : (d.py ?? 0);
-  const strategy = (ARCHETYPES as string[]).includes(d.strategy ?? '') ? (d.strategy as Archetype) : 'Steady';
-  const type = (VEHICLE_TYPES as string[]).includes(d.type ?? '') ? (d.type as VehicleType) : 'forklift';
-  return {
-    id: d.id,
-    type,
-    strategy,
-    human: Boolean(d.human),
-    extra: Boolean(d.extra),
-    isPlayerVehicle: d.id.startsWith('DRV-'),
-    ownerClientId: null,
-    controlledByClientId: null,
-    playerOpaqueId: null,
-    isBot: false,
-    px: x,
-    py: y,
-    angle: d.angle ?? 0,
-    tile: { x: Math.floor(x), y: Math.floor(y) },
-    moveTo: null,
-    path: [],
-    state: (d.state as Vehicle['state']) ?? 'idle',
-    orders: [],
-    cargo: [],
-    battery: d.battery ?? 0,
-    fork: d.fork ?? 0,
-    forkTarget: d.fork ?? 0,
-    timer: 0,
-    wait: 0,
-    stuck: 0,
-    waitKey: null,
-    waitRespect: true,
-    stunnedUntil: d.stunnedUntil ?? 0,
-    idleSince: 0,
-    energySince: 0,
-    deliveries: d.deliveries ?? 0,
-    incidents: d.incidents ?? 0,
-    nearMisses: d.nearMisses ?? 0,
-    skids: d.skids ?? 0,
-    palletDrops: d.palletDrops ?? 0,
-    chargerIdx: -1,
-    speedNow: d.speedNow ?? 0,
-    braking: false,
-    humanCharging: false,
-    msg: '',
-    driver: d.driver ?? null,
-    input: { up: false, down: false, left: false, right: false },
-    sPts: d.sPts ?? 0,
-    sShipped: d.sShipped ?? 0,
-    hzSeen: new Set<number>(),
-    hold: null,
-    pushing: null,
-    skidRolled: false,
-    bank: 0,
-    aiValue: 0,
-    lastTot: 0,
-    tactics: defaultTacticsFor(strategy),
-    brainError: null,
-    lastDecision: null,
-    lastTacticsReqAt: 0,
-    target: null,
-    autopilot: Boolean(d.autopilot),
-    directive: d.directive ? ({ ...d.directive } as Vehicle['directive']) : null,
-    runMode: d.runMode ?? 'blitz',
-    runStartedAt: d.runStartedAt ?? null,
-    runEndsAt: d.runEndsAt ?? null,
-    runGraceUntil: null,
-    runPts: d.runPts ?? d.sPts ?? 0,
-    runDeliveries: d.runDeliveries ?? d.deliveries ?? 0,
-    runOnTime: d.runOnTime ?? d.deliveries ?? 0,
-    runIncidents: d.runIncidents ?? d.incidents ?? 0,
-    streak: d.streak ?? 0,
-    bestStreak: d.bestStreak ?? 0,
-    runFinished: Boolean(d.runFinished),
-    combo: d.combo,
-    comboBest: d.comboBest,
-    fareTrips: d.fareTrips,
-    speedyTrips: d.speedyTrips,
-    ...(d.dailyKey !== undefined ? { dailyKey: d.dailyKey } : {}),
-    ...(d.runTape !== undefined ? { runTape: d.runTape } : {}),
-  };
-}
-
-/**
- * Applies quantised vehicle deltas (`qx, qy` in 1/32 tile units) to the client World.
- * Vehicles missing from the delta are removed; new ids are created.
- */
-export function applyQuantisedDelta(
-  w: World,
-  deltas: QuantisedVehicleDelta[],
-  myVid: string | null,
-  overlays: Map<string, RenderVehicleOverlay>,
-  side: VehicleSideState = createSideState(),
-  opts: ApplyDeltaOptions = {},
-): void {
-  const byId = new Map<string, Vehicle>();
-  for (const v of w.vehicles) byId.set(v.id, v);
-
-  const seen = new Set<string>();
-  const ordered: Vehicle[] = [];
-  for (const d of deltas) {
-    let v = byId.get(d.id);
-    if (!v) {
-      v = makeClientVehicle(d);
-      byId.set(d.id, v);
-    }
-    seen.add(v.id);
-    ordered.push(v);
-
-    const targetX = typeof d.qx === 'number' ? dequantiseCoord(d.qx) : typeof d.px === 'number' ? d.px : v.px;
-    const targetY = typeof d.qy === 'number' ? dequantiseCoord(d.qy) : typeof d.py === 'number' ? d.py : v.py;
-
-    const isAutopilot = typeof d.autopilot === 'boolean' ? d.autopilot : Boolean(v.autopilot);
-
-    // Our own driven vehicle is predicted locally and corrected by `ack`, unless no input is in flight or Co-Pilot autopilot is steering.
-    if (v.id !== myVid || opts.acceptMyPose || isAutopilot) {
-      v.px = targetX;
-      v.py = targetY;
-      v.tile = { x: Math.floor(targetX), y: Math.floor(targetY) };
-      if (typeof d.angle === 'number') v.angle = d.angle;
-      if (typeof d.speedNow === 'number') v.speedNow = d.speedNow;
-      if (!v.human || isAutopilot) {
-        if ((v.speedNow ?? 0) > 0.05) {
-          v.moveTo = {
-            x: Math.floor(targetX + Math.cos(v.angle) * 0.48),
-            y: Math.floor(targetY + Math.sin(v.angle) * 0.48),
-          };
-        } else {
-          v.moveTo = null;
-        }
-      }
-    }
-
-    if (typeof d.state === 'string') v.state = d.state as Vehicle['state'];
-    if (typeof d.battery === 'number') v.battery = d.battery;
-    if (typeof d.fork === 'number') {
-      // Server-authoritative: sync the target too, so local stepHuman prediction
-      // doesn't lerp toward a stale forkTarget and fight the next snapshot.
-      v.fork = d.fork;
-      v.forkTarget = d.fork;
-    }
-    if (Array.isArray(d.cargo)) v.cargo = d.cargo;
-    if (Array.isArray(d.orders)) v.orders = d.orders;
-    if (typeof d.human === 'boolean') {
-      v.human = d.human;
-      if (!d.human && d.driver === undefined) v.driver = null;
-    }
-    if (d.driver !== undefined) v.driver = d.driver;
-    if (typeof d.humanCharging === 'boolean') v.humanCharging = d.humanCharging;
-    if (typeof d.autopilot === 'boolean') v.autopilot = d.autopilot;
-    if (d.directive !== undefined) {
-      v.directive = d.directive ? ({ ...d.directive } as Vehicle['directive']) : null;
-    }
-    if (typeof d.strategy === 'string' && (ARCHETYPES as string[]).includes(d.strategy)) {
-      v.strategy = d.strategy as Archetype;
-    }
-    if (typeof d.type === 'string' && (VEHICLE_TYPES as string[]).includes(d.type)) v.type = d.type as VehicleType;
-    if (typeof d.braking === 'boolean') v.braking = d.braking;
-    if (typeof d.stunnedUntil === 'number') v.stunnedUntil = d.stunnedUntil;
-    if (typeof d.sPts === 'number') v.sPts = d.sPts;
-    if (typeof d.sShipped === 'number') v.sShipped = d.sShipped;
-    if (typeof d.msg === 'string') v.msg = d.msg;
-    if (typeof d.incidents === 'number') v.incidents = d.incidents;
-    if (typeof d.nearMisses === 'number') v.nearMisses = d.nearMisses;
-    if (typeof d.skids === 'number') v.skids = d.skids;
-    if (typeof d.palletDrops === 'number') v.palletDrops = d.palletDrops;
-    if (typeof d.deliveries === 'number') v.deliveries = d.deliveries;
-    if (d.runMode === 'blitz' || d.runMode === 'freerange' || d.runMode === 'daily') v.runMode = d.runMode;
-    if (d.dailyKey !== undefined) v.dailyKey = d.dailyKey;
-    if (d.runTape !== undefined) v.runTape = d.runTape;
-    if (d.runStartedAt !== undefined) {
-      if (!(v.id === myVid && isTimedRun(v.runMode) && v.runStartedAt !== null && d.runStartedAt === null)) {
-        v.runStartedAt = d.runStartedAt;
-      }
-    }
-    if (d.runEndsAt !== undefined) {
-      if (!(v.id === myVid && isTimedRun(v.runMode) && v.runEndsAt !== null && d.runEndsAt === null)) {
-        v.runEndsAt = d.runEndsAt;
-      }
-    }
-    if (typeof d.runPts === 'number') v.runPts = d.runPts;
-    if (typeof d.runDeliveries === 'number') v.runDeliveries = d.runDeliveries;
-    if (typeof d.runOnTime === 'number') v.runOnTime = d.runOnTime;
-    if (typeof d.runIncidents === 'number') v.runIncidents = d.runIncidents;
-    if (typeof d.streak === 'number') v.streak = d.streak;
-    if (typeof d.bestStreak === 'number') v.bestStreak = d.bestStreak;
-    if (typeof d.runFinished === 'boolean') {
-      if (
-        !(
-          v.id === myVid &&
-          isTimedRun(v.runMode) &&
-          v.runFinished &&
-          !d.runFinished &&
-          v.runEndsAt != null &&
-          w.t >= v.runEndsAt
-        )
-      ) {
-        v.runFinished = d.runFinished;
-      }
-    }
-    if (typeof d.combo === 'number') v.combo = d.combo;
-    if (typeof d.comboBest === 'number') v.comboBest = d.comboBest;
-    if (typeof d.fareTrips === 'number') v.fareTrips = d.fareTrips;
-    if (typeof d.speedyTrips === 'number') v.speedyTrips = d.speedyTrips;
-    if (typeof d.extra === 'boolean') v.extra = d.extra;
-    if (d.tactics && typeof d.tactics === 'object') v.tactics = { ...v.tactics, ...d.tactics };
-    if (Array.isArray(d.path)) v.path = unflattenPath(d.path);
-    if (d.brainError !== undefined) v.brainError = d.brainError;
-    // Order choice for manual drivers: undefined = unchanged, null = cleared (choice made / lapsed).
-    if (d.fareOffer !== undefined) {
-      v.fareOffer = d.fareOffer ? { ...d.fareOffer, options: d.fareOffer.options.map((o) => ({ ...o })) } : null;
-    }
-    if (d.rivalId !== undefined) v.rivalId = d.rivalId;
-    if (d.human === false) v.fareOffer = null;
-
-    if (typeof d.lastReason === 'string' && d.lastReason) side.reasons.set(v.id, d.lastReason);
-    if (d.decision) {
-      side.decisions.set(v.id, d.decision);
-      if (d.decision.kind === 'cards') side.cardDecisions.set(v.id, d.decision);
-      v.lastDecision = {
-        id: `${v.id}-${d.decision.kind}-${d.decision.t}`,
-        kind: d.decision.kind,
-        reason: d.decision.reason,
-        model: d.decision.model,
-        latencyMs: d.decision.latencyMs,
-        ...(d.decision.output ? { output: d.decision.output } : {}),
-        ...(d.decision.confidence !== undefined ? { confidence: d.decision.confidence } : {}),
-        t: d.decision.t,
-      };
-    }
-
-    if (d.guide && typeof d.guide === 'object') {
-      const g = d.guide as GuideInfo;
-      const prev = side.guides.get(v.id);
-      // Light deltas omit the text; keep the last text while the target kind is unchanged.
-      const text = typeof g.text === 'string' ? g.text : prev && prev.kind === g.kind ? prev.text : undefined;
-      side.guides.set(v.id, {
-        kind: g.kind,
-        x: g.x,
-        y: g.y,
-        inRange: g.inRange,
-        text,
-        ...(g.stow !== undefined ? { stow: g.stow } : {}),
-        ...(g.order !== undefined ? { order: g.order } : {}),
-      });
-    } else if (d.guide === null) {
-      side.guides.delete(v.id);
-    }
-
-    const prevOv = overlays.get(v.id) ?? {};
-    overlays.set(v.id, {
-      ...prevOv,
-      // Light deltas omit brainThinking: keep the last known value instead of flickering to false.
-      brainThinking: typeof d.brainThinking === 'boolean' ? d.brainThinking : prevOv.brainThinking,
-      brainError: d.brainError !== undefined ? d.brainError : prevOv.brainError,
-    });
-  }
-
-  if (deltas.length > 0) {
-    // Server deltas always list every vehicle on the floor: drop the ones that left.
-    w.vehicles = ordered;
-    for (const id of [...overlays.keys()]) if (!seen.has(id)) overlays.delete(id);
-    for (const id of [...side.guides.keys()]) if (!seen.has(id)) side.guides.delete(id);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
-
-export interface BrainLogEntry {
-  t: number;
-  vid: string | null;
-  kind: string;
-  text: string;
-  model?: string;
-  latencyMs?: number;
-  error?: boolean;
-}
+// Re-export extracted types, constants, and helpers for 100% backwards compatibility.
+export {
+  DRAWER_TABS,
+  FLYOUT_IDS,
+  type DrawerTab,
+  type FlyoutId,
+  type GfxOverride,
+  type LeaderboardModalTab,
+  type UiOverlay,
+  type VisualPrefs,
+};
+export {
+  appendSeries,
+  applyQuantisedDelta,
+  BRAIN_LOG_CAP,
+  brainEntryFromEvent,
+  createSideState,
+  denseHeat,
+  EVENT_CAP,
+  makeClientVehicle,
+  mergeEvents,
+  mergeOwnHand,
+  SERIES_CAP,
+  unflattenPath,
+  type ApplyDeltaOptions,
+  type BrainLogEntry,
+  type GuideInfo,
+  type VehicleSideState,
+};
+export {
+  findMyHand,
+  formatRunDisplayName,
+  isLeaseEvictionReason,
+  nextRunDisplayName,
+  parseRunDisplayName,
+  selectRunEndRankStats,
+  type RunEndLeaderboardRow,
+  type RunEndSummary,
+};
+export {
+  CAB_VIEW_KEY,
+  clampSoundVolume,
+  DEFAULT_SOUND_VOLUME,
+  defaultContractsCollapsed,
+  DRIVE_CAMERA_KEY,
+  HUD_MINIMAL_KEY,
+  RACK_LIFT_KEY,
+  readCabViewPref,
+  readDriveCameraMode,
+  readHudMinimal,
+  readRackLiftOverride,
+  readShiftLightingPref,
+  readSoundEnabledPref,
+  readSoundVolumePref,
+  readVisualFxPref,
+  resolveGfxOverride,
+  saveCabViewPref,
+  saveDriveCameraMode,
+  saveHudMinimal,
+  saveRackLiftPref,
+  saveShiftLightingPref,
+  saveSoundEnabledPref,
+  saveSoundVolumePref,
+  saveVisualFxPref,
+  SHIFT_LIGHTING_KEY,
+  SOUND_ENABLED_KEY,
+  SOUND_VOLUME_KEY,
+  VISUAL_FX_KEY,
+};
 
 export type ConnStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'error';
 
@@ -538,89 +243,6 @@ export interface PhaseInfo {
   phase: Phase;
   resumesAt?: number;
   reason?: string;
-}
-
-export type DrawerTab = 'leaderboard' | 'value' | 'days' | 'events' | 'brain';
-export const DRAWER_TABS: DrawerTab[] = ['leaderboard', 'value', 'days', 'events', 'brain'];
-
-export type LeaderboardModalTab = 'all' | 'standings' | 'hall' | 'network' | 'silly';
-
-export interface RunEndLeaderboardRow {
-  rank: number;
-  id: string;
-  driver: string;
-  baseName: string;
-  runNumber: number;
-  score: number;
-  deliveries: number;
-  ppm: number;
-  onTimePct: number;
-  bestStreak: number;
-  incidents: number;
-  isYou: boolean;
-  isYourPastRun: boolean;
-  isHuman: boolean;
-  isArchived: boolean;
-  runMode?: RunMode;
-}
-
-export interface RunEndSummary {
-  playerName: string;
-  basePlayerName?: string;
-  runNumber: number;
-  nextRunName: string;
-  vehicleId: string;
-  score: number;
-  deliveries: number;
-  incidents: number;
-  nearMisses: number;
-  rank: number;
-  totalVehicles: number;
-  humanRank?: number;
-  totalHumanRuns?: number;
-  shift: number;
-  day: number;
-  runMode?: RunMode;
-  /** Daily Shift details (daily runs only); `best` is this browser's best score for the day. */
-  daily?: { dayKey: string; number: number; label: string; blurb: string; best: number; isNewBest: boolean };
-  /** Run event tape (`O` on-time, `L` late, `X` incident). */
-  tape?: string;
-  /** Why the run-over modal opened: the blitz clock expired, battery depleted, or server evicted the slot. */
-  reason?: 'timer' | 'battery' | EvictionReason;
-  bestStreak: number;
-  ppm: number;
-  onTimePct: number;
-  /** Best fare combo multiplier reached this run (1.0 / 1.2 / 1.5 / 2.0). */
-  comboBest?: number;
-  /** Rated trips this run and how many were SPEEDY. */
-  fareTrips?: number;
-  speedyTrips?: number;
-  /** Hand cards completed (`status === 'done'`). */
-  cardsDone?: number;
-  /** Full Blitz-paced leaderboard rows (humans + AI + archived runs in this shift). */
-  leaderboardRows?: RunEndLeaderboardRow[];
-  /** Previous run points by this same player in this shift (for delta comparison). */
-  previousRunPts?: number;
-  previousRunNumber?: number;
-  bestRunPts?: number;
-  /** Next rival directly ahead in Blitz pace. */
-  rivalNext?: {
-    driver: string;
-    ptsAhead: number;
-    rank: number;
-    isAi: boolean;
-  };
-  /** Top AI vehicle pace benchmark for comparison. */
-  aiBenchmark?: {
-    topAiDriver: string;
-    topAiPts: number;
-    topAiPpm: number;
-    topAiOnTimePct: number;
-  };
-  /** Points of the last run this browser finished (localStorage), for "▲/▼ N vs last run". */
-  lastRunPts?: number | null;
-  /** "You vs Gemini" recap from real `brainDecision` / `commandEcho` messages; absent = no data. */
-  recap?: AiRecap | null;
 }
 
 export interface UiState {
@@ -661,6 +283,16 @@ export interface UiState {
    * driving (Floor mode always uses the iso view) and auto-enables Lift Mode while active.
    */
   cabView: boolean;
+  /** Subtle architectural shift lighting preference (default true). */
+  shiftLighting: boolean;
+  /** Particles & cargo stack lean preference (default true). */
+  visualFx: boolean;
+  /** Procedural Web Audio sound FX toggle (default false — muted by default). */
+  soundEnabled: boolean;
+  /** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
+  soundVolume: number;
+  /** URL query renderer override (`?gfx=2d` or `?gfx=3d`, else null). */
+  gfxOverride: GfxOverride;
   /**
    * Player's Dispatcher's Call preference (`?dispatch=` / localStorage; default true). The
    * site must also enable it (`welcome.limits.dispatchersCall`).
@@ -706,171 +338,6 @@ export interface UiState {
   shield: (ShieldCard & { until: number }) | null;
 }
 
-/** Explicit HUD overlays (results / contract pick are derived from game state, see ui/mode.ts). */
-export type UiOverlay = 'chat' | 'standings' | 'menu';
-
-/** Menu flyouts: each hosts one existing panel module (or the Layers / Settings list). */
-export type FlyoutId = 'board' | 'fleet' | 'drivers' | 'value' | 'network' | 'layers' | 'settings';
-export const FLYOUT_IDS: FlyoutId[] = ['board', 'fleet', 'drivers', 'value', 'network', 'layers', 'settings'];
-
-const HUD_MINIMAL_KEY = 'warehouse.hud.minimal';
-export const RACK_LIFT_KEY = 'warehouse.feature.rackLift';
-export const DRIVE_CAMERA_KEY = 'warehouse.camera.driveMode';
-
-export function readDriveCameraMode(storage?: Pick<Storage, 'getItem'> | null): DriveCameraMode {
-  try {
-    if (typeof window !== 'undefined' && window.location?.search) {
-      const params = new URLSearchParams(window.location.search);
-      const q = (params.get('driveCamera') ?? params.get('camera') ?? params.get('cam') ?? '').toLowerCase();
-      if (q === 'headingup' || q === 'heading-up' || q === 'rotate' || q === 'chase' || q === 'up') {
-        return 'headingUp';
-      }
-      if (q === 'fixed' || q === 'iso' || q === 'locked') {
-        return 'fixed';
-      }
-    }
-  } catch {
-    /* ignore URL parsing errors */
-  }
-  try {
-    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
-    if (s) {
-      const v = s.getItem(DRIVE_CAMERA_KEY);
-      if (v === 'headingUp') return 'headingUp';
-      if (v === 'fixed') return 'fixed';
-    }
-  } catch {
-    /* storage unavailable */
-  }
-  return 'fixed';
-}
-
-export function saveDriveCameraMode(mode: DriveCameraMode): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(DRIVE_CAMERA_KEY, mode);
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-function readHudMinimal(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(HUD_MINIMAL_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-/** Persist the HUD Full / Minimal choice (best effort; private mode may refuse storage). */
-export function saveHudMinimal(on: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(HUD_MINIMAL_KEY, on ? '1' : '0');
-  } catch {
-    /* storage unavailable: the choice lasts for this tab only */
-  }
-}
-
-export function readRackLiftOverride(storage?: Pick<Storage, 'getItem'> | null): boolean | null {
-  try {
-    if (typeof window !== 'undefined' && window.location?.search) {
-      const params = new URLSearchParams(window.location.search);
-      const q = params.get('rackLift') ?? params.get('liftMode') ?? params.get('lift');
-      if (q === '1' || q === 'true') return true;
-      if (q === '0' || q === 'false') return false;
-    }
-  } catch {
-    /* ignore URL parsing errors */
-  }
-  try {
-    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
-    if (s) {
-      const v = s.getItem(RACK_LIFT_KEY);
-      if (v === '1') return true;
-      if (v === '0') return false;
-    }
-  } catch {
-    /* storage unavailable */
-  }
-  return null;
-}
-
-export function saveRackLiftPref(on: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(RACK_LIFT_KEY, on ? '1' : '0');
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-export const CAB_VIEW_KEY = 'warehouse.camera.cabView';
-
-/** Cab View preference: `?view=cab|iso` (also `?cab=1|0`) beats localStorage; default off. */
-export function readCabViewPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
-  try {
-    if (typeof window !== 'undefined' && window.location?.search) {
-      const params = new URLSearchParams(window.location.search);
-      const view = (params.get('view') ?? '').toLowerCase();
-      if (view === 'cab' || view === 'fpv' || view === 'first-person') return true;
-      if (view === 'iso') return false;
-      const q = params.get('cab');
-      if (q === '1' || q === 'true') return true;
-      if (q === '0' || q === 'false') return false;
-    }
-  } catch {
-    /* ignore URL parsing errors */
-  }
-  try {
-    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
-    return s?.getItem(CAB_VIEW_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function saveCabViewPref(on: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(CAB_VIEW_KEY, on ? '1' : '0');
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-function eventVid(ev: SimEvent): string | null {
-  return typeof ev.vid === 'string' ? ev.vid : null;
-}
-
-export function brainEntryFromEvent(ev: SimEvent): BrainLogEntry | null {
-  if (ev.type !== 'decision' && ev.type !== 'retune' && ev.type !== 'brain_error') return null;
-  return {
-    t: ev.t,
-    vid: eventVid(ev),
-    kind: typeof ev.kind === 'string' ? ev.kind : ev.type,
-    text: ev.text,
-    model: typeof ev.model === 'string' ? ev.model : undefined,
-    latencyMs: typeof ev.latencyMs === 'number' ? ev.latencyMs : undefined,
-    error: ev.type === 'brain_error',
-  };
-}
-
-export function defaultContractsCollapsed(
-  viewport?: { width: number; height: number } | null,
-): boolean {
-  if (viewport) {
-    return viewport.width <= 900 || viewport.height <= 500;
-  }
-  try {
-    if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0) {
-      if (window.innerWidth <= 900 || window.innerHeight <= 500) return true;
-    }
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      return window.matchMedia('(max-width: 900px), (max-height: 500px), (pointer: coarse)').matches;
-    }
-  } catch {
-    /* non-DOM environment */
-  }
-  return false;
-}
-
 /** An `agentCommand` with no `commandEcho` / `error` after this long stops showing as pending. */
 export const AGENT_COMMAND_TIMEOUT_MS = 10_000;
 
@@ -908,7 +375,7 @@ export class ClientStore {
 
   /** Our id as the site / leaderboard see it: the lobby publicId, else `welcome.you.clientId`. */
   selfPublicId(): string | null {
-    return this.publicId ?? this.you?.clientId ?? null;
+    return selectSelfPublicId(this.publicId, this.you);
   }
 
   selectedVid: string | null = null;
@@ -966,6 +433,11 @@ export class ClientStore {
     driveCameraMode: readDriveCameraMode(),
     rackLiftMinigame: readRackLiftOverride() ?? false,
     cabView: readCabViewPref(),
+    shiftLighting: readShiftLightingPref(),
+    visualFx: readVisualFxPref(),
+    soundEnabled: readSoundEnabledPref(),
+    soundVolume: readSoundVolumePref(),
+    gfxOverride: resolveGfxOverride(),
     dispatchersCall: readDispatchersCallOverride() ?? true,
     contractsCollapsed: defaultContractsCollapsed(),
     followVid: null,
@@ -1069,9 +541,73 @@ export class ClientStore {
     return this.isCabViewPref();
   }
 
+  /** Subtle architectural shift lighting preference (default true). */
+  isShiftLightingEnabled(): boolean {
+    return Boolean(this.ui.shiftLighting);
+  }
+
+  setShiftLighting(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.shiftLighting = next;
+    saveShiftLightingPref(next);
+    this.changed();
+  }
+
+  /** Particles & cargo stack lean preference (default true). */
+  isVisualFxEnabled(): boolean {
+    return Boolean(this.ui.visualFx);
+  }
+
+  setVisualFx(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.visualFx = next;
+    saveVisualFxPref(next);
+    this.changed();
+  }
+
+  /** Procedural Web Audio sound FX toggle (default false — muted by default). */
+  isSoundEnabled(): boolean {
+    return Boolean(this.ui.soundEnabled);
+  }
+
+  setSoundEnabled(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.soundEnabled = next;
+    saveSoundEnabledPref(next);
+    this.changed();
+  }
+
+  /** Procedural Web Audio master volume (0..1, default 0.45). */
+  soundVolume(): number {
+    return clampSoundVolume(this.ui.soundVolume);
+  }
+
+  setSoundVolume(v: number): void {
+    const next = clampSoundVolume(v);
+    this.ui.soundVolume = next;
+    saveSoundVolumePref(next);
+    this.changed();
+  }
+
+  /** Optional URL query renderer override (`?gfx=2d` | `?gfx=3d` | null). */
+  gfxOverride(): GfxOverride {
+    return this.ui.gfxOverride;
+  }
+
+  /** Snapshot of all user-configurable visual & audio preferences. */
+  visualPrefs(): VisualPrefs {
+    return {
+      shiftLighting: this.isShiftLightingEnabled(),
+      visualFx: this.isVisualFxEnabled(),
+      soundEnabled: this.isSoundEnabled(),
+      soundVolume: this.soundVolume(),
+      gfxOverride: this.gfxOverride(),
+    };
+  }
+
   /** Cab View is drawn only while this client drives (Floor mode always uses the iso view). */
   isCabViewActive(): boolean {
-    return this.isCabViewPref() && this.hudMode() === 'driving';
+    return selectIsCabViewActive(this.isCabViewPref(), this.hudMode());
   }
 
   /**
@@ -1079,7 +615,7 @@ export class ClientStore {
    * (first-person without the mast game is just a worse camera).
    */
   isRackLiftActive(): boolean {
-    return this.isRackLiftEnabled() || this.isCabViewActive();
+    return selectIsRackLiftActive(this.isRackLiftEnabled(), this.isCabViewActive());
   }
 
   /**
@@ -1087,12 +623,12 @@ export class ClientStore {
    * kill switch ignores `forkHeight`). When false, an active Lift Mode is ungraded practice.
    */
   isRackLiftGraded(): boolean {
-    return Boolean(this.limits?.rackLiftMinigame);
+    return selectIsRackLiftGraded(this.limits);
   }
 
   /** Dispatcher's Call on for this player: site flag AND the player's preference. */
   isDispatchersCallEnabled(): boolean {
-    return Boolean(this.limits?.dispatchersCall) && this.ui.dispatchersCall;
+    return selectIsDispatchersCallEnabled(this.limits, this.ui.dispatchersCall);
   }
 
   setDispatchersCallPref(on: boolean): void {
@@ -1103,24 +639,21 @@ export class ClientStore {
   }
 
   vehicle(id: string | null | undefined): Vehicle | null {
-    if (!id) return null;
-    return this.world.vehicles.find((v) => v.id === id) ?? null;
+    return selectVehicle(this.world.vehicles, id);
   }
 
   myVehicle(): Vehicle | null {
-    return this.vehicle(this.you?.vid ?? this.myVid ?? null);
+    return selectMyVehicle(this.world.vehicles, this.you, this.myVid);
   }
 
   /** True while we hold the wheel of a human-driven vehicle (manual or Co-Pilot autopilot). */
   isDriving(): boolean {
-    const v = this.myVehicle();
-    return Boolean(v && v.human);
+    return selectIsDriving(this.world.vehicles, this.you, this.myVid);
   }
 
   /** True while our own leased vehicle is currently being steered by Co-Pilot / AI Autopilot. */
   isMyVehicleAutopilot(): boolean {
-    const v = this.myVehicle();
-    return Boolean(v && v.human && v.autopilot);
+    return selectIsMyVehicleAutopilot(this.world.vehicles, this.you, this.myVid);
   }
 
   /** An `agentCommand` was sent: show it as pending until its echo, an error or the timeout. */
@@ -1205,75 +738,66 @@ export class ClientStore {
 
   /** Driving a vehicle that belongs to an AI (Esc / Hand back returns it). */
   canHandBack(): boolean {
-    const v = this.myVehicle();
-    return Boolean(v && v.human && !v.isPlayerVehicle && v.id !== this.dedicatedVid);
+    return selectCanHandBack(this.world.vehicles, this.you, this.myVid, this.dedicatedVid);
   }
 
   /** Vehicle id the renderer should follow (only our own driven vehicle). */
   renderMyVid(): string | null {
-    return this.isDriving() ? (this.you?.vid ?? this.myVid ?? null) : null;
+    return selectRenderMyVid(this.world.vehicles, this.you, this.myVid);
   }
 
   /** HUD v3 mode: DRIVE while holding a wheel (until "Watch the floor" after a run), else FLOOR. */
   hudMode(): HudMode {
-    const me = this.myVehicle();
-    return hudMode({
-      driving: this.isDriving(),
-      myVid: me?.id ?? null,
-      runFinished: Boolean(me?.runFinished),
+    return selectHudMode({
+      vehicles: this.world.vehicles,
+      you: this.you,
+      myVid: this.myVid,
       runEndDismissedVid: this.ui.runEndDismissedVid,
     });
   }
 
   /** The overlay currently covering the HUD (results > contract pick > chat / standings / menu). */
   activeOverlay(): ActiveOverlay {
-    return activeOverlay({
+    return selectActiveOverlay({
       mode: this.hudMode(),
       runEndOpen: this.ui.runEnd !== null,
-      hand: this.welcomed ? this.myHand() : null,
+      welcomed: this.welcomed,
+      hand: this.myHand(),
       dealMinimizedKey: this.ui.dealMinimizedKey,
       overlay: this.ui.overlay,
-      modalOpen: this.ui.helpOpen || this.ui.agentDesignerOpen || this.ui.leaderboardModalOpen,
+      helpOpen: this.ui.helpOpen,
+      agentDesignerOpen: this.ui.agentDesignerOpen,
+      leaderboardModalOpen: this.ui.leaderboardModalOpen,
     });
   }
 
   /** A Dispatcher's Call card is on screen (an expired card lingers until the next UI tick). */
   dispatchersCallVisible(now = Date.now()): boolean {
-    return this.dispatchersCall !== null && dcVisible(this.dispatchersCall, now);
+    return selectDispatchersCallVisible(this.dispatchersCall, now);
   }
 
   /** The single top layer (ui/modal.ts): gates every hotkey and the driving keys. */
   topLayer(now = Date.now()): TopLayer {
-    return topLayer({
-      helpOpen: this.ui.helpOpen,
-      overlay: this.activeOverlay(),
-      agentDesignerOpen: this.ui.agentDesignerOpen,
-      leaderboardModalOpen: this.ui.leaderboardModalOpen,
-      dispatchersCallOpen: this.dispatchersCallVisible(now),
-      a2uiOpen: this.activeA2ui !== null,
-    });
+    return selectTopLayer(
+      {
+        helpOpen: this.ui.helpOpen,
+        overlay: this.activeOverlay(),
+        agentDesignerOpen: this.ui.agentDesignerOpen,
+        leaderboardModalOpen: this.ui.leaderboardModalOpen,
+        dispatchersCall: this.dispatchersCall,
+        activeA2uiOpen: this.activeA2ui !== null,
+      },
+      now,
+    );
   }
 
   /** `floorOrders` with every *InMs counted down to `now` (null until the server sends it). */
   floorOrdersNow(now = Date.now()): FloorOrdersStatus | null {
-    const f = this.floorOrders;
-    if (!f) return null;
-    const dt = Math.max(0, now - this.floorOrdersAt);
-    const left = (ms: number): number => Math.max(0, ms - dt);
-    return {
-      rush: { readyInMs: left(f.rush.readyInMs) },
-      p0: { open: f.p0.open, readyInMs: left(f.p0.readyInMs) },
-      cones: { mine: f.cones.mine },
-      dispatch: { readyInMs: left(f.dispatch.readyInMs) },
-      fleet: { addReadyInMs: left(f.fleet.addReadyInMs), removable: f.fleet.removable },
-      nl: { left: f.nl.left, resetInMs: left(f.nl.resetInMs) },
-    };
+    return selectFloorOrdersNow(this.floorOrders, this.floorOrdersAt, now);
   }
 
   botVids(): Set<string> {
-    const s = new Set<string>();
-    for (const p of this.presence) if (p.isBot && p.vid) s.add(p.vid);
-    return s;
+    return selectBotVids(this.presence);
   }
 
   myHand(): CardHand | null {
@@ -1282,15 +806,12 @@ export class ClientStore {
 
   /** Server guidance for our driven vehicle; null (never undefined) when there is none. */
   myGuide(): GuideInfo | null {
-    const vid = this.renderMyVid();
-    return vid ? (this.side.guides.get(vid) ?? null) : null;
+    return selectMyGuide(this.side.guides, this.renderMyVid());
   }
 
   /** The open order choice on our driven vehicle (server `fareOffer`), or null. */
   myFareOffer(): FareOffer | null {
-    const v = this.isDriving() ? this.myVehicle() : null;
-    const off = v?.fareOffer ?? null;
-    return off && off.options.length ? off : null;
+    return selectMyFareOffer(this.isDriving(), this.myVehicle());
   }
 
   /** Keep the highlight on the Co-Pilot pick (index 0) whenever a different offer arrives. */
@@ -1307,15 +828,12 @@ export class ClientStore {
 
   /** Option currently highlighted in the open choice. */
   highlightedFareOption(): FareOption | null {
-    const off = this.myFareOffer();
-    if (!off) return null;
-    return off.options[Math.min(Math.max(0, this.ui.fareSel), off.options.length - 1)] ?? null;
+    return selectHighlightedFareOption(this.myFareOffer(), this.ui.fareSel);
   }
 
   /** Our assigned AI rival (server `rivalId`) when it is still on the floor. */
   myRival(): Vehicle | null {
-    const v = this.isDriving() ? this.myVehicle() : null;
-    return v?.rivalId ? this.vehicle(v.rivalId) : null;
+    return selectMyRival(this.isDriving(), this.myVehicle(), this.world.vehicles);
   }
 
   /**
@@ -1589,102 +1107,27 @@ export class ClientStore {
       me.runFinished = true;
     }
 
-    const rows = blitzLeaderboard(this.world);
-    const rankIdx = rows.findIndex((v) => v.id === vidStr);
-    const rank = rankIdx >= 0 ? rankIdx + 1 : Math.max(1, rows.length);
     const onTime = me?.runOnTime ?? deliveries;
     const onTimePct = deliveries > 0 ? Math.min(100, Math.round((onTime / deliveries) * 100)) : 100;
     const elapsedMin = Math.max(1, (me?.runEndsAt ?? this.world.t) - (me?.runStartedAt ?? 0));
     const realMinutes = elapsedMin / 60;
     const ppm = Math.round((deliveries / Math.max(0.25, realMinutes)) * 10) / 10;
 
-    const activeVehicleIds = new Set(this.world.vehicles.map((v) => v.id));
-    const leaderboardRows: RunEndLeaderboardRow[] = rows.map((v, i) => {
-      const driverLabel = v.driver || `${v.id} (${v.strat})`;
-      const parsed = parseDriverRunInfo(driverLabel);
-      const isHuman = Boolean(v.human);
-      const isArchived = !activeVehicleIds.has(v.id);
-      const vScore = v.id === vidStr ? finalScore : Math.round(v.blitzPts ?? v.pts ?? 0);
-      return {
-        rank: i + 1,
-        id: v.id,
-        driver: driverLabel,
-        baseName: v.baseName || parsed.baseName,
-        runNumber: v.runNumber || parsed.runNumber,
-        score: vScore,
-        deliveries: v.id === vidStr ? deliveries : (v.shipped ?? 0),
-        ppm: v.id === vidStr ? ppm : (v.ppm ?? 0),
-        onTimePct: v.id === vidStr ? onTimePct : (v.onTimePct ?? 100),
-        bestStreak: v.id === vidStr ? finalBestStreak : (v.bestStreak ?? v.streak ?? 0),
-        incidents: v.id === vidStr ? finalIncidents : (v.incidents ?? 0),
-        isYou: v.id === vidStr,
-        isYourPastRun:
-          v.id !== vidStr &&
-          isHuman &&
-          (v.baseName || parsed.baseName).toLowerCase() === baseName.toLowerCase(),
-        isHuman,
-        isArchived,
-        runMode: v.id === vidStr ? msg.runMode : v.runMode,
-      };
+    const stats = selectRunEndRankStats(this.world, {
+      vid: vidStr,
+      currentName,
+      baseName,
+      runNumber,
+      finalScore,
+      deliveries,
+      ppm,
+      onTimePct,
+      bestStreak: finalBestStreak,
+      incidents: finalIncidents,
+      runMode: msg.runMode,
+      overrideMyRow: true,
+      ensureMyRowPresent: true,
     });
-
-    if (!leaderboardRows.some((r) => r.isYou)) {
-      leaderboardRows.push({
-        rank,
-        id: vidStr,
-        driver: currentName,
-        baseName,
-        runNumber,
-        score: finalScore,
-        deliveries,
-        ppm,
-        onTimePct,
-        bestStreak: finalBestStreak,
-        incidents: finalIncidents,
-        isYou: true,
-        isYourPastRun: false,
-        isHuman: true,
-        isArchived: true,
-        runMode: msg.runMode,
-      });
-      leaderboardRows.sort((a, b) => b.score - a.score);
-      leaderboardRows.forEach((r, idx) => {
-        r.rank = idx + 1;
-      });
-    }
-
-    const myRowIdx = leaderboardRows.findIndex((r) => r.isYou);
-    const resolvedRank = myRowIdx >= 0 ? myRowIdx + 1 : rank;
-    const humanRows = leaderboardRows.filter((r) => r.isHuman);
-    const humanIdx = humanRows.findIndex((r) => r.isYou);
-    const humanRank = humanIdx >= 0 ? humanIdx + 1 : Math.max(1, humanRows.length);
-
-    const yourPastRuns = leaderboardRows
-      .filter((r) => r.isYourPastRun)
-      .sort((a, b) => b.runNumber - a.runNumber);
-    const previousRun = yourPastRuns[0];
-    const allYourRuns = leaderboardRows.filter((r) => r.isYou || r.isYourPastRun);
-    const bestRunPts = allYourRuns.reduce((max, r) => Math.max(max, r.score), finalScore);
-
-    const rivalAbove = myRowIdx > 0 ? leaderboardRows[myRowIdx - 1] : undefined;
-    const rivalNext = rivalAbove
-      ? {
-          driver: rivalAbove.driver,
-          ptsAhead: Math.max(1, rivalAbove.score - finalScore),
-          rank: rivalAbove.rank,
-          isAi: !rivalAbove.isHuman,
-        }
-      : undefined;
-
-    const topAi = leaderboardRows.find((r) => !r.isHuman);
-    const aiBenchmark = topAi
-      ? {
-          topAiDriver: topAi.driver,
-          topAiPts: topAi.score,
-          topAiPpm: topAi.ppm,
-          topAiOnTimePct: topAi.onTimePct,
-        }
-      : undefined;
 
     const hand =
       (this.you?.clientId ? this.world.cards?.[this.you.clientId] : undefined) ??
@@ -1707,10 +1150,10 @@ export class ClientStore {
       deliveries,
       incidents: finalIncidents,
       nearMisses: me?.nearMisses ?? 0,
-      rank: resolvedRank,
-      totalVehicles: Math.max(1, leaderboardRows.length),
-      humanRank,
-      totalHumanRuns: Math.max(1, humanRows.length),
+      rank: stats.rank,
+      totalVehicles: stats.totalVehicles,
+      humanRank: stats.humanRank,
+      totalHumanRuns: stats.totalHumanRuns,
       shift: shiftIndex(this.world.t) + 1,
       day: dayIndex(this.world.t) + 1,
       bestStreak: finalBestStreak,
@@ -1722,12 +1165,12 @@ export class ClientStore {
       fareTrips: me?.fareTrips,
       speedyTrips: me?.speedyTrips,
       cardsDone,
-      previousRunPts: previousRun?.score,
-      previousRunNumber: previousRun?.runNumber,
-      bestRunPts,
-      rivalNext,
-      aiBenchmark,
-      leaderboardRows,
+      previousRunPts: stats.previousRunPts,
+      previousRunNumber: stats.previousRunNumber,
+      bestRunPts: stats.bestRunPts,
+      rivalNext: stats.rivalNext,
+      aiBenchmark: stats.aiBenchmark,
+      leaderboardRows: stats.leaderboardRows,
     };
 
     if (this.ui.runEnd) {
@@ -1741,12 +1184,12 @@ export class ClientStore {
         runMode: msg.runMode,
         reason: msg.reason,
         cardsDone: this.ui.runEnd.cardsDone ?? cardsDone,
-        leaderboardRows: this.ui.runEnd.leaderboardRows ?? leaderboardRows,
-        humanRank: this.ui.runEnd.humanRank ?? humanRank,
-        totalHumanRuns: this.ui.runEnd.totalHumanRuns ?? Math.max(1, humanRows.length),
-        rivalNext: this.ui.runEnd.rivalNext ?? rivalNext,
-        aiBenchmark: this.ui.runEnd.aiBenchmark ?? aiBenchmark,
-        bestRunPts: Math.max(this.ui.runEnd.bestRunPts ?? 0, bestRunPts),
+        leaderboardRows: this.ui.runEnd.leaderboardRows ?? stats.leaderboardRows,
+        humanRank: this.ui.runEnd.humanRank ?? stats.humanRank,
+        totalHumanRuns: this.ui.runEnd.totalHumanRuns ?? stats.totalHumanRuns,
+        rivalNext: this.ui.runEnd.rivalNext ?? stats.rivalNext,
+        aiBenchmark: this.ui.runEnd.aiBenchmark ?? stats.aiBenchmark,
+        bestRunPts: Math.max(this.ui.runEnd.bestRunPts ?? 0, stats.bestRunPts),
       };
     } else {
       this.ui.runEnd = baseSummary;

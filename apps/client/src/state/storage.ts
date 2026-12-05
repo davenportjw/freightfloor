@@ -1,0 +1,262 @@
+/**
+ * Client preference persistence (localStorage + URL query overrides).
+ *
+ * All reads fail gracefully when storage or `window.location` is unavailable
+ * (Node unit tests, private browsing, sandboxed iframes).
+ */
+import type { DriveCameraMode } from '../render/iso.js';
+import type { GfxOverride } from '../ui/types.js';
+
+export const HUD_MINIMAL_KEY = 'warehouse.hud.minimal';
+export const RACK_LIFT_KEY = 'warehouse.feature.rackLift';
+export const DRIVE_CAMERA_KEY = 'warehouse.camera.driveMode';
+export const CAB_VIEW_KEY = 'warehouse.camera.cabView';
+
+/** Subtle architectural shift lighting (default ON). */
+export const SHIFT_LIGHTING_KEY = 'warehouse.gfx.shiftLighting';
+/** Client-side particles & cargo stack lean (default ON). */
+export const VISUAL_FX_KEY = 'warehouse.gfx.fx';
+/** Procedural Web Audio soundscape toggle (default OFF — muted by default). */
+export const SOUND_ENABLED_KEY = 'warehouse.audio.enabled';
+/** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
+export const SOUND_VOLUME_KEY = 'warehouse.audio.volume';
+export const DEFAULT_SOUND_VOLUME = 0.45;
+
+export function clampSoundVolume(v: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return DEFAULT_SOUND_VOLUME;
+  return Math.min(1, Math.max(0, v));
+}
+
+/** Parse `?gfx=2d` or `?gfx=3d` renderer override without adding a Settings toggle. */
+export function resolveGfxOverride(search?: string): GfxOverride {
+  try {
+    const raw = search ?? (typeof window !== 'undefined' ? (window.location?.search ?? '') : '');
+    if (!raw) return null;
+    const q = (new URLSearchParams(raw).get('gfx') ?? '').trim().toLowerCase();
+    if (q === '2d') return '2d';
+    if (q === '3d') return '3d';
+  } catch {
+    /* ignore URL parsing errors */
+  }
+  return null;
+}
+
+export function readDriveCameraMode(storage?: Pick<Storage, 'getItem'> | null): DriveCameraMode {
+  try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const params = new URLSearchParams(window.location.search);
+      const q = (params.get('driveCamera') ?? params.get('camera') ?? params.get('cam') ?? '').toLowerCase();
+      if (q === 'headingup' || q === 'heading-up' || q === 'rotate' || q === 'chase' || q === 'up') {
+        return 'headingUp';
+      }
+      if (q === 'fixed' || q === 'iso' || q === 'locked') {
+        return 'fixed';
+      }
+    }
+  } catch {
+    /* ignore URL parsing errors */
+  }
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (s) {
+      const v = s.getItem(DRIVE_CAMERA_KEY);
+      if (v === 'headingUp') return 'headingUp';
+      if (v === 'fixed') return 'fixed';
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return 'fixed';
+}
+
+export function saveDriveCameraMode(mode: DriveCameraMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(DRIVE_CAMERA_KEY, mode);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function readHudMinimal(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    return s?.getItem(HUD_MINIMAL_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Persist the HUD Full / Minimal choice (best effort; private mode may refuse storage). */
+export function saveHudMinimal(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(HUD_MINIMAL_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable: the choice lasts for this tab only */
+  }
+}
+
+export function readRackLiftOverride(storage?: Pick<Storage, 'getItem'> | null): boolean | null {
+  try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const params = new URLSearchParams(window.location.search);
+      const q = params.get('rackLift') ?? params.get('liftMode') ?? params.get('lift');
+      if (q === '1' || q === 'true') return true;
+      if (q === '0' || q === 'false') return false;
+    }
+  } catch {
+    /* ignore URL parsing errors */
+  }
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (s) {
+      const v = s.getItem(RACK_LIFT_KEY);
+      if (v === '1') return true;
+      if (v === '0') return false;
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return null;
+}
+
+export function saveRackLiftPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(RACK_LIFT_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Cab View preference: `?view=cab|iso` (also `?cab=1|0`) beats localStorage; default off. */
+export function readCabViewPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const params = new URLSearchParams(window.location.search);
+      const view = (params.get('view') ?? '').toLowerCase();
+      if (view === 'cab' || view === 'fpv' || view === 'first-person') return true;
+      if (view === 'iso') return false;
+      const q = params.get('cab');
+      if (q === '1' || q === 'true') return true;
+      if (q === '0' || q === 'false') return false;
+    }
+  } catch {
+    /* ignore URL parsing errors */
+  }
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    return s?.getItem(CAB_VIEW_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveCabViewPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(CAB_VIEW_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Subtle architectural shift lighting preference (default true). */
+export function readShiftLightingPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const v = s?.getItem(SHIFT_LIGHTING_KEY);
+    if (v === '0' || v === 'false') return false;
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* storage unavailable */
+  }
+  return true;
+}
+
+export function saveShiftLightingPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(SHIFT_LIGHTING_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Particles & cargo lean visual FX preference (default true). */
+export function readVisualFxPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const v = s?.getItem(VISUAL_FX_KEY);
+    if (v === '0' || v === 'false') return false;
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* storage unavailable */
+  }
+  return true;
+}
+
+export function saveVisualFxPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(VISUAL_FX_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Sound FX preference (default false — muted by default). */
+export function readSoundEnabledPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const v = s?.getItem(SOUND_ENABLED_KEY);
+    return v === '1' || v === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveSoundEnabledPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(SOUND_ENABLED_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Sound master volume preference (default 0.45, clamped 0..1). */
+export function readSoundVolumePref(storage?: Pick<Storage, 'getItem'> | null): number {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const raw = s?.getItem(SOUND_VOLUME_KEY);
+    if (raw !== null && raw !== undefined && raw.trim() !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clampSoundVolume(parsed);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+  return DEFAULT_SOUND_VOLUME;
+}
+
+export function saveSoundVolumePref(v: number): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SOUND_VOLUME_KEY, String(clampSoundVolume(v)));
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export function defaultContractsCollapsed(viewport?: { width: number; height: number } | null): boolean {
+  if (viewport) {
+    return viewport.width <= 900 || viewport.height <= 500;
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0) {
+      if (window.innerWidth <= 900 || window.innerHeight <= 500) return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 900px), (max-height: 500px), (pointer: coarse)').matches;
+    }
+  } catch {
+    /* non-DOM environment */
+  }
+  return false;
+}

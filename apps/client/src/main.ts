@@ -5,43 +5,41 @@
  * Everything shown comes from the live site. When a call fails the real error is surfaced
  * (alert line / floor feed / connection pill); nothing is simulated locally.
  */
-import { isTimedRun, type ClientMessage, type ServerMessage, type SiteId } from '@warehouse/protocol';
+import {
+  getCanonicalBaseSiteId,
+  isTimedRun,
+  type ClientMessage,
+  type ServerMessage,
+} from '@warehouse/protocol';
 import {
   blitzLeaderboard,
   dayIndex,
-  flatPathFlag,
-  leaderboard,
-  parseDriverRunInfo,
   shiftIndex,
   type Vehicle,
 } from '@warehouse/sim';
 import { InputController } from './input.js';
-import { fetchDaily, fetchNetwork, isStaleJoin, NetClient, type NetStatus } from './net.js';
+import { fetchDaily, fetchNetwork, NetClient, type NetStatus } from './net.js';
 import { guardedFrame } from './frameLoop.js';
 import { NetworkPoller } from './networkPoller.js';
 import { blocksDriving } from './ui/modal.js';
-import { WarehouseRenderer, type RenderGhost, type RenderLayers } from './renderer.js';
+import { WarehouseRenderer, type RenderGhost } from './renderer.js';
 import type { CabRenderer } from './fpv/cabRenderer.js';
-import { cabTouchDirs } from './fpv/cabMath.js';
-import { calloutFor, rivalBubbleFor } from './render/fx.js';
 import { GhostPlanner, ghostPolyline, ghostTarget } from './render/ghost.js';
-import { cycleIndex } from './ui/fareChoice.js';
 import {
   ClientStore,
-  formatRunDisplayName,
-  isLeaseEvictionReason,
   nextRunDisplayName,
   parseRunDisplayName,
-  saveHudMinimal,
+  selectRunEndRankStats,
   type RunEndSummary,
 } from './state.js';
-import { dailyOf, recordDailyBest, todayDaily } from './ui/daily.js';
+import { createSessionActions } from './sessionActions.js';
+import { createWsMessageRouter } from './wsRouter.js';
+import { dailyOf, recordDailyBest } from './ui/daily.js';
 import { mountA2ui } from './ui/a2ui.js';
 import { formatDirectiveSummary, mountAgentDesigner } from './ui/agentDesigner.js';
 import { offerKey } from './ui/cards.js';
 import { mountChat } from './ui/chat.js';
-import { pickDriveTarget } from './ui/commandBar.js';
-import type { Actions, UiCtx, UiModule } from './ui/context.js';
+import type { UiCtx, UiModule } from './ui/context.js';
 import { mountContractPick, pickKeep, pickToggle } from './ui/contractPick.js';
 import { mountContracts } from './ui/contracts.js';
 import { mountDash } from './ui/dash.js';
@@ -49,7 +47,7 @@ import { byId } from './ui/dom.js';
 import { mountDrawer } from './ui/drawer.js';
 import { mountFloorOrders } from './ui/floorOrders.js';
 import { FEED_MAX, mountFloorView } from './ui/floorView.js';
-import { markHelpSeen, mountHelp, shouldShowHelpOnBoot } from './ui/help.js';
+import { mountHelp, shouldShowHelpOnBoot } from './ui/help.js';
 import { isTypingTarget, resolveHotkey, type HotkeyAction } from './ui/hotkeys.js';
 import { mountInspector } from './ui/inspector.js';
 import { mountLeaderboardModal } from './ui/leaderboardModal.js';
@@ -58,45 +56,26 @@ import { mountObjective } from './ui/objective.js';
 import { mountRunCapsule } from './ui/runCapsule.js';
 import { mountRunEnd } from './ui/runEnd.js';
 import { autoKeepIds, isDriveFirstRun, readRunsDone, recordFinishedRun } from './ui/runOne.js';
-import {
-  buildAiRecap,
-  createRunAiLog,
-  directiveEchoFrom,
-  pushCapped,
-  resolveDecisionVid,
-  shieldCardFor,
-} from './ui/aiInsight.js';
-import { mountShieldCard, SHIELD_CARD_MS } from './ui/shieldCard.js';
-import { presenceView } from './ui/presence.js';
+import { buildAiRecap, createRunAiLog } from './ui/aiInsight.js';
+import { mountShieldCard } from './ui/shieldCard.js';
 import { mountStandings } from './ui/standings.js';
 import { mountTeamStandings } from './ui/teamStandings.js';
 import { mountTouchControls } from './ui/touchControls.js';
 import { RackLiftController } from './ui/rackLiftMinigame.js';
 import {
-  dcActionId,
-  dcApplyReveal,
-  dcCanPick,
-  isDispatchersCallScreen,
-  newDispatchersCallCard,
-} from './ui/dispatchersCall.js';
-import {
-  errorKind,
   noticeAlert,
   noticeText,
   noticeTone,
   ORDER_NOTE_MS,
   pushFeedNote,
   routeNotice,
-  routeSimEvent,
-  serverErrorText,
   type NoticeKind,
 } from './ui/notify.js';
-import { isResumeCode, loadResumeCode, resumeInputError, saveResumeCode } from './resumeCode.js';
+import { isResumeCode, loadResumeCode, saveResumeCode } from './resumeCode.js';
 import { adoptRawClientId, isPublicId } from './identity.js';
 import {
   Analytics,
   eventForClientMessage,
-  eventForServerMessage,
   fetchAnalyticsConfig,
   joinEvent,
   returnVisitEvent,
@@ -210,6 +189,21 @@ function boot(): void {
   /** When we last sent a Floor order (manager op): an `error` right after it is that order's refusal. */
   let lastOrderAt: number | null = null;
   const canvas = byId<HTMLCanvasElement>('world');
+
+  function safeStorage(): Storage | null {
+    try {
+      return localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  function syncSiteTheme(): void {
+    const canonical = getCanonicalBaseSiteId(store.world.siteId);
+    if (document.body.dataset.site !== canonical) {
+      document.body.dataset.site = canonical;
+    }
+  }
 
   // ---- analytics (GA4 key events; off unless the lobby sets GA_MEASUREMENT_ID) ----
   const analytics = new Analytics();
@@ -336,7 +330,7 @@ function boot(): void {
     },
   });
 
-  // ---- actions ------------------------------------------------------------
+  // ---- actions & polling --------------------------------------------------
   const setSwitching = (s: ClientStore['network']['switching']): void => {
     store.network = { ...store.network, switching: s };
     store.changed();
@@ -420,439 +414,51 @@ function boot(): void {
       });
   }
 
-  const actions: Actions = {
-    select: (vid) => store.select(vid),
-    takeWheel(vid) {
-      const id = vid ?? store.selectedVid;
-      if (!id) return;
-      if (send({ type: 'takeWheel', vid: id })) store.select(id);
-    },
-    handBack() {
-      if (!store.canHandBack()) return;
-      rackLift.cancel(store.myVehicle());
-      input.reset();
-      send({ type: 'release' });
-    },
-    quickDrive() {
-      if (store.isDriving()) return;
-      const id = pickDriveTarget(store.world.vehicles, store.selectedVid, store.world.t);
-      if (!id) {
-        notify('hint', 'No AI vehicle is free to drive right now.');
-        return;
-      }
-      actions.takeWheel(id);
-    },
-    interact(forkHeight?: number) {
-      if (!store.isDriving()) return;
-      // Sync the server to the predicted pose first, so it judges reach where the player sees the truck.
-      input.flush(performance.now());
-      send(forkHeight !== undefined ? { type: 'interact', forkHeight } : { type: 'interact' }, true);
-    },
-    interactDown() {
-      if (!store.isDriving()) return;
-      const me = store.myVehicle();
-      if (!me || !store.isRackLiftActive()) {
-        actions.interact();
-        return;
-      }
-      const res = rackLift.onKeyDown(performance.now(), store.world, me, true);
-      if (res.action === 'immediate') {
-        actions.interact();
-      } else if (res.action === 'commit') {
-        actions.interact(res.forkHeight);
-      }
-    },
-    interactUp() {
-      if (!store.isDriving()) return;
-      const me = store.myVehicle();
-      if (!me || !store.isRackLiftActive()) return;
-      // Pass the world so a hold-release commit detects an armed precision stop (Slide & Snatch).
-      const res = rackLift.onKeyUp(performance.now(), me, store.world);
-      if (res.action === 'tap') {
-        // Quick tap: standard pickup/stow, one press.
-        actions.interact();
-      } else if (res.action === 'commit') {
-        actions.interact(res.forkHeight);
-      }
-    },
-    chooseOrder(orderId) {
-      // Failures (governance_limit / choose_order_failed) come back as `error` → the alert line.
-      if (store.myFareOffer()) send({ type: 'chooseOrder', orderId });
-    },
-    cycleFare() {
-      const off = store.myFareOffer();
-      if (!off) return;
-      store.ui.fareSel = cycleIndex(store.ui.fareSel, off.options.length);
-      store.changed();
-    },
-    setConeMode(on) {
-      store.coneMode = on;
-      if (on) store.ui.dispatchOpen = false;
-      store.changed();
-    },
-    toggleLayer(key: keyof RenderLayers) {
-      store.layers = { ...store.layers, [key]: !store.layers[key] };
-      if (key === 'traffic') {
-        if (!store.layers.traffic) store.world.heat.fill(0);
-        send({ type: 'layers', traffic: store.layers.traffic }, true);
-      }
-      store.changed();
-    },
+  const actions = createSessionActions({
+    store,
+    net,
+    input,
+    rackLift,
+    send,
+    notify,
+    setSwitching,
     zoomBy: (f) => renderer.zoomBy(f),
     fit: () => renderer.fit(),
-    setDrawer(open, tab) {
-      store.ui.drawerOpen = open;
-      if (tab) store.ui.drawerTab = tab;
-      store.changed();
-    },
-    showLeaderboardModal(open, tab) {
-      store.ui.leaderboardModalOpen = open;
-      if (tab) store.ui.leaderboardModalTab = tab;
-      if (open) void pollNetwork();
-      store.changed();
-    },
-    showHelp(open, tab) {
-      const wasOpen = store.ui.helpOpen;
-      store.ui.helpOpen = open;
-      if (open && tab) help.switchTab(tab);
-      if (!open) {
-        store.ui.pendingDrive = false;
-        markHelpSeen(safeStorage());
-        if (wasOpen) {
-          introDismissedAutoKeep = true;
-          maybeAutoKeep(true);
-        }
-        checkRunEnd();
-      }
-      store.changed();
-    },
-    setBoost(on) {
-      input.setBoost(on, performance.now());
-    },
-    setTouchDirs(dirs) {
-      // Cab View: the camera turns with the truck, so the stick is throttle + steer (tank style).
-      input.setTouchDirs(store.isCabViewActive() ? cabTouchDirs(dirs) : dirs, performance.now());
-    },
-    releaseTouch() {
-      input.releaseTouch(performance.now());
-    },
-    setOverlay(overlay) {
-      store.ui.overlay = overlay;
-      if (overlay) {
-        store.ui.flyout = null;
-        store.ui.dispatchOpen = false;
-      }
-      store.changed();
-    },
-    setFlyout(id) {
-      const next = id !== null && store.ui.flyout === id ? null : id;
-      store.ui.flyout = next;
-      if (next) {
-        if (store.ui.overlay === 'menu') store.ui.overlay = null;
-        store.ui.dispatchOpen = false;
-        if (next === 'network' || next === 'drivers') void pollNetwork();
-      }
-      store.changed();
-    },
-    setDispatchOpen(open) {
-      store.ui.dispatchOpen = open;
-      if (open) {
-        store.coneMode = false;
-        store.ui.flyout = null;
-        if (store.ui.overlay === 'menu') store.ui.overlay = null;
-      }
-      store.changed();
-    },
-    sendDispatch() {
-      const d = store.ui.dispatchDraft;
-      actions.dispatchRoute({
-        sourceZone: d.sourceZone,
-        targetBay: d.targetBay,
-        count: d.count,
-        priority: d.p0 ? 'p0' : undefined,
-      });
-      store.ui.dispatchOpen = false;
-      store.changed();
-    },
-    setChatTarget(target) {
-      store.ui.chatTarget = target;
-      store.changed();
-    },
-    toggleMinimal() {
-      store.ui.hudMinimal = !store.ui.hudMinimal;
-      saveHudMinimal(store.ui.hudMinimal);
-      store.changed();
-    },
-    toggleDriveCamera() {
-      store.toggleDriveCameraMode();
-    },
-    toggleCabView() {
-      const on = store.toggleCabView();
-      if (on && store.hudMode() !== 'driving') {
-        notify('hint', 'Cab View starts when you drive.');
-      }
-    },
-    setDriveCameraMode(mode) {
-      store.setDriveCameraMode(mode);
-    },
-    follow(vid) {
-      store.ui.followVid = vid;
-      renderer.follow(vid);
-      store.changed();
-    },
-    panTo(x, y) {
-      renderer.panTo(x, y);
-    },
-    startDriving() {
+    follow: (vid) => renderer.follow(vid),
+    panTo: (x, y) => renderer.panTo(x, y),
+    pollNetwork,
+    refreshDaily,
+    switchHelpTab: (tab) => help.switchTab(tab),
+    markIntroDismissedAutoKeep: () => {
       introDismissedAutoKeep = true;
-      // Pressed before the welcome: keep the intro up ("Connecting…") and drive when it lands.
-      if (!store.welcomed || !store.you) {
-        store.ui.pendingDrive = true;
-        store.changed();
-        return;
-      }
-      actions.showHelp(false);
-      // Drop the player straight into a forklift so WASD works immediately. If evicted while
-      // reading the intro, driveFromFloor re-requests a fresh driver seat.
-      if (store.evictedReason !== null) actions.driveFromFloor();
-      else actions.quickDrive();
-      maybeAutoKeep(true);
     },
-    driveFromFloor() {
-      const pres = presenceView(store);
-      if (
-        store.myVehicle()?.runFinished ||
-        store.evictedReason !== null ||
-        store.you?.role === 'spectator' ||
-        pres.full
-      ) {
-        actions.retryNewRun(store.ui.runMode);
-      } else {
-        actions.quickDrive();
-      }
-    },
-    setHighlight(strat) {
-      store.highlightStrategy = strat;
-      store.changed();
-    },
-    vote: (level) => {
-      send({ type: 'voteDifficulty', level });
-    },
-    keepCards: (ids) => {
-      if (ids.length) send({ type: 'keepCards', ids });
-    },
-    manager: (op) => {
-      if (send({ type: 'manager', op })) lastOrderAt = Date.now();
-    },
-    dispatchRoute: (dispatch) => {
-      if (send({ type: 'manager', op: 'dispatch', dispatch })) lastOrderAt = Date.now();
-    },
-    openObjectives: () => {
-      if (store.activeA2ui) {
-        store.setA2ui(null);
-        send({ type: 'a2uiAction', screenId: store.activeA2ui.screenId, actionId: 'dismiss' }, true);
-      } else {
-        send({ type: 'a2uiAction', screenId: 'open', actionId: 'open' });
-      }
-    },
-    submitA2ui: (actionId, dispatch, managerOp) => {
-      const screenId = store.activeA2ui?.screenId ?? 'a2ui';
-      store.setA2ui(null);
-      send({ type: 'a2uiAction', screenId, actionId, dispatch, managerOp });
-    },
-    pickDispatchersCall: (idx) => {
-      const card = store.dispatchersCall;
-      if (!card || !dcCanPick(card, Date.now())) return;
-      if (send({ type: 'a2uiAction', screenId: card.minigame.id, actionId: dcActionId(idx) })) {
-        store.dispatchersCall = { ...card, picked: idx };
-        store.changed();
-      }
-    },
-    setDispatchersCallPref: (on) => {
-      store.setDispatchersCallPref(on);
-      send({ type: 'dispatchersCallPref', enabled: on }, true);
-    },
-    dismissA2ui: () => {
-      const screenId = store.activeA2ui?.screenId ?? 'a2ui';
-      store.setA2ui(null);
-      send({ type: 'a2uiAction', screenId, actionId: 'dismiss' }, true);
-    },
-    nlCommand: (text) => {
-      if (send({ type: 'nlCommand', text })) notify('status', `Sent: “${text}”`);
-    },
-    showAgentDesigner(open) {
-      store.ui.agentDesignerOpen = open;
-      store.changed();
-    },
-    agentCommand(opts) {
-      const targetVid = opts.vid ?? store.myVehicle()?.id ?? store.selectedVid ?? undefined;
-      if (send({ type: 'agentCommand', vid: targetVid, directive: opts.directive, text: opts.text })) {
-        store.markAgentCommandPending(Date.now());
-        const v = targetVid ? store.vehicle(targetVid) : store.myVehicle();
-        if (v && opts.directive) {
-          if (typeof opts.directive.autopilot === 'boolean') {
-            v.autopilot = opts.directive.autopilot;
-            if (opts.directive.autopilot) input.reset();
-          }
-          if (opts.directive.strategy) v.strategy = opts.directive.strategy;
-          if (opts.directive.tactics) {
-            const patch = opts.directive.tactics;
-            v.tactics = {
-              ...v.tactics,
-              ...patch,
-              flatPath: patch.flatPath === undefined ? v.tactics.flatPath : flatPathFlag(patch.flatPath),
-            };
-          }
-        }
-        store.changed();
-      }
-    },
-    setAutopilot(on, vid) {
-      const targetVid = vid ?? store.myVehicle()?.id ?? store.selectedVid ?? undefined;
-      if (!targetVid) return;
-      actions.agentCommand({
-        vid: targetVid,
-        directive: { autopilot: on },
-      });
-    },
-    switchSite(siteId: SiteId) {
-      if (siteId === store.siteId) return;
-      if (!send({ type: 'transferSite', siteId })) return;
-      input.reset();
-      setSwitching({ siteId, status: 'pending', message: `Switching to ${siteId.toUpperCase()}…` });
-      net.join(siteId).catch((err: unknown) => {
-        if (isStaleJoin(err)) return; // superseded by a newer join; that one owns the outcome
-        setSwitching({ siteId, status: 'error', message: err instanceof Error ? err.message : String(err) });
-        void net.connect(store.siteId ?? undefined);
-      });
-    },
-    refreshNetwork: () => void pollNetwork(),
-    async resumeCallsign(raw) {
-      const trimmed = raw.trim();
-      const inputErr = resumeInputError(trimmed);
-      if (inputErr) return inputErr;
-      store.ui.runEnd = null;
-      depletedRunVid = null;
-      input.reset();
-      const join = await net.resumeIdentity(trimmed);
-      if (!join.ok) {
-        notify('error', 'Could not resume', join.message);
-        return join.message;
-      }
-      if (join.resumeToken) {
-        saveResumeCode(safeStorage(), join.resumeToken);
-        store.resumeCode = join.resumeToken;
-      }
-      displayName = join.name;
-      storageSet(DISPLAY_NAME_KEY, join.name);
+    maybeAutoKeep,
+    checkRunEnd,
+    updateUi,
+    safeStorage,
+    adoptClientId: (join) => {
       const adopted = adoptRawClientId(clientId, join.clientId);
       if (adopted !== clientId) {
         clientId = adopted;
         storageSet(CLIENT_ID_KEY, adopted);
       }
-      notify('status', `Resumed ${join.name}`, 'Your identity and lifetime stats have been restored.');
-      void pollNetwork();
-      store.changed();
-      return null;
     },
-    retryNewRun(mode) {
-      const current = displayName || store.you?.name || 'Swift-Pallet';
-      const nextName = nextRunDisplayName(current);
-      const v = validateClientDisplayName(nextName);
-      if (v.ok) {
-        displayName = v.name;
-        storageSet(DISPLAY_NAME_KEY, v.name);
-      }
-      // The lobby join carries runMode (NetClient reads store.ui.runMode), so set it before re-joining.
-      if (mode) store.ui.runMode = mode;
-      store.ui.runEnd = null;
-      store.evictedReason = null;
-      // Leave runEndDismissedVid alone (Floor view stays Floor until the fresh run's welcome) and
-      // block the finished car's results from re-popping while the rejoin is in flight.
-      rejoinFinishedVid = store.myVehicle()?.runFinished ? (store.myVehicle()?.id ?? null) : null;
-      depletedRunVid = null;
-      input.reset();
-      // Drop any in-progress rack-lift and the last run's stale alert / order line.
-      rackLift.cancel(store.myVehicle());
-      store.ui.alert = null;
-      store.ui.orderNote = null;
-      const fullShard = presenceView(store).full;
-      notify(
-        'status',
-        fullShard ? `Joining waiting line as ${displayName}…` : `Starting ${displayName}…`,
-        fullShard
-          ? 'All 32 driver slots are full; requesting a FIFO waiting-line seat.'
-          : `Spawning a fresh vehicle with 100% battery${store.ui.runMode === 'freerange' ? ' in Free Range (no timer)' : store.ui.runMode === 'daily' ? ` for Daily Shift #${todayDaily().number}` : ' for a 3-minute Blitz'}.`,
-      );
-      store.changed();
-      // A fresh socket + requeue: true so evicted / spectator players or full shards enter the FIFO line or get a fresh slot.
-      net
-        .join(store.siteId ?? undefined, undefined, store.ui.runMode, true, { requeue: true })
-        .catch((err: unknown) => {
-          if (isStaleJoin(err)) return;
-          rejoinFinishedVid = null;
-          notify('error', 'Could not start new run', err instanceof Error ? err.message : String(err));
-          void net.connect(store.siteId ?? undefined);
-        });
+    getDisplayName: () => displayName,
+    setDisplayName: (name) => {
+      displayName = name;
+      storageSet(DISPLAY_NAME_KEY, name);
     },
-    claimQueueSeat() {
-      void net.claimQueueSeat().then((ok) => {
-        if (ok) {
-          store.evictedReason = null;
-          store.ui.runEnd = null;
-          store.changed();
-        }
-      });
+    validateDisplayName: validateClientDisplayName,
+    setLastOrderAt: (at) => {
+      lastOrderAt = at;
     },
-    leaveQueue() {
-      void net.leaveQueue();
+    setDepletedRunVid: (vid) => {
+      depletedRunVid = vid;
     },
-    toggleAutoClaimSeat() {
-      store.autoClaimSeat = !store.autoClaimSeat;
-      net.autoClaimSeat = store.autoClaimSeat;
-      if (store.autoClaimSeat && store.queue?.state === 'ready') {
-        void net.claimQueueSeat();
-      }
-      store.changed();
+    setRejoinFinishedVid: (vid) => {
+      rejoinFinishedVid = vid;
     },
-    dismissRunEnd() {
-      if (store.ui.runEnd) store.ui.runEndDismissedVid = store.ui.runEnd.vehicleId;
-      store.ui.runEnd = null;
-      store.changed();
-    },
-    showRunEnd() {
-      store.ui.runEndDismissedVid = null;
-      depletedRunVid = null;
-      checkRunEnd();
-    },
-    setRunMode(mode) {
-      store.ui.runMode = mode;
-      if (mode === 'daily') refreshDaily();
-      const me = store.myVehicle();
-      if (me) me.runMode = mode;
-      send({ type: 'setRunMode', mode }, true);
-      store.changed();
-    },
-    acceptRelocation(toSite: SiteId) {
-      store.ui.relocationOffer = null;
-      send({ type: 'acceptRelocation', toSite, targetSite: toSite });
-      store.changed();
-    },
-    dismissRelocation() {
-      store.ui.relocationOffer = null;
-      store.changed();
-    },
-    notify: (kind, text, extra) => notify(kind, text, extra),
-    refresh: () => updateUi(),
-  };
-
-  function safeStorage(): Storage | null {
-    try {
-      return localStorage;
-    } catch {
-      return null;
-    }
-  }
+  });
 
   // ---- HUD ----------------------------------------------------------------
   // HUD v3: floating cards over a full-bleed canvas. DRIVE mode (holding a wheel) shows the
@@ -900,8 +506,8 @@ function boot(): void {
   }
   modules.push(mountShieldCard(shieldEl, ctx));
   const help = mountHelp(byId('help'), ctx, {
-      getCallsign: () => store.you?.name || displayName || 'Assigning…',
-      storage: safeStorage(),
+    getCallsign: () => store.you?.name || displayName || 'Assigning…',
+    storage: safeStorage(),
   });
   modules.push(help);
 
@@ -913,6 +519,7 @@ function boot(): void {
       store.coneMode = false;
       store.ui.dispatchOpen = false;
     }
+    syncSiteTheme();
     document.body.dataset.mode = mode;
     document.body.classList.toggle('hud-minimal', store.ui.hudMinimal);
     scrim.hidden = !(ov === 'pick' || ov === 'standings' || ov === 'results');
@@ -1072,9 +679,6 @@ function boot(): void {
     const currentName = displayName || store.you?.name || me.driver || 'Swift-Pallet';
     const { baseName, runNumber } = parseRunDisplayName(currentName);
     const nextName = nextRunDisplayName(currentName);
-    const rows = blitzLeaderboard(store.world);
-    const rankIdx = rows.findIndex((v) => v.id === me.id);
-    const rank = rankIdx >= 0 ? rankIdx + 1 : rows.length;
     const deliveries = Math.max(me.runDeliveries ?? 0, me.deliveries ?? 0, me.sShipped ?? 0);
     const onTime = me.runOnTime ?? deliveries;
     const onTimePct = deliveries > 0 ? Math.min(100, Math.round((onTime / deliveries) * 100)) : 100;
@@ -1082,70 +686,25 @@ function boot(): void {
     const realMinutes = elapsedMin / 60;
     const ppm = Math.round((deliveries / Math.max(0.25, realMinutes)) * 10) / 10;
     const finalScore = Math.round(me.runPts ?? me.sPts);
-    const lastRunPts = lastRunPtsFor(`${me.id}:${me.runStartedAt ?? ''}`, finalScore);
     const runEndKey = `${me.id}:${me.runStartedAt ?? ''}`;
+    const lastRunPts = lastRunPtsFor(runEndKey, finalScore);
     const recap = buildAiRecap(runAiLog(), (vid) => store.vehicle(vid)?.strategy);
+    const incidents = me.runIncidents ?? me.incidents ?? 0;
+    const bestStreak = Math.max(me.bestStreak ?? 0, me.streak ?? 0);
 
-    const activeVehicleIds = new Set(store.world.vehicles.map((v) => v.id));
-    const leaderboardRows = rows.map((v, i) => {
-      const driverLabel = v.driver || `${v.id} (${v.strat})`;
-      const parsed = parseDriverRunInfo(driverLabel);
-      const isHuman = Boolean(v.human);
-      const isArchived = !activeVehicleIds.has(v.id);
-      const vScore = Math.round(v.blitzPts ?? v.pts ?? 0);
-      return {
-        rank: i + 1,
-        id: v.id,
-        driver: driverLabel,
-        baseName: v.baseName || parsed.baseName,
-        runNumber: v.runNumber || parsed.runNumber,
-        score: vScore,
-        deliveries: v.shipped ?? 0,
-        ppm: v.ppm ?? 0,
-        onTimePct: v.onTimePct ?? 100,
-        bestStreak: v.bestStreak ?? v.streak ?? 0,
-        incidents: v.incidents ?? 0,
-        isYou: v.id === me.id,
-        isYourPastRun:
-          v.id !== me.id &&
-          isHuman &&
-          (v.baseName || parsed.baseName).toLowerCase() === baseName.toLowerCase(),
-        isHuman,
-        isArchived,
-        runMode: v.runMode,
-      };
+    const stats = selectRunEndRankStats(store.world, {
+      vid: me.id,
+      currentName,
+      baseName,
+      runNumber,
+      finalScore,
+      deliveries,
+      ppm,
+      onTimePct,
+      bestStreak,
+      incidents,
+      runMode: me.runMode ?? store.ui.runMode,
     });
-
-    const humanRows = leaderboardRows.filter((r) => r.isHuman);
-    const humanIdx = humanRows.findIndex((r) => r.isYou);
-    const humanRank = humanIdx >= 0 ? humanIdx + 1 : Math.max(1, humanRows.length);
-
-    const yourPastRuns = leaderboardRows
-      .filter((r) => r.isYourPastRun)
-      .sort((a, b) => b.runNumber - a.runNumber);
-    const previousRun = yourPastRuns[0];
-    const allYourRuns = leaderboardRows.filter((r) => r.isYou || r.isYourPastRun);
-    const bestRunPts = allYourRuns.reduce((max, r) => Math.max(max, r.score), finalScore);
-
-    const rivalAbove = rankIdx > 0 ? leaderboardRows[rankIdx - 1] : undefined;
-    const rivalNext = rivalAbove
-      ? {
-          driver: rivalAbove.driver,
-          ptsAhead: Math.max(1, rivalAbove.score - finalScore),
-          rank: rivalAbove.rank,
-          isAi: !rivalAbove.isHuman,
-        }
-      : undefined;
-
-    const topAi = leaderboardRows.find((r) => !r.isHuman);
-    const aiBenchmark = topAi
-      ? {
-          topAiDriver: topAi.driver,
-          topAiPts: topAi.score,
-          topAiPpm: topAi.ppm,
-          topAiOnTimePct: topAi.onTimePct,
-        }
-      : undefined;
 
     // Results take the top layer: close any modal that would otherwise suspend the sheet.
     store.ui.agentDesignerOpen = false;
@@ -1157,15 +716,15 @@ function boot(): void {
       vehicleId: me.id,
       score: finalScore,
       deliveries,
-      incidents: me.runIncidents ?? me.incidents ?? 0,
+      incidents,
       nearMisses: me.nearMisses ?? 0,
-      rank,
-      totalVehicles: Math.max(1, rows.length),
-      humanRank,
-      totalHumanRuns: Math.max(1, humanRows.length),
+      rank: stats.rank,
+      totalVehicles: stats.totalVehicles,
+      humanRank: stats.humanRank,
+      totalHumanRuns: stats.totalHumanRuns,
       shift: shiftIndex(store.world.t) + 1,
       day: dayIndex(store.world.t) + 1,
-      bestStreak: Math.max(me.bestStreak ?? 0, me.streak ?? 0),
+      bestStreak,
       onTimePct,
       ppm,
       runMode: me.runMode ?? store.ui.runMode,
@@ -1177,12 +736,12 @@ function boot(): void {
       fareTrips: me.fareTrips,
       speedyTrips: me.speedyTrips,
       cardsDone: (store.myHand()?.cards ?? []).filter((c) => c.status === 'done').length,
-      previousRunPts: previousRun?.score,
-      previousRunNumber: previousRun?.runNumber,
-      bestRunPts,
-      rivalNext,
-      aiBenchmark,
-      leaderboardRows,
+      previousRunPts: stats.previousRunPts,
+      previousRunNumber: stats.previousRunNumber,
+      bestRunPts: stats.bestRunPts,
+      rivalNext: stats.rivalNext,
+      aiBenchmark: stats.aiBenchmark,
+      leaderboardRows: stats.leaderboardRows,
       lastRunPts,
       recap,
     };
@@ -1194,8 +753,8 @@ function boot(): void {
         score: finalScore,
         deliveries,
         onTimePct,
-        humanRank,
-        totalHumanRuns: Math.max(1, humanRows.length),
+        humanRank: stats.humanRank,
+        totalHumanRuns: stats.totalHumanRuns,
       };
       for (const ev of runEndEvents(runSummary, store.siteId)) analytics.track(ev);
     }
@@ -1217,246 +776,51 @@ function boot(): void {
     store.ui.runStartRank = idx >= 0 ? { vid: me.id, rank: idx + 1 } : null;
   }
 
-  function onMessage(msg: ServerMessage): void {
-    const now = performance.now();
-    analytics.track(eventForServerMessage(msg));
-    switch (msg.type) {
-      case 'welcome': {
-        // A welcome for a different site (switch / relocation) or vehicle (new run) starts a new
-        // session: drop the old session's view state *before* applying the new snapshot.
-        const prevSite = store.siteId;
-        const prevVid = store.you?.vid ?? store.myVid;
-        const siteChanged = prevSite !== null && prevSite !== msg.you.siteId;
-        const vidChanged = prevVid != null && prevVid !== (msg.you.vid ?? null);
-        if (siteChanged || vidChanged) {
-          store.resetForNewSession(siteChanged);
-          renderer.follow(null);
-        }
-        store.clearAgentCommandPending(); // a fresh connection: no echo for the old command
-        const err = store.applyWelcome(msg);
-        if (err) {
-          store.setConn('error', `Bad snapshot: ${err}`);
-          notify('error', 'Could not load the site snapshot.', err);
-          return;
-        }
-        if (msg.you.name) {
-          displayName = msg.you.name;
-          storageSet(DISPLAY_NAME_KEY, msg.you.name);
-        }
-        const welcomedMe = store.myVehicle();
-        rejoinFinishedVid = null;
-        if (welcomedMe && !welcomedMe.runFinished) {
-          store.ui.runEnd = null;
-          store.ui.runEndDismissedVid = null;
-          depletedRunVid = null;
-          if (welcomedMe.runMode) store.ui.runMode = welcomedMe.runMode;
-        }
-        input.reset();
-        // Layer subscriptions are per connection: re-send after every welcome.
-        send({ type: 'layers', traffic: store.layers.traffic }, true);
-        // Dispatcher's Call opt-out is per connection too (server default: opted in).
-        store.dispatchersCall = null;
-        if (msg.limits?.dispatchersCall && !store.ui.dispatchersCall) {
-          send({ type: 'dispatchersCallPref', enabled: false }, true);
-        }
-        const sw = store.network.switching;
-        if (sw?.status === 'pending') {
-          setSwitching({
-            siteId: sw.siteId,
-            status: 'done',
-            message:
-              msg.you.siteId === sw.siteId
-                ? `Now on ${msg.you.siteId.toUpperCase()}.`
-                : `The lobby placed you on ${msg.you.siteId.toUpperCase()} (${sw.siteId.toUpperCase()} was unavailable).`,
-          });
-        }
-        refreshDriveFirst();
-        refreshDaily(true);
-        // Run 1 is a timed run: Daily Shift by default, or Blitz when toggled off on the intro.
-        if (store.driveFirst && store.ui.runMode === 'freerange') actions.setRunMode('daily');
-        noteRunStart();
-        maybeAutoKeep();
-        checkRunEnd();
-        if (store.ui.pendingDrive && store.ui.helpOpen) actions.startDriving?.();
-        void pollNetwork();
-        break;
-      }
-      case 'delta': {
-        const me = store.myVehicle();
-        const predicting = store.isDriving() && input.predicting(now, me);
-        const events = store.applyDelta(msg, { acceptMyPose: !predicting });
-        if (!predicting) input.settle(store.world.t, now);
-        // Routing (ui/notify.ts): my scoring/run events → world popup; my interact hints → the
-        // alert line (Drive); floor-wide hints answering a Floor order → the order line (Floor).
-        // The FLOOR feed reads store.events itself; everything else is dropped.
-        const hudMode = store.hudMode();
-        const calloutVid = store.renderMyVid();
-        const calloutKey = store.you?.clientId ?? null;
-        for (const ev of events) {
-          if (ev.type === 'fare' && calloutVid && ev.vid === calloutVid && typeof ev.pts === 'number') {
-            store.ui.coachFare = { pts: ev.pts, at: Date.now() };
-          }
-          const c = calloutFor(ev, calloutVid, calloutKey);
-          if (c) {
-            renderer.pushCallout(c, now);
-            cab?.pushCallout(c, now);
-          }
-          const b = rivalBubbleFor(ev, calloutVid);
-          if (b) {
-            renderer.pushBubble(b, now);
-            cab?.pushBubble(b, now);
-          }
-          const route = routeSimEvent(ev, hudMode, calloutVid, calloutKey);
-          if (route === 'alert') store.ui.alert = noticeAlert('hint', ev.text, Date.now());
-          else if (route === 'orderLine') store.ui.orderNote = { text: ev.text, until: Date.now() + ORDER_NOTE_MS };
-        }
-        noteRunStart();
-        noteMyOrders();
-        maybeAutoKeep();
-        checkRunEnd();
-        break;
-      }
-      case 'brainDecision': {
-        const vid = resolveDecisionVid(msg, store.world.vehicles);
-        if (!vid) break;
-        const d = {
-          vid,
-          reqId: msg.reqId,
-          kind: msg.kind,
-          note: msg.note,
-          latencyMs: msg.latencyMs,
-          model: msg.model,
-          decision: msg.decision,
-          ...(msg.confidence !== undefined ? { confidence: msg.confidence } : {}),
-          ...(msg.probabilities ? { probabilities: msg.probabilities } : {}),
-          at: Date.now(),
-        };
-        store.brainDecisions.set(vid, d);
-        const me = store.isDriving() ? store.myVehicle() : null;
-        const log = runAiLog();
-        if (me && log && !me.runFinished) {
-          const ids = Array.isArray(msg.decision.orderIds) ? (msg.decision.orderIds as unknown[]) : [];
-          const touchesMine = ids.some((id) => log.myOrderIds.has(String(id)));
-          if (vid === me.rivalId || touchesMine) pushCapped(log.rivalDecisions, d);
-        }
-        if (store.isDriving() && vid === store.myVehicle()?.rivalId) store.changed();
-        break;
-      }
-      case 'ack': {
-        const v = store.myVehicle();
-        if (v && v.human) input.applyAck(store.world, v, msg);
-        checkRunEnd();
-        break;
-      }
-      case 'presence': {
-        const before = store.you?.vid ?? null;
-        store.applyPresence(msg.players);
-        if ((store.you?.vid ?? null) !== before) input.reset();
-        break;
-      }
-      case 'brainHealth':
-        store.setBrainHealth(msg);
-        break;
-      case 'phase':
-        store.setPhase({ phase: msg.phase, resumesAt: msg.resumesAt, reason: msg.reason });
-        break;
-      case 'error': {
-        if (msg.code === 'REQUEUE_REQUIRED') {
-          if (store.you) {
-            store.you = { ...store.you, role: 'spectator', vid: null };
-          }
-          store.myVid = null;
-          store.dedicatedVid = null;
-          notify('hint', msg.message || 'Your driver slot expired. Re-join the waiting line to drive.');
-          store.changed();
-          break;
-        }
-        notify(errorKind(store.hudMode(), Date.now(), lastOrderAt), serverErrorText(msg.code, msg.message));
-        // Any server refusal (incl. internal_error / spectator_forbidden / vehicle_changed) answers
-        // an in-flight Co-Pilot command: it will not echo.
-        store.clearAgentCommandPending();
-        const sw = store.network.switching;
-        if (sw?.status === 'pending' && /transfer|site/i.test(msg.code)) {
-          setSwitching({ siteId: sw.siteId, status: 'error', message: msg.message });
-        }
-        break;
-      }
-      case 'runEvicted': {
-        input.reset();
-        store.applyRunEvicted(msg, displayName);
-        const reasonText =
-          msg.reason === 'idle_timeout'
-            ? 'Session ended due to inactivity · Forklift released for the next driver in line'
-            : isLeaseEvictionReason(msg.reason)
-              ? 'Contention lease expired · Forklift released for the next driver in line'
-              : 'Shift complete · Forklift released for the next driver in line';
-        notify('runSummary', `RUN OVER · ${Math.round(msg.pts)} PTS`, reasonText);
-        break;
-      }
-      case 'commandEcho': {
-        const copilotEcho = Boolean(msg.directive || store.ui.agentCommandPending);
-        if (copilotEcho) {
-          const log = runAiLog();
-          const echo = directiveEchoFrom(msg, Date.now());
-          if (log && echo) pushCapped(log.directives, echo);
-          store.applyAgentEcho(msg);
-        }
-        const shield = shieldCardFor(msg, store.shieldStrikes + 1);
-        if (shield) {
-          // Model Armor blocked it: the 🛡 card replaces the generic refusal line.
-          store.shieldStrikes += 1;
-          store.ui.shield = { ...shield, until: Date.now() + SHIELD_CARD_MS };
-          store.changed();
-          break;
-        }
-        const detail = msg.parsed && 'echo' in msg.parsed ? msg.parsed.echo : undefined;
-        notify(
-          msg.executed ? 'status' : 'refusal',
-          `“${msg.text}” → ${msg.executed ? 'executed' : 'not executed'}`,
-          detail ? `${detail}${msg.reason ? ` (${msg.reason})` : ''}` : (msg.reason ?? undefined),
-        );
-        break;
-      }
-      case 'a2uiScreen':
-        if (isDispatchersCallScreen(msg)) {
-          // Minigame card: only for players with it on; otherwise the sim deadline lapses.
-          if (store.isDispatchersCallEnabled()) {
-            store.dispatchersCall = newDispatchersCallCard(msg.minigame, Date.now());
-            store.changed();
-          }
-          break;
-        }
-        store.setA2ui(msg);
-        break;
-      case 'dispatchersCallReveal':
-        store.dispatchersCall = dcApplyReveal(store.dispatchersCall, msg, Date.now());
-        store.changed();
-        break;
-      case 'relocationOffer':
-        store.ui.relocationOffer = msg;
-        // Drive: the alert line (with Accept); Floor: the relocation pill already shows it.
-        notify('relocation', `🚨 ${msg.fromSite.toUpperCase()} surge — ${msg.reason}`);
-        store.changed();
-        break;
-      case 'relocateShard': {
-        const target = (msg.toSite ?? msg.siteId) as SiteId;
-        store.ui.relocationOffer = null;
-        input.reset();
-        setSwitching({
-          siteId: target,
-          status: 'pending',
-          message: `Relocating to ${target.toUpperCase()} (+${msg.bonusPts} pts bonus)…`,
-        });
-        notify(
-          'status',
-          `Relocating to ${target.toUpperCase()} (+${msg.bonusPts} pts)`,
-          'Carrying over your shift score, streak, and active cards.',
-        );
-        net.joinWithTicket(target, msg.ticket, msg.expiresAt, msg.wsUrl);
-        break;
-      }
-    }
-  }
+  const onMessage = createWsMessageRouter({
+    store,
+    net,
+    input,
+    analytics,
+    send,
+    notify,
+    setSwitching,
+    clearFollow: () => renderer.follow(null),
+    pushCallout: (c, nowMs) => {
+      renderer.pushCallout(c, nowMs);
+      cab?.pushCallout(c, nowMs);
+    },
+    pushBubble: (b, nowMs) => {
+      renderer.pushBubble(b, nowMs);
+      cab?.pushBubble(b, nowMs);
+    },
+    getDisplayName: () => displayName,
+    setDisplayName: (name) => {
+      displayName = name;
+      storageSet(DISPLAY_NAME_KEY, name);
+    },
+    getLastOrderAt: () => lastOrderAt,
+    clearRejoinFinishedVid: () => {
+      rejoinFinishedVid = null;
+    },
+    clearDepletedRunVid: () => {
+      depletedRunVid = null;
+    },
+    refreshDriveFirst,
+    refreshDaily,
+    ensureTimedRunMode: () => {
+      if (store.driveFirst && store.ui.runMode === 'freerange') actions.setRunMode('daily');
+    },
+    noteRunStart,
+    noteMyOrders,
+    maybeAutoKeep,
+    checkRunEnd,
+    startDrivingIfPending: () => {
+      if (store.ui.pendingDrive && store.ui.helpOpen) actions.startDriving?.();
+    },
+    pollNetwork,
+    getRunAiLog: runAiLog,
+    onSiteChanged: () => syncSiteTheme(),
+  });
 
   // ---- render loop --------------------------------------------------------
   let lastFrame = performance.now();
