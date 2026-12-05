@@ -1,0 +1,53 @@
+/*
+ * Regional site theme token overrides (body[data-site="<canonicalBaseSiteId>"]).
+ * Subtle Workspace-style glass & accent tints; all ink tokens preserve >= 4.5:1 WCAG AA contrast.
+ */
+@layer theme {
+  /* Denver Fulfillment Hub — warm logistics amber */
+  body[data-site="den-1"] {
+    --stage-bg: #cdd5de;
+    --glass-bg: rgba(255, 253, 250, 0.91);
+    --glass-border: rgba(180, 148, 118, 0.4);
+    --glass-shadow: 0 8px 24px -6px rgba(30, 24, 18, 0.14), 0 2px 6px -1px rgba(30, 24, 18, 0.06);
+    --site-accent: #b45309; /* 5.0:1 on #fff */
+    --site-accent-ink: #92400e;
+    --site-accent-soft: #fffbeb;
+    --site-accent-border: rgba(217, 119, 6, 0.34);
+  }
+
+  /* Salt Lake Botanical Conservatory — calm botanical emerald */
+  body[data-site="slc-2"] {
+    --stage-bg: #c9d8d1;
+    --glass-bg: rgba(250, 254, 251, 0.91);
+    --glass-border: rgba(134, 173, 152, 0.42);
+    --glass-shadow: 0 8px 24px -6px rgba(15, 35, 24, 0.13), 0 2px 6px -1px rgba(15, 35, 24, 0.06);
+    --site-accent: #15803d; /* 5.1:1 on #fff */
+    --site-accent-ink: #166534;
+    --site-accent-soft: #f0fdf4;
+    --site-accent-border: rgba(22, 163, 74, 0.32);
+  }
+
+  /* Phoenix Silicon Cleanroom — crisp cleanroom cobalt */
+  body[data-site="phx-3"] {
+    --stage-bg: #c7d5e4;
+    --glass-bg: rgba(249, 252, 255, 0.91);
+    --glass-border: rgba(136, 168, 198, 0.44);
+    --glass-shadow: 0 8px 24px -6px rgba(12, 28, 48, 0.14), 0 2px 6px -1px rgba(12, 28, 48, 0.06);
+    --site-accent: #0369a1; /* 5.9:1 on #fff */
+    --site-accent-ink: #075985;
+    --site-accent-soft: #f0f9ff;
+    --site-accent-border: rgba(2, 132, 199, 0.32);
+  }
+
+  /* Albuquerque Artisan Roastery — terracotta copper */
+  body[data-site="abq-4"] {
+    --stage-bg: #d7cec9;
+    --glass-bg: rgba(255, 251, 249, 0.91);
+    --glass-border: rgba(186, 148, 134, 0.42);
+    --glass-shadow: 0 8px 24px -6px rgba(42, 20, 12, 0.14), 0 2px 6px -1px rgba(42, 20, 12, 0.06);
+    --site-accent: #c2410c; /* 5.18:1 on #fff */
+    --site-accent-ink: #9a3412;
+    --site-accent-soft: #fff7ed;
+    --site-accent-border: rgba(194, 65, 12, 0.32);
+  }
+}

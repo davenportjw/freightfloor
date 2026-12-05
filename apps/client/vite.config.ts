@@ -1,5 +1,4 @@
 import { defineConfig } from 'vite';
-import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   plugins: [
@@ -27,7 +26,6 @@ export default defineConfig({
         return null;
       },
     },
-    tailwindcss(),
   ],
   build: {
     outDir: 'dist',

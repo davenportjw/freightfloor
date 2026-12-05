@@ -1,0 +1,71 @@
+/*
+ * Core design tokens, base resets, and scrollbar styling.
+ * Slate palette + Google Workspace-restraint glass surfaces (docs/design/mock-v4.html).
+ */
+@layer theme {
+  :root {
+    --ink: #0f172a;
+    --ink-2: #334155;
+    --muted: #475569;
+    --faint: #5f6e82; /* >=4.5:1 on #fff, --soft-2 and --soft (was #94a3b8, 2.6:1) */
+    --line: #e2e8f0;
+    --line-2: #cbd5e1;
+    --soft: #f1f5f9;
+    --soft-2: #f8fafc;
+    --blue: #2563eb;
+    --blue-d: #1d4ed8;
+    --blue-l: #eff6ff;
+    --teal: #0d9488;
+    --teal-d: #0f766e;
+    --teal-l: #f0fdfa;
+    --red: #dc2626;
+    --green: #15803d;
+    --green-l: #f0fdf4;
+    --amber: #b45309;
+    --amber-l: #fffbeb;
+    --violet: #7c3aed;
+
+    /* Semantic state surfaces & shadows */
+    --good-bg: #f0fdf4;
+    --warn-bg: #fffbeb;
+    --bad: var(--red);
+    --bad-bg: #fef2f2;
+    --accent-bg: var(--blue-l);
+    --shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.14), 0 2px 6px -1px rgba(15, 23, 42, 0.06);
+
+    /* Regional glass & accent defaults (overridden per data-site in siteThemes.css) */
+    --stage-bg: #cbd5e1;
+    --glass-bg: rgba(255, 255, 255, 0.9);
+    --glass-border: rgba(148, 163, 184, 0.45);
+    --glass-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.14), 0 2px 6px -1px rgba(15, 23, 42, 0.06);
+    --site-accent: var(--amber);
+    --site-accent-ink: #92400e;
+    --site-accent-soft: #fffbeb;
+    --site-accent-border: rgba(148, 163, 184, 0.45);
+
+    --gap: 12px;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-size: 13px;
+    color: var(--ink);
+  }
+}
+
+@layer base {
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+  body { background: var(--stage-bg); user-select: none; }
+  h2 { margin: 0; font-size: 19px; }
+  p { margin: 8px 0 0; }
+  ol { margin: 4px 0 0 20px; padding: 0; }
+
+  /* ---- scrollbars ---- */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 3px; }
+  * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+}
+
+/* Kept in overlays layer so !important reversal allows .flyout .presence .pill-body[hidden] in components to override. */
+@layer overlays {
+  [hidden] { display: none !important; }
+}
