@@ -136,6 +136,31 @@ describe('@warehouse/lobby: agent discovery', () => {
     expect(auth.body.split('\n')[0]).toMatch(/^# .*auth\.md/);
   });
 
+  it('marks machine-readable discovery endpoints noindex, nofollow without affecting /', async () => {
+    for (const url of [
+      '/auth.md',
+      '/.well-known/agent-skills/freightfloor/SKILL.md',
+      '/openapi.json',
+      '/.well-known/api-catalog',
+      '/.well-known/agent-skills/index.json',
+      '/.well-known/ai-catalog.json',
+      '/.well-known/poppy.json',
+      '/llms.txt',
+    ]) {
+      const res = await app.inject({ method: 'GET', url, headers });
+      expect(res.statusCode, url).toBe(200);
+      expect(res.headers['x-robots-tag'], url).toBe('noindex, nofollow');
+    }
+
+    const homeHtml = await app.inject({ method: 'GET', url: '/', headers: { ...headers, accept: 'text/html' } });
+    expect(homeHtml.statusCode).toBe(200);
+    expect(homeHtml.headers['x-robots-tag']).toBeUndefined();
+
+    const homeMd = await app.inject({ method: 'GET', url: '/', headers: { ...headers, accept: 'text/markdown' } });
+    expect(homeMd.statusCode).toBe(200);
+    expect(homeMd.headers['x-robots-tag']).toBeUndefined();
+  });
+
   it('returns real 404s for unpublished well-known documents instead of the SPA shell', async () => {
     for (const url of ['/.well-known/openid-configuration', '/.well-known/oauth-protected-resource']) {
       const res = await app.inject({ method: 'GET', url, headers });

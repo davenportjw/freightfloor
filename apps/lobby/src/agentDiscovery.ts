@@ -285,11 +285,14 @@ export function registerAgentDiscoveryRoutes(app: FastifyInstance, opts: AgentDi
   const llmsPath = join(opts.staticRoot, 'llms.txt');
   const llmsTxt = existsSync(llmsPath) ? readFileSync(llmsPath, 'utf8') : null;
 
+  const NOINDEX_HEADER = 'noindex, nofollow';
+
   const json = (reply: FastifyReply, type: string, body: unknown) =>
     reply
       .type(type)
       .header('Cache-Control', 'public, max-age=3600')
       .header('Access-Control-Allow-Origin', '*')
+      .header('X-Robots-Tag', NOINDEX_HEADER)
       .send(JSON.stringify(body, null, 2));
 
   app.get('/.well-known/api-catalog', async (req, reply) => {
@@ -315,6 +318,7 @@ export function registerAgentDiscoveryRoutes(app: FastifyInstance, opts: AgentDi
       .type('text/markdown; charset=utf-8')
       .header('Cache-Control', 'public, max-age=3600')
       .header('Access-Control-Allow-Origin', '*')
+      .header('X-Robots-Tag', NOINDEX_HEADER)
       .send(skillMarkdown(publicOrigin(req))),
   );
 
@@ -394,6 +398,7 @@ export function registerAgentDiscoveryRoutes(app: FastifyInstance, opts: AgentDi
     reply
       .type('text/markdown; charset=utf-8')
       .header('Cache-Control', 'public, max-age=3600')
+      .header('X-Robots-Tag', NOINDEX_HEADER)
       .send(authMarkdown(publicOrigin(req))),
   );
 

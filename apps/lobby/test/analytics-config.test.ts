@@ -166,13 +166,22 @@ describe('@warehouse/lobby: crawler files', () => {
         expect(res.headers.location).toBe(to);
       }
 
-      // Health checks and localhost are never redirected.
+      // Health checks and localhost are never redirected, and health/API endpoints emit noindex.
       const health = await app.inject({
         method: 'GET',
         url: '/healthz',
         headers: { 'x-forwarded-host': 'freightfloor.com', 'x-forwarded-proto': 'http' },
       });
       expect(health.statusCode).toBe(200);
+      expect(health.headers['x-robots-tag']).toBe('noindex, nofollow');
+
+      const apiCfg = await app.inject({
+        method: 'GET',
+        url: '/api/config',
+        headers: { 'x-forwarded-host': 'freightfloor.com', 'cf-visitor': '{"scheme":"https"}' },
+      });
+      expect(apiCfg.statusCode).toBe(200);
+      expect(apiCfg.headers['x-robots-tag']).toBe('noindex, nofollow');
 
       const local = await app.inject({
         method: 'GET',
@@ -182,15 +191,17 @@ describe('@warehouse/lobby: crawler files', () => {
       expect(local.statusCode).toBe(200);
       expect(local.headers['strict-transport-security']).toBeUndefined();
 
-      // HTTPS on public host sets HSTS and does NOT set X-Robots-Tag: noindex.
-      const httpsHome = await app.inject({
-        method: 'GET',
-        url: '/',
-        headers: { 'x-forwarded-host': 'freightfloor.com', 'cf-visitor': '{"scheme":"https"}' },
-      });
-      expect(httpsHome.statusCode).toBe(200);
-      expect(httpsHome.headers['strict-transport-security']).toBe('max-age=31536000; includeSubDomains');
-      expect(httpsHome.headers['x-robots-tag']).toBeUndefined();
+      // HTTPS on public host sets HSTS and does NOT set X-Robots-Tag on canonical HTML pages or crawler files.
+      for (const pageUrl of ['/', '/trials.html', '/agents.html', '/robots.txt', '/sitemap.xml']) {
+        const res = await app.inject({
+          method: 'GET',
+          url: pageUrl,
+          headers: { 'x-forwarded-host': 'freightfloor.com', 'cf-visitor': '{"scheme":"https"}' },
+        });
+        expect(res.statusCode, pageUrl).toBe(200);
+        expect(res.headers['strict-transport-security'], pageUrl).toBe('max-age=31536000; includeSubDomains');
+        expect(res.headers['x-robots-tag'], pageUrl).toBeUndefined();
+      }
 
       // Direct hits on *.run.app get X-Robots-Tag: noindex, nofollow.
       const runApp = await app.inject({
@@ -220,6 +231,7 @@ describe('@warehouse/lobby: crawler files', () => {
       const llms = await app.inject({ method: 'GET', url: '/llms.txt' });
       expect(llms.statusCode).toBe(200);
       expect(llms.body).toContain('# Freight Floor');
+      expect(llms.headers['x-robots-tag']).toBe('noindex, nofollow');
 
       for (const badPath of ['/apple-touch-icon.png?v=1', '/.env.production', '/.aws/config']) {
         const missing = await app.inject({ method: 'GET', url: badPath });

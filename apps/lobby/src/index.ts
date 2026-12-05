@@ -2486,7 +2486,14 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     if (!isLocalHost(host) && clientScheme(req) === 'https') {
       reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
-    if (host.replace(/:\d+$/, '').endsWith('.run.app')) {
+    const rawPath = req.url.split('?')[0] ?? '';
+    if (
+      host.replace(/:\d+$/, '').endsWith('.run.app') ||
+      rawPath === '/llms.txt' ||
+      rawPath.startsWith('/api/') ||
+      rawPath === '/healthz' ||
+      rawPath === '/healthz/'
+    ) {
       reply.header('X-Robots-Tag', 'noindex, nofollow');
     }
     return payload;
