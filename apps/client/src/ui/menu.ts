@@ -10,10 +10,10 @@
  * reuse the existing panel modules (fleet, presence, value chart, network) mounted into sections
  * of `#flyout`, forced open, with their panel headers hidden by CSS.
  */
-import type { FlyoutId } from '../state.js';
 import type { RenderLayers } from '../renderer.js';
 import { browserStorage, hasUnseenChanges } from '../changelog.js';
 import type { UiCtx, UiModule } from './context.js';
+import type { FlyoutId } from './types.js';
 import { el, kbd, KeyedView } from './dom.js';
 import { mountFleet } from './fleet.js';
 import { mountNetwork } from './network.js';
@@ -318,6 +318,92 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
     },
     onClick: () => ctx.actions.setDispatchersCallPref(!ctx.store.ui.dispatchersCall),
   });
+  const getShiftLighting = () =>
+    typeof ctx.store.isShiftLightingEnabled === 'function'
+      ? ctx.store.isShiftLightingEnabled()
+      : (ctx.store.ui?.shiftLighting ?? true);
+  const getVisualFx = () =>
+    typeof ctx.store.isVisualFxEnabled === 'function'
+      ? ctx.store.isVisualFxEnabled()
+      : (ctx.store.ui?.visualFx ?? true);
+  const getSoundEnabled = () =>
+    typeof ctx.store.isSoundEnabled === 'function'
+      ? ctx.store.isSoundEnabled()
+      : (ctx.store.ui?.soundEnabled ?? false);
+  const getSoundVolumePct = () => {
+    const raw =
+      typeof ctx.store.soundVolume === 'function'
+        ? ctx.store.soundVolume()
+        : (ctx.store.ui?.soundVolume ?? 0.45);
+    return Math.round(Math.min(1, Math.max(0, raw)) * 100);
+  };
+  const shiftLightingBtn = el('button', {
+    class: 'btn',
+    text: `Shift Lighting: ${getShiftLighting() ? 'ON' : 'OFF'}`,
+    title: 'Subtle architectural shift lighting across morning, midday, and evening shifts',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-shift-lighting',
+      'aria-pressed': getShiftLighting() ? 'true' : 'false',
+    },
+    onClick: () => {
+      const next = !getShiftLighting();
+      if (typeof ctx.actions.setShiftLighting === 'function') ctx.actions.setShiftLighting(next);
+      else if (typeof ctx.store.setShiftLighting === 'function') ctx.store.setShiftLighting(next);
+    },
+  });
+  const visualFxBtn = el('button', {
+    class: 'btn',
+    text: `Particles & Lean: ${getVisualFx() ? 'ON' : 'OFF'}`,
+    title: 'Tire skid marks, delivery bursts, and subtle cargo lean while driving',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-visual-fx',
+      'aria-pressed': getVisualFx() ? 'true' : 'false',
+    },
+    onClick: () => {
+      const next = !getVisualFx();
+      if (typeof ctx.actions.setVisualFx === 'function') ctx.actions.setVisualFx(next);
+      else if (typeof ctx.store.setVisualFx === 'function') ctx.store.setVisualFx(next);
+    },
+  });
+  const soundBtn = el('button', {
+    class: 'btn',
+    text: `Sound FX: ${getSoundEnabled() ? 'ON' : 'OFF'}`,
+    title: 'Synthesized forklift motor, hydraulic mast, and delivery cues (muted by default)',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-sound',
+      'aria-pressed': getSoundEnabled() ? 'true' : 'false',
+    },
+    onClick: () => {
+      const next = !getSoundEnabled();
+      if (typeof ctx.actions.setSoundEnabled === 'function') ctx.actions.setSoundEnabled(next);
+      else if (typeof ctx.store.setSoundEnabled === 'function') ctx.store.setSoundEnabled(next);
+    },
+  });
+  const initVolPct = getSoundVolumePct();
+  const volValue = el('span', { class: 'muted num', text: `${initVolPct}%` });
+  const volInput = el('input', {
+    attrs: {
+      type: 'range',
+      min: '0',
+      max: '100',
+      step: '1',
+      value: String(initVolPct),
+      'aria-label': 'Sound volume',
+      'data-act': 'sound-volume',
+    },
+  });
+  volInput.disabled = !getSoundEnabled();
+  volInput.style.flex = '1 1 110px';
+  volInput.addEventListener('input', () => {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(volInput.value) || 0)));
+    volValue.textContent = `${pct}%`;
+    const vol = pct / 100;
+    if (typeof ctx.actions.setSoundVolume === 'function') ctx.actions.setSoundVolume(vol);
+    else if (typeof ctx.store.setSoundVolume === 'function') ctx.store.setSoundVolume(vol);
+  });
   sections.get('settings')!.append(
     el('div', { class: 'sub', text: 'Camera' }),
     el('div', { class: 'row' }, [
@@ -331,6 +417,10 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       class: 'hint',
       text: 'Fixed Floor keeps the board orientation locked; Forklift Up rotates the floor so your forklift always drives up.',
     }),
+    el('div', { class: 'sub', text: 'Visuals & Sound' }),
+    el('div', { class: 'row' }, [shiftLightingBtn, visualFxBtn]),
+    el('div', { class: 'row' }, [soundBtn]),
+    el('label', { class: 'row' }, [el('span', { class: 'muted', text: 'Volume' }), volInput, volValue]),
     el('div', { class: 'sub', text: 'Gameplay' }),
     el('div', { class: 'row' }, [rackLiftBtn]),
     el('div', { class: 'hint', text: 'Tap E for a normal one-press grab. Hold E at racks to raise forks to shelf L1 / L2 / L3 and release in the sweet spot for a bonus.' }),
@@ -379,6 +469,22 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
         dispatchBtn.textContent = `Dispatcher's Call: ${dc ? 'ON' : 'OFF'}${dcServer ? '' : ' (site off)'}`;
         dispatchBtn.setAttribute('aria-pressed', dc ? 'true' : 'false');
         dispatchBtn.classList.toggle('active', dc && dcServer);
+        const shiftLightOn = getShiftLighting();
+        shiftLightingBtn.textContent = `Shift Lighting: ${shiftLightOn ? 'ON' : 'OFF'}`;
+        shiftLightingBtn.setAttribute('aria-pressed', shiftLightOn ? 'true' : 'false');
+        shiftLightingBtn.classList.toggle('active', shiftLightOn);
+        const visualFxOn = getVisualFx();
+        visualFxBtn.textContent = `Particles & Lean: ${visualFxOn ? 'ON' : 'OFF'}`;
+        visualFxBtn.setAttribute('aria-pressed', visualFxOn ? 'true' : 'false');
+        visualFxBtn.classList.toggle('active', visualFxOn);
+        const soundOn = getSoundEnabled();
+        soundBtn.textContent = `Sound FX: ${soundOn ? 'ON' : 'OFF'}`;
+        soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+        soundBtn.classList.toggle('active', soundOn);
+        const volPct = getSoundVolumePct();
+        volInput.disabled = !soundOn;
+        if (volInput.value !== String(volPct)) volInput.value = String(volPct);
+        volValue.textContent = `${volPct}%`;
       }
       for (const m of modules) {
         try {

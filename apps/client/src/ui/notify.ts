@@ -15,20 +15,9 @@
  */
 import type { SimEvent } from '@warehouse/sim';
 import { calloutFor } from '../render/fx.js';
-import type { HudMode } from './mode.js';
+import type { AlertState, AlertTone, FeedNote, HudMode, NoticeKind, NoticeRoute } from './types.js';
 
-export type NoticeRoute = 'popup' | 'alert' | 'feed' | 'orderLine' | 'banner' | 'drop';
-
-/**
- * Client-side notice kinds (things that used to be toasts but are not sim events):
- * `error` server/network failure · `refusal` the server said no (commandEcho not executed, a
- * blocked pick) · `hint` you must do something · `orderRefusal` a Floor order was refused ·
- * `relocation` surge relocation offer · `status` informational (resumed, starting a run, sent)
- * · `runSummary` your own run-complete summary.
- */
-export type NoticeKind = 'error' | 'refusal' | 'hint' | 'orderRefusal' | 'relocation' | 'status' | 'runSummary';
-
-export type AlertTone = 'bad' | 'warn';
+export type { AlertState, AlertTone, FeedNote, NoticeKind, NoticeRoute } from './types.js';
 
 /** Alert line lifetime (ms): ~4 s, errors ~5 s, the relocation offer (it has buttons) 8 s. */
 export const ALERT_MS = 4000;
@@ -38,24 +27,6 @@ export const ALERT_ACTION_MS = 8000;
 export const ORDER_NOTE_MS = 4000;
 /** A server `error` this soon after a Floor order (manager op) is treated as that order's refusal. */
 export const ORDER_REFUSAL_WINDOW_MS = 3000;
-
-export interface AlertState {
-  text: string;
-  tone: AlertTone;
-  /** Wall-clock ms it was raised / expires. */
-  at: number;
-  until: number;
-  /** Condition alerts (battery / spill) keep their category so the text can stay live. */
-  cond?: string;
-  /** Relocation alerts render Accept / dismiss buttons. */
-  action?: 'relocation';
-}
-
-export interface FeedNote {
-  text: string;
-  tone: 'bad' | 'warn' | '';
-  at: number;
-}
 
 /** Route a client notice by kind × mode. */
 export function routeNotice(kind: NoticeKind, mode: HudMode): NoticeRoute {

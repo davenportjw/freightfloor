@@ -3,9 +3,9 @@
  * Modules read the store and call actions; they never touch the socket directly.
  */
 import type { AgentDirective, DifficultyLevel, DispatchParams, ManagerOp, RunMode, SiteId } from '@warehouse/protocol';
-import type { ClientStore, DrawerTab, DriveCameraMode, FlyoutId, LeaderboardModalTab, UiOverlay } from '../state.js';
+import type { ClientStore, DriveCameraMode } from '../state.js';
 import type { RenderLayers } from '../renderer.js';
-import type { NoticeKind } from './notify.js';
+import type { DrawerTab, FlyoutId, LeaderboardModalTab, NoticeKind, UiOverlay } from './types.js';
 import type { IntroTab } from './help.js';
 
 export interface Actions {
@@ -72,6 +72,14 @@ export interface Actions {
   toggleCabView?(): void;
   /** Set driving camera orientation mode ('fixed' | 'headingUp'). */
   setDriveCameraMode?(mode: DriveCameraMode): void;
+  /** Toggle subtle architectural shift lighting on/off (persisted). */
+  setShiftLighting?(on: boolean): void;
+  /** Toggle client-side particles & cargo lean visual FX on/off (persisted). */
+  setVisualFx?(on: boolean): void;
+  /** Toggle procedural Web Audio sound FX on/off (persisted; muted by default). */
+  setSoundEnabled?(on: boolean): void;
+  /** Set procedural Web Audio master volume (`0..1`, persisted). */
+  setSoundVolume?(volume: number): void;
   /** Floor camera: follow `vid` (null = free camera). */
   follow(vid: string | null): void;
   /** Floor camera: pan to a tile. */

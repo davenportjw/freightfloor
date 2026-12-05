@@ -9,11 +9,10 @@
  * it closes (see ui/modal.ts for the full single-modal policy).
  */
 import type { CardHand } from '@warehouse/sim';
-import type { UiOverlay } from '../state.js';
 import { offerKey } from './cards.js';
+import type { ActiveOverlay, HudMode, UiOverlay } from './types.js';
 
-export type HudMode = 'driving' | 'floor';
-export type ActiveOverlay = 'results' | 'pick' | UiOverlay | null;
+export type { ActiveOverlay, HudMode, UiOverlay } from './types.js';
 
 export interface ModeInput {
   driving: boolean;
