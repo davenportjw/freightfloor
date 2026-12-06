@@ -144,8 +144,8 @@
     color: var(--blue-d);
   }
   .flyout {
-    position: fixed; left: calc(var(--gap) + 282px); top: 70px; z-index: 30;
-    width: 360px; max-height: calc(100vh - 82px); overflow-y: auto; padding: 12px 14px; font-size: 13px;
+    position: fixed; left: var(--gap); top: 70px; z-index: 30;
+    width: min(360px, calc(100vw - 24px)); max-height: calc(100vh - 82px); overflow-y: auto; padding: 12px 14px; font-size: 13px;
   }
   .flyout .panel-header { display: none; }
   .flyout .presence .pill-body[hidden] { display: block !important; }
