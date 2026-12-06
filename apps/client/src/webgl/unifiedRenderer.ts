@@ -10,7 +10,7 @@
  * - Full `WarehouseRenderer` public API & pointer interaction parity (pan, pinch, wheel zoom,
  *   vehicle pick, cone click/right-click/hover, plus Cab View free-look drag).
  * - PBR lookdev: paired color + roughness `paintWarehouseFloor` textures on `createFloorMaterial`
- *   with 2048² texel-snapped `PCFSoftShadowMap`, procedural PMREM environment map, `MaterialSuite`
+ *   with 2048² texel-snapped `PCFShadowMap`, procedural PMREM environment map, `MaterialSuite`
  *   finish routing (`matte`/`satin`/`metal`/`emissive`/`glass`/`faint`), `computeShiftLighting`
  *   (read-only from `world.shiftTime`), `CabBackdrop` (Cab / late morph only), and `Fx3DLayer`.
  * - Automatic `webglcontextlost` / `webglcontextrestored` resource recovery.
@@ -204,16 +204,27 @@ export function describeGlCanvasDom(viewMode: ViewMode, coneMode = false): GlCan
 
 /** Synchronize `glCanvas` DOM attributes (`world-gl`, `.cab-canvas`, `data-view`, `aria-label`). */
 export function syncGlCanvasDom(
-  el: Pick<HTMLCanvasElement, 'classList' | 'dataset' | 'setAttribute'>,
+  el: Pick<HTMLCanvasElement, 'classList' | 'dataset' | 'setAttribute'> &
+    Partial<Pick<HTMLCanvasElement, 'getAttribute'>>,
   viewMode: ViewMode,
   coneMode = false,
 ): void {
   const desc = describeGlCanvasDom(viewMode, coneMode);
-  el.classList.add('world-gl');
-  el.classList.toggle('cab-canvas', desc.hasCabClass);
-  el.classList.toggle('cone-mode', !desc.hasCabClass && coneMode);
-  el.dataset.view = desc.datasetView;
-  el.setAttribute('aria-label', desc.ariaLabel);
+  if (!el.classList.contains('world-gl')) el.classList.add('world-gl');
+  if (el.classList.contains('cab-canvas') !== desc.hasCabClass) {
+    el.classList.toggle('cab-canvas', desc.hasCabClass);
+  }
+  const wantCone = !desc.hasCabClass && coneMode;
+  if (el.classList.contains('cone-mode') !== wantCone) {
+    el.classList.toggle('cone-mode', wantCone);
+  }
+  if (el.dataset.view !== desc.datasetView) {
+    el.dataset.view = desc.datasetView;
+  }
+  const curAria = typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : undefined;
+  if (curAria !== desc.ariaLabel) {
+    el.setAttribute('aria-label', desc.ariaLabel);
+  }
 }
 
 /**
@@ -729,6 +740,7 @@ export class UnifiedWebGLRenderer {
   private nowMs = 0;
   private lastRenderMs = 0;
   private lastShadowHalfM = -1;
+  private shadersWarmed = false;
 
   private readonly projectOverlay: ProjectFn = (gx, gy, zM) =>
     projectWorld3D(this.activeCamera, gx, gy, zM, this.VW, this.VH);
@@ -805,7 +817,7 @@ export class UnifiedWebGLRenderer {
     this.gl.outputColorSpace = THREE.SRGBColorSpace;
     this.gl.autoClear = false;
     this.gl.shadowMap.enabled = true;
-    this.gl.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.gl.shadowMap.type = THREE.PCFShadowMap;
 
     // Cameras.
     this.orthoCam = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.5, 1000);
@@ -818,15 +830,18 @@ export class UnifiedWebGLRenderer {
     this.activeCamera = this.viewMode === 'cab' ? this.perspCam : this.orthoCam;
 
     // Environment & Lighting.
+    // Keep Fog permanently attached from init so switching Iso <-> Cab never triggers full shader
+    // recompilation; Iso pushes near/far far past the ortho frustum.
     this.scene.background = this.bgColor;
-    this.cabFog = new THREE.Fog(this.bgColor.getHex(), 28, 95);
+    this.cabFog = new THREE.Fog(this.bgColor.getHex(), 1e5, 1e6);
+    this.scene.fog = this.cabFog;
     this.envMap = createWarehouseEnvMap(this.gl);
     this.scene.environment = this.envMap;
 
-    this.hemi = new THREE.HemisphereLight(0xf8fbff, 0x96a4b8, 1.96);
+    this.hemi = new THREE.HemisphereLight(0xf8fbff, 0x96a4b8, 1.66);
     this.scene.add(this.hemi);
 
-    this.sun = new THREE.DirectionalLight(0xfffdf8, 1.26);
+    this.sun = new THREE.DirectionalLight(0xfffdf8, 1.08);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
     this.sun.shadow.bias = -0.0005;
@@ -962,7 +977,8 @@ export class UnifiedWebGLRenderer {
   }
 
   setViewMode(mode: ViewMode, nowMs: number): void {
-    if (mode !== this.viewMode) {
+    const changed = mode !== this.viewMode;
+    if (changed) {
       this.viewMode = mode;
       // Clear active pointer gestures cleanly when switching camera interactions.
       this.drag = null;
@@ -972,8 +988,10 @@ export class UnifiedWebGLRenderer {
       this.pointers.clear();
     }
     this.morph.setTarget(mode, nowMs, this.presentation.reducedMotion);
-    syncGlCanvasDom(this.glCanvas, this.viewMode, this.coneMode);
-    this.updateCursor();
+    if (changed) {
+      syncGlCanvasDom(this.glCanvas, this.viewMode, this.coneMode);
+      this.updateCursor();
+    }
   }
 
   setVisualSettings(s: Partial<VisualSettings>): void {
@@ -1027,6 +1045,9 @@ export class UnifiedWebGLRenderer {
     this.staticMapKey = '';
     this.needsFit = true;
     this.skipInitialFit = false;
+    this.followId = null;
+    this.followZoomTarget = null;
+    this.followGlideUntil = 0;
   }
 
   pushCallout(c: Callout, nowMs: number): void {
@@ -1140,13 +1161,16 @@ export class UnifiedWebGLRenderer {
   }
 
   private rebuildContextResources(): void {
-    this.envMap?.dispose();
+    // Old GPU objects belonged to the lost WebGL context; drop references cleanly without calling
+    // `.dispose()` so Chrome logs zero `WebGL INVALID_OPERATION: delete` warnings on restore.
+    this.envMap = null;
     this.envMap = createWarehouseEnvMap(this.gl);
     this.scene.environment = this.envMap;
 
     // Force floor textures, PBR floor material, and static scenery batches to rebuild on next frame.
-    this.disposeFloor();
+    this.disposeFloor(true);
     this.staticMapKey = '';
+    this.shadersWarmed = false;
     this.lastShadowHalfM = -1;
     this.shadows.refreshTexture();
     const hlMat = this.fx3d.headlights.mesh.material as THREE.MeshBasicMaterial;
@@ -1157,17 +1181,19 @@ export class UnifiedWebGLRenderer {
     this.resize();
   }
 
-  private disposeFloor(): void {
+  private disposeFloor(skipGlDispose = false): void {
     if (this.floor) {
       this.scene.remove(this.floor);
-      this.floor.geometry.dispose();
+      if (!skipGlDispose) this.floor.geometry.dispose();
       this.floor = null;
     }
-    this.floorColorTex?.dispose();
+    if (!skipGlDispose) {
+      this.floorColorTex?.dispose();
+      this.floorRoughTex?.dispose();
+      this.floorMat?.dispose();
+    }
     this.floorColorTex = null;
-    this.floorRoughTex?.dispose();
     this.floorRoughTex = null;
-    this.floorMat?.dispose();
     this.floorMat = null;
   }
 
@@ -1439,6 +1465,18 @@ export class UnifiedWebGLRenderer {
     this.floor.position.set((map.w * TILE_M) / 2, 0, (map.h * TILE_M) / 2);
     this.floor.receiveShadow = true;
     this.scene.add(this.floor);
+
+    // Pre-warm all Iso + Cab + backdrop shader programs once per GL context so the first
+    // Iso <-> Cab toggle never stalls on shader compilation.
+    if (!this.shadersWarmed) {
+      this.shadersWarmed = true;
+      this.backdrop.update(map, world.siteId, computeShiftLighting(MIDDAY_REFERENCE_MIN, world.siteId, false));
+      try {
+        this.gl.compile(this.scene, this.perspCam);
+      } catch {
+        // Ignore in stripped/mocked WebGL test environments.
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1754,7 +1792,7 @@ export class UnifiedWebGLRenderer {
     this.materials.setNightFactor(effNight);
     this.materials.setEnvIntensity(lighting.envIntensity);
     if (this.floorMat) {
-      this.floorMat.envMapIntensity = lighting.envIntensity * 0.82;
+      this.floorMat.envMapIntensity = lighting.envIntensity * 0.28;
     }
     this.shadows.setOpacity(0.32 + lighting.shadowOpacity * 0.55);
 
@@ -1765,20 +1803,19 @@ export class UnifiedWebGLRenderer {
       this.backdrop.update(map, siteId, lighting);
     }
 
-    // Distance fog only in Cab / very late morph (Iso ortho stands 400 m back and must stay crisp).
+    // Keep Fog permanently attached to prevent shader recompilation on Iso <-> Cab switches;
+    // push near/far far past the ortho frustum in Iso so Iso stays 100% crisp.
+    this.cabFog.color.setHex(lighting.fogColor);
     if (activeMode === 'cab') {
-      this.cabFog.color.setHex(lighting.fogColor);
       this.cabFog.near = 28;
       this.cabFog.far = 95;
-      this.scene.fog = this.cabFog;
     } else if (activeMode === 'morph' && morphT > 0.65) {
       const k = Math.max(0, Math.min(1, (morphT - 0.65) / 0.35));
-      this.cabFog.color.setHex(lighting.fogColor);
       this.cabFog.near = 28 + (1 - k) * 140;
       this.cabFog.far = 95 + (1 - k) * 260;
-      this.scene.fog = this.cabFog;
     } else {
-      this.scene.fog = null;
+      this.cabFog.near = 1e5;
+      this.cabFog.far = 1e6;
     }
   }
 
@@ -2752,12 +2789,13 @@ export class UnifiedWebGLRenderer {
     const dy = by - ay;
     if (Math.hypot(dx, dy) < 4) return;
     const ang = Math.atan2(dy, dx);
-    const head = this.projectOverlay(p.x, p.y, 4.4);
+    const head = this.projectOverlay(p.x, p.y, 4.1);
     if (!head) return;
     const bob = this.presentation.reducedMotion ? 0 : 3 * Math.sin(this.nowMs / 220);
     const s = 13 * z;
+    const liftPx = 16 + 14 * z;
     ctx.save();
-    ctx.translate(head[0], head[1] + bob);
+    ctx.translate(head[0], head[1] - liftPx + bob);
     ctx.rotate(ang);
     ctx.beginPath();
     ctx.moveTo(s * 1.2, 0);

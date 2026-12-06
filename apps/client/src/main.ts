@@ -990,7 +990,10 @@ function boot(): void {
     const myPose = me && predicting ? input.visualPose(me) : null;
     const useUnified = Boolean(unified && (preferWebGL || cabWanted));
     if (unified) {
-      unified.setViewMode(cabWanted ? 'cab' : 'iso', now);
+      const wantViewMode = cabWanted ? 'cab' : 'iso';
+      if (unified.getViewMode() !== wantViewMode) {
+        unified.setViewMode(wantViewMode, now);
+      }
       if (unified.isVisible() !== useUnified) unified.setVisible(useUnified);
       const wantCanvas2d = !useUnified;
       const canvasDisplay = wantCanvas2d ? 'block' : 'none';

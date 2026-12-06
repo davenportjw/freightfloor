@@ -334,6 +334,9 @@ export class WarehouseRenderer {
   /** Call after a tier expansion/compaction; re-fits on the next frame with the new map. */
   onMapRebuilt(): void {
     this.needsFit = true;
+    this.followId = null;
+    this.followZoomTarget = null;
+    this.followGlideUntil = 0;
   }
 
   /**
@@ -1630,11 +1633,12 @@ export class WarehouseRenderer {
     const dy = by - ay;
     if (Math.hypot(dx, dy) < 4) return;
     const ang = Math.atan2(dy, dx);
-    const [hx, hy] = pt.P(p.x, p.y, 92);
+    const [hx, hy] = pt.P(p.x, p.y, 60);
     const bob = this.presentation.reducedMotion ? 0 : 3 * Math.sin(this.nowMs / 220);
     const s = 13 * z;
+    const liftPx = 16 + 14 * z;
     ctx.save();
-    ctx.translate(hx, hy + bob);
+    ctx.translate(hx, hy - liftPx + bob);
     ctx.rotate(ang);
     ctx.beginPath();
     ctx.moveTo(s * 1.2, 0);
