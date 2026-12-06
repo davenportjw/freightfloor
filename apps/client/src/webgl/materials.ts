@@ -133,12 +133,12 @@ export function createFloorMaterial(
   roughnessTex?: THREE.Texture | null,
 ): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0xeef2f7,
     map: colorTex,
     roughnessMap: roughnessTex ?? null,
-    roughness: roughnessTex ? 0.96 : 0.78,
-    metalness: 0.04,
-    envMapIntensity: 0.45,
+    roughness: roughnessTex ? 0.96 : 0.82,
+    metalness: 0.02,
+    envMapIntensity: 0.15,
   });
 }
 

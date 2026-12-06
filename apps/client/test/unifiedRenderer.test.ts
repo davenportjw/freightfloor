@@ -16,6 +16,7 @@ import {
   ISO_CANVAS_ARIA_LABEL,
   shouldUseWebGL,
   syncGlCanvasDom,
+  UnifiedWebGLRenderer,
 } from '../src/webgl/unifiedRenderer.js';
 
 function createFakeGlCanvas() {
@@ -151,6 +152,154 @@ describe('UnifiedWebGLRenderer DOM & viewMode contract', () => {
       hasCabClass: true,
     });
   });
+
+  it('syncGlCanvasDom performs zero redundant DOM writes when mode and coneMode are unchanged', () => {
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    let writes = 0;
+    let datasetView: string | undefined;
+    const el = {
+      classList: {
+        add: (...names: string[]) => {
+          writes++;
+          for (const n of names) classes.add(n);
+        },
+        remove: (...names: string[]) => {
+          writes++;
+          for (const n of names) classes.delete(n);
+        },
+        toggle: (name: string, force?: boolean) => {
+          writes++;
+          const next = force === undefined ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains: (name: string) => classes.has(name),
+      } as unknown as DOMTokenList,
+      dataset: {
+        get view() {
+          return datasetView;
+        },
+        set view(v: string | undefined) {
+          writes++;
+          datasetView = v;
+        },
+      } as unknown as DOMStringMap,
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => {
+        writes++;
+        attrs.set(k, v);
+      },
+    };
+
+    syncGlCanvasDom(el, 'iso', false);
+    expect(writes).toBeGreaterThan(0);
+
+    // Repeating with identical state must touch zero DOM properties.
+    writes = 0;
+    syncGlCanvasDom(el, 'iso', false);
+    expect(writes).toBe(0);
+
+    // Switching to cab performs writes once, then stays silent on subsequent frames.
+    syncGlCanvasDom(el, 'cab', false);
+    expect(writes).toBeGreaterThan(0);
+    writes = 0;
+    syncGlCanvasDom(el, 'cab', false);
+    expect(writes).toBe(0);
+  });
+});
+
+describe('B1 regression: onMapRebuilt resets follow zoom on Retry/level restart with same myVid', () => {
+  it('WarehouseRenderer cuts back to zoom >= 0.9 on the driven vehicle after onMapRebuilt()', () => {
+    const world = createWorld({ seed: 23, siteId: 'den-1' });
+    const myVehicle = world.vehicles[0]!;
+    const renderer = new WarehouseRenderer({
+      canvas: createHeadlessCanvas2D(),
+      onSelectVehicle: () => {},
+      onClickTile: () => {},
+    });
+    const opts = {
+      layers: { routes: false, traffic: false, labels: true, ghost: false },
+      highlightStrategy: null,
+      selectedVid: null,
+      myVid: myVehicle.id,
+      coneMode: false,
+      overlays: new Map(),
+    };
+
+    // Initial level load zooms in on the driven truck.
+    renderer.render(world, opts, 1000);
+    expect(renderer.cameraSnapshot().zoom).toBeGreaterThanOrEqual(0.9);
+
+    // Simulate Floor Trials Retry / Next / level select: onMapRebuilt() with the exact same myVid.
+    renderer.onMapRebuilt();
+    renderer.render(world, opts, 1016);
+    expect(renderer.cameraSnapshot().zoom).toBeGreaterThanOrEqual(0.9);
+
+    // Repeat a second restart (e.g. Lights Out retry).
+    renderer.onMapRebuilt();
+    renderer.render(world, opts, 1032);
+    expect(renderer.cameraSnapshot().zoom).toBeGreaterThanOrEqual(0.9);
+    renderer.destroy();
+  });
+
+  it('UnifiedWebGLRenderer.onMapRebuilt() clears followId so post-fit frame cuts back to zoom >= 0.9', () => {
+    const world = createWorld({ seed: 29, siteId: 'den-1' });
+    const myVehicle = world.vehicles[0]!;
+    // Exercise UnifiedWebGLRenderer's exact onMapRebuilt + fit + stepIsoFollowCamera path headlessly.
+    const inst = Object.create(UnifiedWebGLRenderer.prototype) as {
+      cam: { x: number; y: number; zoom: number; rot: number };
+      VW: number;
+      VH: number;
+      lastMap: typeof world.map | null;
+      staticMapKey: string;
+      needsFit: boolean;
+      skipInitialFit: boolean;
+      followId: string | null;
+      followZoomTarget: number | null;
+      followGlideUntil: number;
+      followAnchorY: number;
+      onMapRebuilt: () => void;
+      fit: () => void;
+      stepIsoFollowCamera: (
+        target: typeof myVehicle | undefined,
+        poses: ReadonlyMap<string, { x: number; y: number; a: number }>,
+        opts: { myVid: string; driveCameraMode?: 'fixed' | 'headingUp' },
+        dtMs: number,
+        nowMs: number,
+        fitted: boolean,
+        reducedMotion: boolean,
+      ) => void;
+    };
+    inst.cam = { x: 0, y: 0, zoom: 1, rot: 0 };
+    inst.VW = 1000;
+    inst.VH = 800;
+    inst.lastMap = world.map;
+    inst.staticMapKey = 'den-1:40x24:10:2';
+    inst.needsFit = false;
+    inst.skipInitialFit = false;
+    inst.followId = myVehicle.id;
+    inst.followZoomTarget = null;
+    inst.followGlideUntil = 1500;
+    inst.followAnchorY = 0.5;
+
+    inst.onMapRebuilt();
+    expect(inst.needsFit).toBe(true);
+    expect(inst.followId).toBeNull();
+    expect(inst.followZoomTarget).toBeNull();
+    expect(inst.followGlideUntil).toBe(0);
+
+    // Next render frame runs fit() (zooming out to ~0.35), then stepIsoFollowCamera(..., fitted = true).
+    const fitted = inst.needsFit;
+    inst.fit();
+    expect(inst.cam.zoom).toBeLessThan(0.9);
+
+    const poses = new Map([[myVehicle.id, { x: myVehicle.px, y: myVehicle.py, a: myVehicle.angle }]]);
+    inst.stepIsoFollowCamera(myVehicle, poses, { myVid: myVehicle.id }, 16, 2000, fitted, false);
+    expect(inst.cam.zoom).toBeGreaterThanOrEqual(0.9);
+    expect(inst.followId).toBe(myVehicle.id);
+  });
 });
 
 describe('?gfx=2d fallback selection', () => {
@@ -285,11 +434,18 @@ describe('Unified lookdev & material bucketing helpers', () => {
   });
 });
 
-describe('Clock-safety source guardrails', () => {
-  it('unifiedRenderer.ts contains zero performance.now() calls', () => {
-    const srcPath = fileURLToPath(new URL('../src/webgl/unifiedRenderer.ts', import.meta.url));
-    const src = readFileSync(srcPath, 'utf8');
+describe('Clock-safety and WebGL runtime guardrails', () => {
+  const srcPath = fileURLToPath(new URL('../src/webgl/unifiedRenderer.ts', import.meta.url));
+  const src = readFileSync(srcPath, 'utf8');
+
+  it('unifiedRenderer.ts contains zero performance.now() or Date.now() calls', () => {
     expect(src).not.toMatch(/performance\.now\s*\(/);
     expect(src).not.toMatch(/\bDate\.now\s*\(/);
+  });
+
+  it('uses PCFShadowMap (not deprecated PCFSoftShadowMap) and keeps scene.fog permanently attached', () => {
+    expect(src).toContain('THREE.PCFShadowMap');
+    expect(src).not.toContain('PCFSoftShadowMap');
+    expect(src).not.toMatch(/this\.scene\.fog\s*=\s*null/);
   });
 });

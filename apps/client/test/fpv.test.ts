@@ -166,6 +166,28 @@ describe('PrimRecorder (iso builders → 3D primitives)', () => {
       expect(rec.prims.some((p) => Math.abs(p.z0 + p.h - top) < 1e-6)).toBe(true);
     }
   });
+
+  it('clamps all decorative shelf stock strictly below the rack roof cap across all sites and hashes', () => {
+    const sites = ['den-1', 'slc-2', 'phx-3', 'abq-4'] as const;
+    const kinds = ['ambient', 'cold', 'fast', 'haz'] as const;
+    for (const siteId of sites) {
+      for (const kind of kinds) {
+        const lv = kind === 'fast' ? 2 : 3;
+        const capBottomZ = isoZ(rackHeightM(lv)) - 1;
+        for (let x = 0; x < 7; x++) {
+          const rec = new PrimRecorder();
+          drawRack(rec.asPainter(), { id: `R-${x}`, zone: 'A', kind, x, y: x + 2, tone: x % 2 }, siteId);
+          // Exclude the 4 vertical corner posts (z0 === 0, sx <= 0.08) and the roof cap itself (z0 === capBottomZ).
+          const shelfItems = rec.prims.filter(
+            (p) => !(p.z0 === 0 && p.sx < 0.1) && Math.abs(p.z0 - capBottomZ) > 1e-6,
+          );
+          for (const item of shelfItems) {
+            expect(item.z0 + item.h).toBeLessThan(capBottomZ);
+          }
+        }
+      }
+    }
+  });
 });
 
 describe('PrimRecorder wheels (true-scale 3D tyres)', () => {

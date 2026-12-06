@@ -21,11 +21,11 @@ import {
   SEAT_HOLD_MS,
   TICKET_TTL_MS,
   TOP_PLAYERS_CACHE_TTL_MS,
-  TokenBucketRateLimiter,
   type LobbyStore,
   type StoredPlayerDoc,
   type StoredSiteDoc,
-} from './index.js';
+} from './lobby/constants.js';
+import { TokenBucketRateLimiter } from './lobby/security.js';
 
 export const DEFAULT_MAX_EXTERNAL_AGENTS_PER_SITE = 4;
 export const AGENT_REGISTER_RATE_PER_MIN = 6;

@@ -216,6 +216,8 @@
   .fly-head h3 { margin: 0; font-size: 15px; }
   .fly-section { padding: 8px 0; border-top: 1px solid var(--line); }
   .fly-section:first-of-type { border-top: 0; }
+  .fly-section > .sub { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+  .fly-section > .sub:not(:first-child) { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
   .headline { font-weight: 700; font-size: 14px; color: var(--ink); }
   .note { font-size: 12px; color: var(--muted); line-height: 1.4; }
   .layer-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 13px; cursor: pointer; }

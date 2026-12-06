@@ -303,40 +303,62 @@ export function drawRack(p: Painter, r: Rack, siteId = 'den-1'): void {
           : '#64748B';
 
   for (let l = 0; l < lv; l++) {
-    const z = isoZ(beamTopM(l as 0 | 1 | 2)) - 1.6; // beam top = liftGeometry beamTopM(l)
+    const shelfTop = isoZ(beamTopM(l as 0 | 1 | 2));
+    const z = shelfTop - 1.6; // beam top = liftGeometry beamTopM(l)
     p.aaBox(x + 0.03, y + 0.03, 0.94, 0.94, z, 1.6, shelfColor);
     const q = (hsh + l * 3) % 7;
     if (q === 0 || q === 3) continue;
 
+    // Clamp decorative shelf stock strictly below the next beam or rack roof cap
+    // so cartons and props never clip through or z-fight with the cap above.
+    const ceilZ = l + 1 < lv ? isoZ(beamTopM((l + 1) as 0 | 1 | 2)) - 1.6 : H - 1;
+    const maxH = Math.max(2, ceilZ - shelfTop - 0.5);
+
     if (theme.cargoStyle === 'plants') {
       // Terracotta pots + botanical foliage canopies on shelves
-      p.cyl(x + 0.32, y + 0.48, 0.14, z + 1.6, 3.6, '#C2410C');
-      p.cyl(x + 0.32, y + 0.48, 0.2, z + 5.0, 4.5, pal[2][q % 3]);
-      p.cyl(x + 0.68, y + 0.52, 0.14, z + 1.6, 3.6, '#B45309');
-      p.cyl(x + 0.68, y + 0.52, 0.2, z + 5.0, 4.8, pal[2][(q + 1) % 3]);
+      const potH = Math.min(3.2, maxH * 0.45);
+      const canZ = shelfTop + potH - 0.2;
+      const canH = Math.max(1.5, Math.min(3.6, shelfTop + maxH - canZ));
+      const canH2 = Math.max(1.5, Math.min(3.8, shelfTop + maxH - canZ));
+      p.cyl(x + 0.32, y + 0.48, 0.14, shelfTop, potH, '#C2410C');
+      p.cyl(x + 0.32, y + 0.48, 0.2, canZ, canH, pal[2][q % 3]);
+      p.cyl(x + 0.68, y + 0.52, 0.14, shelfTop, potH, '#B45309');
+      p.cyl(x + 0.68, y + 0.52, 0.2, canZ, canH2, pal[2][(q + 1) % 3]);
       if (k === 'haz' || q % 2 === 1) {
-        p.aaBox(x + 0.26, y + 0.42, 0.12, 0.12, z + 9.5, 2.2, '#F472B6');
+        const budZ = Math.min(canZ + canH - 0.3, shelfTop + maxH - 1.2);
+        const budH = Math.max(0.8, Math.min(1.6, shelfTop + maxH - budZ));
+        p.aaBox(x + 0.26, y + 0.42, 0.12, 0.12, budZ, budH, '#F472B6');
       }
     } else if (theme.cargoStyle === 'tech') {
       // Silicon wafer FOUP pods + cyan LED status strips
-      p.aaBox(x + 0.14, y + 0.16, 0.32, 0.68, z + 1.6, 7.2, '#1E293B');
-      p.aaBox(x + 0.12, y + 0.2, 0.36, 0.6, z + 5.2, 1.6, pal[2][q % 3]);
-      p.aaBox(x + 0.54, y + 0.16, 0.32, 0.68, z + 1.6, 7.2, '#0F172A');
-      p.aaBox(x + 0.52, y + 0.2, 0.36, 0.6, z + 5.2, 1.6, pal[2][(q + 1) % 3]);
+      const podH = Math.min(6.8, maxH);
+      const ledZ = shelfTop + Math.min(3.6, podH * 0.52);
+      const ledH = Math.min(1.6, Math.max(0.8, shelfTop + maxH - ledZ));
+      p.aaBox(x + 0.14, y + 0.16, 0.32, 0.68, shelfTop, podH, '#1E293B');
+      p.aaBox(x + 0.12, y + 0.2, 0.36, 0.6, ledZ, ledH, pal[2][q % 3]);
+      p.aaBox(x + 0.54, y + 0.16, 0.32, 0.68, shelfTop, podH, '#0F172A');
+      p.aaBox(x + 0.52, y + 0.2, 0.36, 0.6, ledZ, ledH, pal[2][(q + 1) % 3]);
     } else if (theme.cargoStyle === 'artisan') {
       // Mini oak casks and burlap sacks on timber shelves
-      p.cyl(x + 0.32, y + 0.48, 0.17, z + 1.6, 7.5, '#78350F');
-      p.aaBox(x + 0.52, y + 0.18, 0.34, 0.64, z + 1.6, 6.8, pal[2][q % 3]);
-      p.aaBox(x + 0.5, y + 0.22, 0.38, 0.56, z + 4.8, 1.4, '#FDE68A');
+      const caskH = Math.min(6.8, maxH);
+      const sackH = Math.min(6.4, maxH);
+      const bandZ = shelfTop + Math.min(3.2, sackH * 0.5);
+      const bandH = Math.min(1.4, Math.max(0.8, shelfTop + maxH - bandZ));
+      p.cyl(x + 0.32, y + 0.48, 0.17, shelfTop, caskH, '#78350F');
+      p.aaBox(x + 0.52, y + 0.18, 0.34, 0.64, shelfTop, sackH, pal[2][q % 3]);
+      p.aaBox(x + 0.5, y + 0.22, 0.38, 0.56, bandZ, bandH, '#FDE68A');
     } else if (k === 'fast') {
-      p.aaBox(x + 0.12, y + 0.14, 0.34, 0.7, z + 1.6, 6, pal[2][q % 3]);
-      p.aaBox(x + 0.54, y + 0.14, 0.34, 0.7, z + 1.6, 6, pal[2][(q + 1) % 3]);
+      const boxH = Math.min(6, maxH);
+      p.aaBox(x + 0.12, y + 0.14, 0.34, 0.7, shelfTop, boxH, pal[2][q % 3]);
+      p.aaBox(x + 0.54, y + 0.14, 0.34, 0.7, shelfTop, boxH, pal[2][(q + 1) % 3]);
     } else if (k === 'haz') {
-      p.aaBox(x + 0.14, y + 0.16, 0.3, 0.3, z + 1.6, 8, pal[2][q % 3]);
-      p.aaBox(x + 0.54, y + 0.16, 0.3, 0.3, z + 1.6, 8, pal[2][(q + 1) % 3]);
-      p.aaBox(x + 0.34, y + 0.58, 0.3, 0.3, z + 1.6, 8, pal[2][(q + 2) % 3]);
+      const boxH = Math.min(6.8, maxH);
+      p.aaBox(x + 0.14, y + 0.16, 0.3, 0.3, shelfTop, boxH, pal[2][q % 3]);
+      p.aaBox(x + 0.54, y + 0.16, 0.3, 0.3, shelfTop, boxH, pal[2][(q + 1) % 3]);
+      p.aaBox(x + 0.34, y + 0.58, 0.3, 0.3, shelfTop, boxH, pal[2][(q + 2) % 3]);
     } else {
-      p.aaBox(x + 0.16, y + 0.14, 0.68, 0.72, z + 1.6, 7 + (q % 3) * 1.5, pal[2][q % 3]);
+      const boxH = Math.min(maxH, 5.2 + (q % 3) * 0.9);
+      p.aaBox(x + 0.16, y + 0.14, 0.68, 0.72, shelfTop, boxH, pal[2][q % 3]);
     }
   }
   post(postOffsets[3][0], postOffsets[3][1]);
