@@ -8,6 +8,7 @@ import {
   dealCards,
   deliver,
   FARE_CHOICE_TIMEOUT_MIN,
+  isBlocked,
   keepCards,
   postOrder,
   RATING_MUL,
@@ -360,5 +361,158 @@ describe('#8 Smooth diagonal wall sliding without 60 Hz sawtooth bounce', () => 
     for (let i = 5; i < xs.length; i++) {
       expect(Math.abs(xs[i]! - xs[i - 1]!)).toBeLessThan(1e-3);
     }
+  });
+});
+
+describe('#9 No unintended sideways sliding when driving straight up or hitting racks head-on', () => {
+  it('does not slide sideways in a wide 2-tile lane bordered by a rack on only one side', () => {
+    const w = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+    let lane: { x: number; y: number } | null = null;
+    for (let x = 2; x < w.map.w - 3 && !lane; x++) {
+      for (let y = 8; y < w.map.h - 5; y++) {
+        if (
+          !isBlocked(w, x, y) &&
+          !isBlocked(w, x + 1, y) &&
+          isBlocked(w, x - 1, y) &&
+          !isBlocked(w, x, y - 1) &&
+          !isBlocked(w, x + 1, y - 1) &&
+          isBlocked(w, x - 1, y - 1) &&
+          !isBlocked(w, x, y - 2) &&
+          !isBlocked(w, x + 1, y - 2) &&
+          isBlocked(w, x - 1, y - 2)
+        ) {
+          lane = { x, y };
+          break;
+        }
+      }
+    }
+    expect(lane).not.toBeNull();
+    const v = spawnPlayerVehicle(w, 'no-side-slide', 'NoSlide')!;
+    v.px = lane!.x + 0.18;
+    v.py = lane!.y + 0.9;
+    v.tile = { x: lane!.x, y: lane!.y };
+    v.angle = -Math.PI / 2;
+    v.speedNow = 3.0;
+    const startX = v.px;
+    for (let i = 0; i < 30; i++) {
+      stepHuman(w, v, { up: true, down: false, left: false, right: false, boost: false }, 1 / 60);
+    }
+    expect(Math.abs(v.px - startX)).toBeLessThan(1e-6);
+    expect(v.py).toBeLessThan(lane!.y - 0.5);
+  });
+
+  it('stops on head-on rack hits (center/far-half) while still funneling genuine outer-corner grazes', () => {
+    const w0 = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+    let spot: { x: number; y: number } | null = null;
+    for (let x = 4; x < w0.map.w - 4 && !spot; x++) {
+      for (let y = 5; y < w0.map.h - 5; y++) {
+        if (
+          !isBlocked(w0, x, y) &&
+          isBlocked(w0, x, y - 1) &&
+          !isBlocked(w0, x + 1, y) &&
+          !isBlocked(w0, x + 1, y - 1)
+        ) {
+          spot = { x, y };
+          break;
+        }
+      }
+    }
+    expect(spot).not.toBeNull();
+
+    // Head-on at center or left-of-center of the rack face must stop instead of crab-sliding right
+    for (const fracX of [0.4, 0.51]) {
+      const w = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+      const v = spawnPlayerVehicle(w, `headon-${fracX}`, 'HeadOn')!;
+      v.px = spot!.x + fracX;
+      v.py = spot!.y + 0.6;
+      v.tile = { x: spot!.x, y: spot!.y };
+      v.angle = -Math.PI / 2;
+      v.speedNow = 3.0;
+      const startX = v.px;
+      for (let i = 0; i < 30; i++) {
+        stepHuman(w, v, { up: true, down: false, left: false, right: false, boost: false }, 1 / 60);
+      }
+      expect(Math.abs(v.px - startX)).toBeLessThan(1e-6);
+      expect(v.speedNow).toBe(0);
+    }
+
+    // Outer corner graze (within 0.32 tiles of the open doorway edge) still funnels smoothly into the aisle
+    const wGraze = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+    const vGraze = spawnPlayerVehicle(wGraze, 'graze', 'Graze')!;
+    vGraze.px = spot!.x + 0.85;
+    vGraze.py = spot!.y + 0.6;
+    vGraze.tile = { x: spot!.x, y: spot!.y };
+    vGraze.angle = -Math.PI / 2;
+    vGraze.speedNow = 3.0;
+    for (let i = 0; i < 30; i++) {
+      stepHuman(wGraze, vGraze, { up: true, down: false, left: false, right: false, boost: false }, 1 / 60);
+    }
+    expect(vGraze.py).toBeLessThan(spot!.y - 0.5);
+    expect(vGraze.speedNow).toBeGreaterThan(2.0);
+  });
+
+  it('stops cleanly when driving nearly perpendicular into a solid wall instead of sliding sideways', () => {
+    const w = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+    const v = spawnPlayerVehicle(w, 'wall-hit', 'WallHit')!;
+    v.px = 20.5;
+    v.py = 1.6;
+    v.tile = { x: 20, y: 1 };
+    v.angle = -Math.PI / 2 + 0.1; // ~5.7 deg off straight up into y=0 wall
+    v.speedNow = 3.0;
+    for (let i = 0; i < 60; i++) {
+      stepHuman(w, v, { up: true, down: false, left: false, right: false, boost: false }, 1 / 60);
+    }
+    expect(v.speedNow).toBe(0);
+    expect(Math.abs(v.px - 20.5)).toBeLessThan(0.08);
+  });
+
+  it('stops cleanly without sideways wall-sliding when driving screen-up (-3pi/4) into the top wall (keyboard and thumbstick)', () => {
+    const screenUp = (-3 * Math.PI) / 4;
+    for (const mode of ['keyboard', 'thumbstick'] as const) {
+      const w = createWorld({ seed: 1, siteId: 'den-1', agents: 0 });
+      const v = spawnPlayerVehicle(w, `screen-up-${mode}`, 'ScreenUp')!;
+      v.px = 8.5;
+      v.py = 3.0;
+      v.tile = { x: 8, y: 3 };
+      v.angle = screenUp;
+      v.speedNow = 3.0;
+      const inp =
+        mode === 'keyboard'
+          ? { up: true, down: false, left: false, right: false, boost: false }
+          : { up: true, down: false, left: false, right: false, boost: false, moveAngle: screenUp };
+      let sidewaysTotal = 0;
+      for (let i = 0; i < 120; i++) {
+        const prevX = v.px;
+        const prevY = v.py;
+        stepHuman(w, v, inp, 1 / 60);
+        const dx = v.px - prevX;
+        const dy = v.py - prevY;
+        sidewaysTotal += Math.abs(-dx * Math.sin(screenUp) + dy * Math.cos(screenUp));
+      }
+      expect(v.speedNow).toBe(0);
+      expect(sidewaysTotal).toBeLessThan(0.05);
+    }
+  });
+
+  it('does not snap heading into side rack walls inside a 1-tile vertical corridor', () => {
+    const w = createWorld({ seed: 3031, agents: 0 });
+    let corridor: { x: number; y: number } | null = null;
+    for (let x = 2; x < w.map.w - 2 && !corridor; x++) {
+      for (let y = 2; y < w.map.h - 2; y++) {
+        if (!isBlocked(w, x, y) && isBlocked(w, x - 1, y) && isBlocked(w, x + 1, y)) {
+          corridor = { x, y };
+          break;
+        }
+      }
+    }
+    expect(corridor).not.toBeNull();
+    const v = spawnPlayerVehicle(w, 'corr', 'Corridor')!;
+    v.px = corridor!.x + 0.5;
+    v.py = corridor!.y + 0.5;
+    v.tile = { x: corridor!.x, y: corridor!.y };
+    v.angle = 0.1; // slightly angled near 0 (facing side wall, NOT the vertical corridor axis)
+    v.speedNow = 0.5;
+    stepHuman(w, v, { up: false, down: false, left: false, right: false, boost: false }, 0.05);
+    expect(v.angle).toBeCloseTo(0.1, 6);
   });
 });

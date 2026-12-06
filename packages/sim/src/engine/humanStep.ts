@@ -292,7 +292,8 @@ function stepHumanSingle(
       const turnRate = Math.abs(v.speedNow) > 0.05 ? 3.2 : 2.0;
       v.angle += steer * dt * turnRate * revSign;
     } else if (Math.abs(v.speedNow) > 0.1) {
-      // Gentle cardinal lane-assist only when inside a narrow 1-tile walled rack corridor
+      // Gentle cardinal lane-assist only when inside a narrow 1-tile walled rack corridor,
+      // and only toward the corridor's own open axis (never snapping into the side walls).
       const inVerticalAisle =
         isBlocked(w, v.tile.x - 1, v.tile.y) && isBlocked(w, v.tile.x + 1, v.tile.y);
       const inHorizontalAisle =
@@ -300,8 +301,11 @@ function stepHumanSingle(
       if (inVerticalAisle || inHorizontalAisle) {
         const halfPi = Math.PI / 2;
         const nearestCardinal = Math.round(v.angle / halfPi) * halfPi;
+        const alignsWithCorridor =
+          (inVerticalAisle && Math.abs(Math.sin(nearestCardinal)) > 0.5) ||
+          (inHorizontalAisle && Math.abs(Math.cos(nearestCardinal)) > 0.5);
         const angDiff = nearestCardinal - v.angle;
-        if (Math.abs(angDiff) > 1e-4 && Math.abs(angDiff) <= 0.18) {
+        if (alignsWithCorridor && Math.abs(angDiff) > 1e-4 && Math.abs(angDiff) <= 0.18) {
           const pull = Math.min(Math.abs(angDiff), 2.2 * dt);
           v.angle += Math.sign(angDiff) * pull;
         }
@@ -348,22 +352,23 @@ function stepHumanSingle(
       const fracY = v.py - curTy;
       const slideStep = Math.abs(v.speedNow) * 0.9 * dt;
 
-      // Corner funneling: if the nose clips a rack/wall corner adjacent to an open doorway
-      // along the primary heading axis, guide the vehicle laterally into the open aisle.
-      if (Math.abs(sinA) >= Math.abs(cosA)) {
+      // Corner funneling: only when aligned with the doorway axis (>= ~0.85, within ~31° of cardinal)
+      // and the outer edge of the nose grazes a rack/wall corner (within 0.32 tiles of the open doorway edge).
+      const CORNER_GRAZE_EDGE = 0.32;
+      const MIN_SLIDE_TANGENT = 0.85;
+      if (Math.abs(sinA) >= MIN_SLIDE_TANGENT) {
         const targetY = isBlocked(w, ftx, fty) ? fty : Math.floor(ny);
-        const preferRight = fracX > 0.5001 || (Math.abs(fracX - 0.5) <= 0.0001 && cosA * dir > 0.05);
-        const preferLeft = fracX < 0.4999 || (Math.abs(fracX - 0.5) <= 0.0001 && cosA * dir < -0.05);
-        const candidates = preferRight
-          ? [curTx + 1, curTx - 1]
-          : preferLeft
-            ? [curTx - 1, curTx + 1]
-            : [];
-        for (const candTx of candidates) {
+        const candTx =
+          fracX >= 1 - CORNER_GRAZE_EDGE
+            ? curTx + 1
+            : fracX <= CORNER_GRAZE_EDGE
+              ? curTx - 1
+              : null;
+        if (candTx !== null) {
           const distToCenter = Math.abs(candTx + 0.5 - v.px);
           const signX = Math.sign(candTx + 0.5 - v.px);
           if (
-            distToCenter <= 1.15 &&
+            distToCenter <= 0.5 + CORNER_GRAZE_EDGE + 1e-6 &&
             signX * cosA * dir >= -0.05 &&
             !isBlocked(w, candTx, targetY) &&
             !isBlocked(w, candTx, curTy)
@@ -376,24 +381,22 @@ function stepHumanSingle(
               ftx = candidateFtx;
               fty = curTy;
               slid = true;
-              break;
             }
           }
         }
-      } else {
+      } else if (Math.abs(cosA) >= MIN_SLIDE_TANGENT) {
         const targetX = isBlocked(w, ftx, fty) ? ftx : Math.floor(nx);
-        const preferDown = fracY > 0.5001 || (Math.abs(fracY - 0.5) <= 0.0001 && sinA * dir > 0.05);
-        const preferUp = fracY < 0.4999 || (Math.abs(fracY - 0.5) <= 0.0001 && sinA * dir < -0.05);
-        const candidates = preferDown
-          ? [curTy + 1, curTy - 1]
-          : preferUp
-            ? [curTy - 1, curTy + 1]
-            : [];
-        for (const candTy of candidates) {
+        const candTy =
+          fracY >= 1 - CORNER_GRAZE_EDGE
+            ? curTy + 1
+            : fracY <= CORNER_GRAZE_EDGE
+              ? curTy - 1
+              : null;
+        if (candTy !== null) {
           const distToCenter = Math.abs(candTy + 0.5 - v.py);
           const signY = Math.sign(candTy + 0.5 - v.py);
           if (
-            distToCenter <= 1.15 &&
+            distToCenter <= 0.5 + CORNER_GRAZE_EDGE + 1e-6 &&
             signY * sinA * dir >= -0.05 &&
             !isBlocked(w, targetX, candTy) &&
             !isBlocked(w, curTx, candTy)
@@ -406,19 +409,20 @@ function stepHumanSingle(
               ftx = curTx;
               fty = candidateFty;
               slid = true;
-              break;
             }
           }
         }
       }
 
       if (!slid) {
+        // Wall sliding: only slide tangentially on genuine shallow wall grazes (>= 0.85, within ~31°
+        // of parallel to the wall) so diagonal (e.g. screen-up -3π/4) or head-on impacts stop cleanly.
         const nxX = v.px + cosA * v.speedNow * dt;
         const nyX = v.py;
         const ftxX = Math.floor(nxX + cosA * 0.32 * dir);
         const ftyX = Math.floor(nyX);
         const canX =
-          Math.abs(cosA) > 1e-3 &&
+          Math.abs(cosA) >= MIN_SLIDE_TANGENT &&
           !isBlocked(w, ftxX, ftyX) &&
           !isBlocked(w, Math.floor(nxX), Math.floor(nyX));
 
@@ -427,7 +431,7 @@ function stepHumanSingle(
         const ftxY = Math.floor(nxY);
         const ftyY = Math.floor(nyY + sinA * 0.32 * dir);
         const canY =
-          Math.abs(sinA) > 1e-3 &&
+          Math.abs(sinA) >= MIN_SLIDE_TANGENT &&
           !isBlocked(w, ftxY, ftyY) &&
           !isBlocked(w, Math.floor(nxY), Math.floor(nyY));
 
@@ -482,14 +486,23 @@ function stepHumanSingle(
       return;
     }
   } else if (!atBoostRisk && steer === 0 && !hasMoveAngle) {
-    // When driving straight inside a narrow aisle bordered by racks/walls, gently center laterally
+    // Only inside a true 1-tile corridor walled on BOTH sides, when already closely aligned
+    // with the corridor axis, gently keep the forklift centered without sliding in open lanes.
     const cTx = Math.floor(nx);
     const cTy = Math.floor(ny);
-    if (Math.abs(sinA) > 0.85 && (isBlocked(w, cTx - 1, cTy) || isBlocked(w, cTx + 1, cTy))) {
-      nx += (cTx + 0.5 - nx) * Math.min(1, dt * 5);
+    if (
+      Math.abs(sinA) > 0.98 &&
+      isBlocked(w, cTx - 1, cTy) &&
+      isBlocked(w, cTx + 1, cTy)
+    ) {
+      nx += (cTx + 0.5 - nx) * Math.min(1, dt * 3);
       ftx = Math.floor(nx + cosA * 0.32 * dir);
-    } else if (Math.abs(cosA) > 0.85 && (isBlocked(w, cTx, cTy - 1) || isBlocked(w, cTx, cTy + 1))) {
-      ny += (cTy + 0.5 - ny) * Math.min(1, dt * 5);
+    } else if (
+      Math.abs(cosA) > 0.98 &&
+      isBlocked(w, cTx, cTy - 1) &&
+      isBlocked(w, cTx, cTy + 1)
+    ) {
+      ny += (cTy + 0.5 - ny) * Math.min(1, dt * 3);
       fty = Math.floor(ny + sinA * 0.32 * dir);
     }
   }

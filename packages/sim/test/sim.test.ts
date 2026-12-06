@@ -1259,8 +1259,8 @@ describe('Speed boost and collision pallet drop', () => {
     const w = createWorld({ seed: 101, agents: 0 });
     const v = spawnPlayerVehicle(w, 'touch-driver', 'TouchPilot', 'freerange')!;
     v.px = 10;
-    v.py = 2; // Open top highway row y=2
-    v.tile = { x: 10, y: 2 };
+    v.py = 12; // Open middle highway row y=12 (room in all directions without hitting the y=0 wall)
+    v.tile = { x: 10, y: 12 };
     v.angle = 0;
     v.speedNow = 0;
 
@@ -1430,12 +1430,13 @@ describe('Speed boost and collision pallet drop', () => {
     expect(Math.hypot(vc.px - vs.px, vc.py - vs.py)).toBeLessThan(0.015);
     expect(vc.angle).toBeCloseTo(vs.angle, 4);
 
-    // 2. 90° turn at full cruise speed from highway y=13.5 into a 1-tile rack aisle
+    // 2. 90° turn at full cruise speed from highway into the rack aisle without corner-stopping
     const wTurn = createWorld({ seed: 3031, agents: 0 });
     const vTurn = spawnPlayerVehicle(wTurn, 'c-aisle', 'AisleDriver')!;
     const hy = wTurn.map.hwyY[1]!;
     const rackSet = new Set(wTurn.map.racks.map((r) => `${r.x},${r.y}`));
     let aisleColX = 9;
+    let isOneTileCorridor = false;
     for (let x = 8; x < wTurn.map.w - 4; x++) {
       if (
         rackSet.has(`${x},${hy + 1}`) &&
@@ -1443,6 +1444,7 @@ describe('Speed boost and collision pallet drop', () => {
         rackSet.has(`${x + 2},${hy + 1}`)
       ) {
         aisleColX = x + 1;
+        isOneTileCorridor = true;
         break;
       }
     }
@@ -1462,9 +1464,15 @@ describe('Speed boost and collision pallet drop', () => {
       );
     }
 
-    // Vehicle must have cleanly entered the rack aisle (y > hy + 2.5) centered near aisleColX + 0.5 without stopping on the rack corner
+    // Vehicle must have cleanly entered the rack aisle (y > hy + 2.5) without stopping on the rack corner;
+    // in a multi-tile aisle it follows its natural turning arc without being pulled sideways into column 9.5.
     expect(vTurn.py).toBeGreaterThan(hy + 2.5);
-    expect(Math.abs(vTurn.px - (aisleColX + 0.5))).toBeLessThan(0.2);
+    if (isOneTileCorridor) {
+      expect(Math.abs(vTurn.px - (aisleColX + 0.5))).toBeLessThan(0.2);
+    } else {
+      expect(vTurn.px).toBeGreaterThan(aisleColX);
+      expect(vTurn.px).toBeLessThan(aisleColX + 3);
+    }
     expect(vTurn.speedNow).toBeGreaterThan(2.0);
 
     // 3. Sub-tick inputQueue draining in tick(w, 0.1) executes brief sub-tick turns accurately

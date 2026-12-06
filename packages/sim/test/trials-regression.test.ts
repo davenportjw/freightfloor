@@ -145,22 +145,22 @@ function fingerprint(tr: Trial, trace: Trace): Fingerprint {
 
 const LEGACY = ['first-lift', 'double-stack', 'tower-of-three', 'wet-floor', 'wobbly-racks', 'rush-hour'] as const;
 
-// Recorded on main @ 3a81da7 (before Challenge levels).
+// Re-baselined after fixing unintended lateral sliding / over-wide corner funneling in stepHuman.
 const AUTOPLAY: Record<string, Fingerprint> = {
   'first-lift': { par: 11.4, status: 'won', t: 14, stars: 3, strikes: 0, delivered: 1, px: '56.619259', py: '9.484117', trace: 'a77fbce5' },
   'double-stack': { par: 14.8, status: 'won', t: 23.5, stars: 2, strikes: 0, delivered: 2, px: '56.629093', py: '6.462162', trace: '1ab3c5e3' },
-  'tower-of-three': { par: 19.9, status: 'won', t: 27.3, stars: 2, strikes: 0, delivered: 3, px: '57.494418', py: '19.398386', trace: '0e17b244' },
-  'wet-floor': { par: 19.3, status: 'won', t: 29.4, stars: 2, strikes: 0, delivered: 3, px: '56.791295', py: '24.442153', trace: '219247ee' },
-  'wobbly-racks': { par: 24.3, status: 'won', t: 35.2, stars: 2, strikes: 0, delivered: 3, px: '56.640185', py: '9.509646', trace: '28c0ce3b' },
-  'rush-hour': { par: 53.1, status: 'won', t: 72.1, stars: 2, strikes: 0, delivered: 6, px: '56.628615', py: '33.443732', trace: '2df115eb' },
+  'tower-of-three': { par: 19.9, status: 'won', t: 27.2, stars: 2, strikes: 0, delivered: 3, px: '57.501496', py: '19.295585', trace: 'ee9fd8d0' },
+  'wet-floor': { par: 19.3, status: 'won', t: 29, stars: 2, strikes: 0, delivered: 3, px: '56.608378', py: '24.449414', trace: 'c13a6792' },
+  'wobbly-racks': { par: 24.3, status: 'won', t: 34.8, stars: 2, strikes: 0, delivered: 3, px: '56.638108', py: '9.600025', trace: 'fe3fa3c7' },
+  'rush-hour': { par: 53.1, status: 'won', t: 70.9, stars: 2, strikes: 0, delivered: 6, px: '56.801667', py: '33.422392', trace: '56088884' },
 };
 const RECKLESS: Record<string, Fingerprint> = {
   'first-lift': { par: 11.4, status: 'running', t: 9, stars: 0, strikes: 1, delivered: 0, px: '44.092986', py: '22.735584', trace: '6d935a2b' },
   'double-stack': { par: 14.8, status: 'running', t: 9, stars: 0, strikes: 1, delivered: 0, px: '39.302684', py: '7.086471', trace: '6857534e' },
   'tower-of-three': { par: 19.9, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '22.924142', py: '1.328715', trace: '75b1c6ee' },
-  'wet-floor': { par: 19.3, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '40.649078', py: '15.781475', trace: 'a22d142e' },
-  'wobbly-racks': { par: 24.3, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '21.070270', py: '1.189918', trace: 'ce080909' },
-  'rush-hour': { par: 53.1, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '27.497707', py: '28.408625', trace: 'bdf8e7af' },
+  'wet-floor': { par: 19.3, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '40.638836', py: '15.752467', trace: '63fda626' },
+  'wobbly-racks': { par: 24.3, status: 'running', t: 9, stars: 0, strikes: 2, delivered: 0, px: '21.147530', py: '1.191467', trace: 'b83690fa' },
+  'rush-hour': { par: 53.1, status: 'failed', t: 4.7, stars: 0, strikes: 3, delivered: 0, px: '29.337577', py: '32.738393', trace: 'ff51729f' },
 };
 
 describe('Getting started levels replay bit-for-bit', () => {

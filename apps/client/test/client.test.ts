@@ -487,8 +487,8 @@ describe('@warehouse/client (M4)', () => {
     const hy = sw.map.hwyY[1]!;
     for (const v of [sv, cv]) {
       v.px = 4.5;
-      v.py = hy + 0.5;
-      v.tile = { x: 4, y: hy };
+      v.py = hy + 2.5;
+      v.tile = { x: 4, y: hy + 2 };
       v.angle = 0;
       v.speedNow = 0;
     }
@@ -544,6 +544,28 @@ describe('@warehouse/client (M4)', () => {
     expect(Math.abs(cv.angle)).toBeGreaterThan(0.1); // it really steered
     expect(maxAngleErr).toBeLessThan(0.005);
     expect(maxPosErr).toBeLessThan(0.01);
+  });
+
+  it('keeps a driving direction active until all alias keys for that direction are released', () => {
+    const sent: InputMessage[] = [];
+    const ctrl = new InputController((m) => sent.push(m), () => true);
+
+    expect(ctrl.keyDown({ code: 'KeyW' }, 0)).toBe(true);
+    expect(ctrl.held.up).toBe(true);
+    expect(sent).toHaveLength(1);
+
+    // Pressing ArrowUp while KeyW is held does not double-send, and releasing ArrowUp keeps up held
+    expect(ctrl.keyDown({ code: 'ArrowUp' }, 20)).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(ctrl.keyUp({ code: 'ArrowUp' }, 40)).toBe(true);
+    expect(ctrl.held.up).toBe(true);
+    expect(sent).toHaveLength(1);
+
+    // Releasing KeyW finally releases up and sends the release frame
+    expect(ctrl.keyUp({ code: 'KeyW' }, 60)).toBe(true);
+    expect(ctrl.held.up).toBe(false);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.up).toBe(false);
   });
 
   it('styles #dash .hint-key and .meter.boost buttons without native browser button chrome', () => {

@@ -43,7 +43,7 @@ function trafficGap(tr: Trial, plan: 'go' | 'stop' | 'back'): number {
   let sp = v.speedNow;
   let gap = Infinity;
   for (let k = 1; k <= 16; k++) {
-    if (plan === 'go') sp = Math.min(Math.max(sp, 0) + 0.3, 3.2);
+    if (plan === 'go') sp = Math.min(Math.max(sp, 0) + 0.35, 4.25);
     else if (plan === 'stop') sp = sp > 0 ? Math.max(0, sp - 1.0) : Math.min(0, sp + 1.0);
     else sp = Math.max(-1.4, sp - 0.6);
     x += Math.cos(v.angle) * sp * 0.1;

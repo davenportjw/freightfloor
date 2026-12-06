@@ -200,6 +200,7 @@ function wrapAngleDelta(d: number): number {
 export class InputController {
   readonly held: DriverInput = emptyInput();
   private readonly keyHeld: DriverInput = emptyInput();
+  private readonly heldKeyCodes = new Set<string>();
   private readonly touchHeld: DriverInput = emptyInput();
   private lastSentMoveAngle: number | null = null;
   seq = 0;
@@ -224,6 +225,7 @@ export class InputController {
     const dir = KEYMAP[ev.code];
     if (!dir || !this.isDriving()) return false;
     if (ev.repeat) return true;
+    this.heldKeyCodes.add(ev.code);
     this.keyHeld[dir] = true;
     if (!this.held[dir]) {
       this.held[dir] = true;
@@ -238,8 +240,16 @@ export class InputController {
   keyUp(ev: KeyLike, nowMs: number): boolean {
     const dir = KEYMAP[ev.code];
     if (!dir) return false;
-    this.keyHeld[dir] = false;
-    const next = Boolean(this.touchHeld[dir]);
+    this.heldKeyCodes.delete(ev.code);
+    let stillHeldByKey = false;
+    for (const code of this.heldKeyCodes) {
+      if (KEYMAP[code] === dir) {
+        stillHeldByKey = true;
+        break;
+      }
+    }
+    this.keyHeld[dir] = stillHeldByKey;
+    const next = Boolean(stillHeldByKey || this.touchHeld[dir]);
     if (Boolean(this.held[dir]) !== next) {
       this.held[dir] = next;
       if (this.isDriving()) this.sendNow(nowMs);
@@ -337,6 +347,7 @@ export class InputController {
 
   /** Window lost focus: release every key (and tell the server). */
   blur(nowMs: number): void {
+    this.heldKeyCodes.clear();
     this.keyHeld.up = this.keyHeld.down = this.keyHeld.left = this.keyHeld.right = false;
     this.keyHeld.boost = false;
     this.keyHeld.moveAngle = null;
@@ -352,6 +363,7 @@ export class InputController {
 
   /** Drop all state (hand back, reconnect, vehicle change). */
   reset(): void {
+    this.heldKeyCodes.clear();
     this.keyHeld.up = this.keyHeld.down = this.keyHeld.left = this.keyHeld.right = false;
     this.keyHeld.boost = false;
     this.keyHeld.moveAngle = null;

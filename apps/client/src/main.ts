@@ -948,9 +948,10 @@ function boot(): void {
       checkRunEnd();
       updateUi();
     }
-    const predicting = Boolean(me && input.predicting(now, me));
+    const inputNow = performance.now();
+    const predicting = Boolean(me && input.predicting(inputNow, me));
     if (me && predicting) input.predict(store.world, me, elapsed);
-    input.tick(now, document.hasFocus(), Boolean(me && Math.abs(me.speedNow) > 0.001));
+    input.tick(inputNow, document.hasFocus(), Boolean(me && Math.abs(me.speedNow) > 0.001));
     const cabWanted = store.isCabViewActive();
     if (cabWanted) ensureUnified(true);
     // Lift Mode: the player's toggle, or forced on in the cab. Ungraded sites → PRACTICE flashes.
