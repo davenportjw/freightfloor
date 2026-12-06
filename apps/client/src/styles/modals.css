@@ -26,6 +26,8 @@
     font-size: 15px;
     line-height: 1.5;
     background: #fff;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
     border: 1px solid var(--line);
     display: flex;
     flex-direction: column;

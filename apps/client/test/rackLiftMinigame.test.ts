@@ -370,6 +370,14 @@ describe('RackLiftController & Rack Lift Minigame feature flag', () => {
       expect(camBtn.textContent).toBe('Fixed Floor');
       expect(cabBtn.textContent).toBe('Cab View: OFF');
       expect(camBox.dataset.enabled).toBe('false');
+
+      // 10 Hz update() ticks with unchanged state must keep the exact #text child node identity
+      // so Safari does not drop clicks when mousedown..mouseup spans a server delta tick.
+      const cabTextNode = cabBtn.children[0];
+      const camTextNode = camBtn.children[0];
+      for (let i = 0; i < 10; i++) helpMod.update();
+      expect(cabBtn.children[0]).toBe(cabTextNode);
+      expect(camBtn.children[0]).toBe(camTextNode);
     } finally {
       (globalThis as Record<string, unknown>).document = prevDoc;
     }

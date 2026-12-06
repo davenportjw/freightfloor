@@ -5,7 +5,7 @@
  * and reopened anytime via `?` or the top-right `Intro & Rules ?` toolbar button.
  */
 import type { UiCtx, UiModule } from './context.js';
-import { button, el, kbd } from './dom.js';
+import { button, el, kbd, setText } from './dom.js';
 import { HOTKEYS } from './hotkeys.js';
 import { forkliftIcon } from './forkliftIcon.js';
 import { createFocusTrap, type TrapContainer } from './focusTrap.js';
@@ -428,19 +428,25 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     },
   });
 
+  let lastDriveCameraMode: string | null = null;
   const syncDriveCameraHelp = (): void => {
     const mode = getDriveCameraMode();
+    if (lastDriveCameraMode === mode) return;
+    lastDriveCameraMode = mode;
     const headingUp = mode === 'headingUp';
     cameraBox.dataset.mode = mode;
-    driveCameraBtn.textContent = headingUp ? 'Forklift Up' : 'Fixed Floor';
+    setText(driveCameraBtn, headingUp ? 'Forklift Up' : 'Fixed Floor');
     driveCameraBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
     driveCameraBtn.classList.toggle('active', headingUp);
     syncCameraBox();
   };
 
   // Highlight the Camera card like the Lift Mode card whenever either camera option is on.
+  let lastCameraBoxOn: boolean | null = null;
   const syncCameraBox = (): void => {
     const on = getDriveCameraMode() === 'headingUp' || ctx.store.isCabViewPref();
+    if (lastCameraBoxOn === on) return;
+    lastCameraBoxOn = on;
     cameraBox.dataset.enabled = on ? 'true' : 'false';
     cameraBox.classList.toggle('active', on);
   };
@@ -488,10 +494,13 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       ]),
     ],
   );
+  let lastCabViewPref: boolean | null = null;
   const syncCabViewHelp = (): void => {
     const on = ctx.store.isCabViewPref();
+    if (lastCabViewPref === on) return;
+    lastCabViewPref = on;
     cameraBox.dataset.cab = on ? 'true' : 'false';
-    cabViewBtn.textContent = `Cab View: ${on ? 'ON' : 'OFF'}`;
+    setText(cabViewBtn, `Cab View: ${on ? 'ON' : 'OFF'}`);
     cabViewBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     cabViewBtn.classList.toggle('active', on);
     syncCameraBox();

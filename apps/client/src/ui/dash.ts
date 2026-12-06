@@ -7,7 +7,7 @@
  * whether boost is engaged (held) and is disabled on a flat battery.
  */
 import type { UiCtx, UiModule } from './context.js';
-import { el, kbd } from './dom.js';
+import { el, kbd, setText } from './dom.js';
 import { LOW_BATTERY_PCT } from './objective.js';
 import { showBatteryMeter } from './runOne.js';
 
@@ -157,7 +157,7 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
       battery.hidden = !showBattery;
       battery.classList.toggle('low', v.low);
       batFill.style.width = `${v.battery}%`;
-      batVal.textContent = `${v.battery}%`;
+      setText(batVal, `${v.battery}%`);
       boost.classList.toggle('on', v.boosting);
       boost.classList.toggle('risk', v.cargoRisk);
       boost.disabled = v.boostDisabled;
@@ -167,17 +167,17 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
           ? 'Boosting with cargo — a collision drops your pallets!'
           : 'Hold Shift / Space (or hold here) to boost: +120% speed, extra battery drain; collisions drop carried pallets';
       boostFill.style.width = v.boosting ? `${v.battery}%` : '0%';
-      boostVal.textContent = v.boosting ? 'ON' : 'Shift';
+      setText(boostVal, v.boosting ? 'ON' : 'Shift');
       copilot.classList.toggle('on', v.autopilot);
-      copilotLabel.textContent = v.autopilot ? 'Take back control' : 'Co-Pilot';
-      copilotKey.textContent = v.autopilot ? 'WASD' : 'C';
+      setText(copilotLabel, v.autopilot ? 'Take back control' : 'Co-Pilot');
+      setText(copilotKey, v.autopilot ? 'WASD' : 'C');
       copilot.title = v.autopilot
         ? 'Co-Pilot is driving — click (or press W A S D) to take back control'
         : 'Hand the wheel to your Co-Pilot (C) — you keep your vehicle and score';
       const headingUp = camMode === 'headingUp';
       cameraBtn.classList.toggle('on', headingUp);
       cameraBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
-      cameraLabel.textContent = headingUp ? 'Forklift up' : 'Fixed floor';
+      setText(cameraLabel, headingUp ? 'Forklift up' : 'Fixed floor');
       cameraBtn.title = headingUp
         ? 'Drive camera: Forklift up (floor rotates as you steer) — click or press R for Fixed floor'
         : 'Drive camera: Fixed floor aspect — click or press R for Forklift up (rotate floor as you steer)';

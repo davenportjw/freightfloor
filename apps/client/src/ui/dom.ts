@@ -108,6 +108,19 @@ export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return node as T;
 }
 
+/**
+ * Update `textContent` only when the string actually changed.
+ *
+ * Safari / WebKit replaces the child `#text` node whenever `el.textContent = ...` is assigned,
+ * even with the identical string. During a 10 Hz HUD refresh, replacing a `<button>`'s `#text`
+ * node between `mousedown` and `mouseup` (~80–150 ms) causes Safari to drop the `click` event.
+ */
+export function setText(node: { textContent: string | null }, text: string): boolean {
+  if (node.textContent === text) return false;
+  node.textContent = text;
+  return true;
+}
+
 /** Replace children only when the render key changed (keeps buttons clickable). */
 export class KeyedView {
   private last = '\u0000';

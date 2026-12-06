@@ -14,7 +14,7 @@ import type { RenderLayers } from '../renderer.js';
 import { browserStorage, hasUnseenChanges } from '../changelog.js';
 import type { UiCtx, UiModule } from './context.js';
 import type { FlyoutId } from './types.js';
-import { el, kbd, KeyedView } from './dom.js';
+import { el, kbd, KeyedView, setText } from './dom.js';
 import { mountFleet } from './fleet.js';
 import { mountNetwork } from './network.js';
 import type { PanelHandle } from './panel.js';
@@ -429,6 +429,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
   );
 
   const modules: UiModule[] = [fleet, presence, value, network];
+  let lastSettingsKey = '';
   return {
     panels,
     update() {
@@ -437,7 +438,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       const open = id !== null && id !== 'board';
       root.hidden = !open;
       if (!open) return;
-      title.textContent = FLYOUT_TITLES[id];
+      setText(title, FLYOUT_TITLES[id]);
       for (const [sid, s] of sections) s.hidden = sid !== id;
       if (id === 'layers') {
         layersView.render(JSON.stringify(store.layers), () =>
@@ -451,40 +452,55 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       }
       if (id === 'settings') {
         const headingUp = getCamMode() === 'headingUp';
-        driveCamBtn.textContent = `Drive Camera: ${headingUp ? 'Forklift Up (Rotate Floor)' : 'Fixed Floor'}`;
-        driveCamBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
-        driveCamBtn.classList.toggle('active', headingUp);
         const cabOn = store.isCabViewPref();
-        cabViewBtn.textContent = `Cab View: ${cabOn ? 'ON' : 'OFF'}`;
-        cabViewBtn.setAttribute('aria-pressed', cabOn ? 'true' : 'false');
-        cabViewBtn.classList.toggle('active', cabOn);
         const on = store.isRackLiftEnabled();
         // Site doesn't grade lifts (server kill switch) → the minigame is ungraded practice here.
         const graded = store.isRackLiftGraded();
-        rackLiftBtn.textContent = `Rack Lift Minigame: ${on ? 'ON' : 'OFF'}${on && !graded ? ' (practice)' : ''}`;
-        rackLiftBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-        rackLiftBtn.classList.toggle('active', on);
         const dc = store.ui.dispatchersCall;
         const dcServer = Boolean(store.limits?.dispatchersCall);
-        dispatchBtn.textContent = `Dispatcher's Call: ${dc ? 'ON' : 'OFF'}${dcServer ? '' : ' (site off)'}`;
-        dispatchBtn.setAttribute('aria-pressed', dc ? 'true' : 'false');
-        dispatchBtn.classList.toggle('active', dc && dcServer);
         const shiftLightOn = getShiftLighting();
-        shiftLightingBtn.textContent = `Shift Lighting: ${shiftLightOn ? 'ON' : 'OFF'}`;
-        shiftLightingBtn.setAttribute('aria-pressed', shiftLightOn ? 'true' : 'false');
-        shiftLightingBtn.classList.toggle('active', shiftLightOn);
         const visualFxOn = getVisualFx();
-        visualFxBtn.textContent = `Particles & Lean: ${visualFxOn ? 'ON' : 'OFF'}`;
-        visualFxBtn.setAttribute('aria-pressed', visualFxOn ? 'true' : 'false');
-        visualFxBtn.classList.toggle('active', visualFxOn);
         const soundOn = getSoundEnabled();
-        soundBtn.textContent = `Sound FX: ${soundOn ? 'ON' : 'OFF'}`;
-        soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
-        soundBtn.classList.toggle('active', soundOn);
         const volPct = getSoundVolumePct();
-        volInput.disabled = !soundOn;
-        if (volInput.value !== String(volPct)) volInput.value = String(volPct);
-        volValue.textContent = `${volPct}%`;
+        const settingsKey = JSON.stringify([
+          headingUp,
+          cabOn,
+          on,
+          graded,
+          dc,
+          dcServer,
+          shiftLightOn,
+          visualFxOn,
+          soundOn,
+          volPct,
+        ]);
+        if (settingsKey !== lastSettingsKey) {
+          lastSettingsKey = settingsKey;
+          setText(driveCamBtn, `Drive Camera: ${headingUp ? 'Forklift Up (Rotate Floor)' : 'Fixed Floor'}`);
+          driveCamBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
+          driveCamBtn.classList.toggle('active', headingUp);
+          setText(cabViewBtn, `Cab View: ${cabOn ? 'ON' : 'OFF'}`);
+          cabViewBtn.setAttribute('aria-pressed', cabOn ? 'true' : 'false');
+          cabViewBtn.classList.toggle('active', cabOn);
+          setText(rackLiftBtn, `Rack Lift Minigame: ${on ? 'ON' : 'OFF'}${on && !graded ? ' (practice)' : ''}`);
+          rackLiftBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+          rackLiftBtn.classList.toggle('active', on);
+          setText(dispatchBtn, `Dispatcher's Call: ${dc ? 'ON' : 'OFF'}${dcServer ? '' : ' (site off)'}`);
+          dispatchBtn.setAttribute('aria-pressed', dc ? 'true' : 'false');
+          dispatchBtn.classList.toggle('active', dc && dcServer);
+          setText(shiftLightingBtn, `Shift Lighting: ${shiftLightOn ? 'ON' : 'OFF'}`);
+          shiftLightingBtn.setAttribute('aria-pressed', shiftLightOn ? 'true' : 'false');
+          shiftLightingBtn.classList.toggle('active', shiftLightOn);
+          setText(visualFxBtn, `Particles & Lean: ${visualFxOn ? 'ON' : 'OFF'}`);
+          visualFxBtn.setAttribute('aria-pressed', visualFxOn ? 'true' : 'false');
+          visualFxBtn.classList.toggle('active', visualFxOn);
+          setText(soundBtn, `Sound FX: ${soundOn ? 'ON' : 'OFF'}`);
+          soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+          soundBtn.classList.toggle('active', soundOn);
+          volInput.disabled = !soundOn;
+          if (volInput.value !== String(volPct)) volInput.value = String(volPct);
+          setText(volValue, `${volPct}%`);
+        }
       }
       for (const m of modules) {
         try {

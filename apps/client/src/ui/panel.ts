@@ -7,7 +7,7 @@
  * - Below AUTO_COLLAPSE_WIDTH panels fold automatically, unless the player has made
  *   an explicit choice for that panel (an explicit choice always wins).
  */
-import { el } from './dom.js';
+import { el, setText } from './dom.js';
 
 export type PanelZone = 'left' | 'right' | 'bottom';
 export type PanelState = 'open' | 'collapsed' | 'hidden';
@@ -152,19 +152,19 @@ export function createPanel(opts: PanelOptions, body: HTMLElement): PanelHandle 
     root.hidden = current === 'hidden';
     body.hidden = current !== 'open';
     header.setAttribute('aria-expanded', current === 'open' ? 'true' : 'false');
-    chevron.textContent = current === 'open' ? '▾' : '▸';
+    setText(chevron, current === 'open' ? '▾' : '▸');
     header.title = current === 'open' ? `Fold ${opts.title}` : `Expand ${opts.title}`;
     refreshSummary();
   };
 
   const refreshSummary = (): void => {
     if (current !== 'collapsed' || !opts.summary) {
-      summaryEl.textContent = '';
+      setText(summaryEl, '');
       summaryEl.hidden = true;
       return;
     }
     summaryEl.hidden = false;
-    summaryEl.textContent = opts.summary();
+    setText(summaryEl, opts.summary());
   };
 
   const handle: PanelHandle = {

@@ -3,7 +3,7 @@ import { FRAME_ERROR_LOG_MS, guardedFrame } from '../src/frameLoop.js';
 import { NetworkPoller, type NetworkPollerDeps } from '../src/networkPoller.js';
 import type { NetworkFetch } from '../src/net.js';
 import { createFocusTrap, nextTrapTarget, type TrapContainer, type TrapKeyEvent } from '../src/ui/focusTrap.js';
-import { bindTapClick } from '../src/ui/dom.js';
+import { bindTapClick, setText } from '../src/ui/dom.js';
 import { PointerSet, pinchStep } from '../src/render/gestures.js';
 import { zoomAt } from '../src/render/iso.js';
 import { watchDevicePixelRatio, watchElementSize } from '../src/render/dpr.js';
@@ -246,6 +246,32 @@ describe('bindTapClick (iOS Safari single-tap activation)', () => {
 
     mock.emit('click', { preventDefault: vi.fn() });
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('setText (Safari 10 Hz click-preservation guard)', () => {
+  it('skips redundant textContent writes so Safari never detaches a button #text target mid-click', () => {
+    let text = 'Cab View: ON';
+    let writes = 0;
+    const node = {
+      get textContent() {
+        return text;
+      },
+      set textContent(v: string | null) {
+        writes++;
+        text = v ?? '';
+      },
+    };
+
+    expect(setText(node, 'Cab View: ON')).toBe(false);
+    expect(writes).toBe(0);
+
+    expect(setText(node, 'Cab View: OFF')).toBe(true);
+    expect(writes).toBe(1);
+    expect(text).toBe('Cab View: OFF');
+
+    expect(setText(node, 'Cab View: OFF')).toBe(false);
+    expect(writes).toBe(1);
   });
 });
 

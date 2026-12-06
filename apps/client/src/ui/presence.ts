@@ -5,7 +5,7 @@
 import type { PresenceEntry } from '@warehouse/protocol';
 import type { ClientStore } from '../state.js';
 import type { UiCtx, UiModule } from './context.js';
-import { button, el, KeyedView } from './dom.js';
+import { button, el, KeyedView, setText } from './dom.js';
 import { DASH } from './format.js';
 
 export interface PresenceView {
@@ -150,7 +150,7 @@ export function mountPresence(zone: HTMLElement, ctx: UiCtx): UiModule & { colla
   function setOpen(open: boolean): void {
     body.hidden = !open;
     head.setAttribute('aria-expanded', String(open));
-    chevron.textContent = open ? '▾' : '▸';
+    setText(chevron, open ? '▾' : '▸');
   }
   head.addEventListener('click', () => {
     setOpen(body.hidden);
@@ -162,15 +162,15 @@ export function mountPresence(zone: HTMLElement, ctx: UiCtx): UiModule & { colla
     },
     update() {
       const v = presenceView(ctx.store);
-      meEl.textContent = v.me;
-      assignedBadgeVal.textContent = ctx.store.you?.name ?? DASH;
+      setText(meEl, v.me);
+      setText(assignedBadgeVal, ctx.store.you?.name ?? DASH);
       const code = ctx.store.resumeCode;
       codeRow.hidden = !code;
       if (code && codeVal.textContent !== code) {
         codeVal.textContent = code;
-        copyBtn.textContent = 'Copy';
+        setText(copyBtn, 'Copy');
       }
-      capEl.textContent = `· ${v.capText}`;
+      setText(capEl, `· ${v.capText}`);
       capEl.classList.toggle('bad', v.full);
       list.render(JSON.stringify(v.players), () =>
         v.players.length
