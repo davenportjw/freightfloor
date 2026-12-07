@@ -2218,8 +2218,8 @@ export function createWsHandler(
 
         if (releasedSeat) {
           broadcast(delta.buildPresenceMessage());
-          lifecycle.scheduleHeartbeatFlush();
         }
+        lifecycle.scheduleHeartbeatFlush();
         delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
         break;
       }

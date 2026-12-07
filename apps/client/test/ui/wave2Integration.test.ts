@@ -7,6 +7,9 @@
  * - All 8 Wave 2 WS senders + Unified Mode Picker routing in `createSessionActions`
  * - Wave 2 HTTP helpers surfacing real errors with zero fabricated data
  */
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ClientMessage,
@@ -518,5 +521,18 @@ describe('Wave 2 verifier rework regressions (B2, B3, copy & runCapsule)', () =>
     const coopVm = runCapsuleView({ ...baseVeh, runMode: 'coop', runEndsAt: null }, w, [{ id: 'DRV-1' }], 1);
     expect(coopVm.mode).toBe('coop');
     expect(coopVm.clockSub).toBe('PPM · Co-Op Waves');
+  });
+
+  it('polish: disabled Commander Floor Drive button (.ghost:disabled) has greyed-out non-hoverable styling and accessible description', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const layoutCss = readFileSync(resolve(here, '../../src/styles/layout.css'), 'utf8');
+    const floorViewTs = readFileSync(resolve(here, '../../src/ui/floorView.ts'), 'utf8');
+
+    expect(layoutCss).toMatch(/\.ghost:hover:not\(:disabled\)/);
+    expect(layoutCss).toMatch(
+      /\.ghost:disabled,\s*\.ghost:disabled:hover\s*\{[^}]*opacity:\s*0\.45[^}]*cursor:\s*not-allowed/s,
+    );
+    expect(floorViewTs).toContain("'data-commander-locked': 'true'");
+    expect(floorViewTs).toContain("'aria-description': 'Finish your Shift Commander run before driving a forklift'");
   });
 });

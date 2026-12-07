@@ -345,6 +345,15 @@ describe('Site Server Wave 2 WS Integration (all 8 messages, deltas, cleanup, pe
     expect(server.world.vehicles.some((v) => v.ownerClientId === c1Id)).toBe(false);
     expect(getCommanderSquadVehicles(server.world, c1Id)).toHaveLength(3);
 
+    // Site heartbeat reports active commanderClientIds (and excludes them from driverClientIds)
+    // so multi-tab lobby /api/join skips driver-lease allocation for active commanders.
+    await waitFor(() =>
+      persistence.heartbeats.get('den-1')?.commanderClientIds?.includes(c1Id),
+    );
+    const hbWhileCommanding = persistence.heartbeats.get('den-1')!;
+    expect(hbWhileCommanding.commanderClientIds).toContain(c1Id);
+    expect(hbWhileCommanding.driverClientIds).not.toContain(c1Id);
+
     // Squad vehicles carry public commanderId and isCommanderSquad on deltas (NEVER raw clientId!)
     const squadVid = c1SquadDelta.commanderSquad!.squadVids[0]!;
     expect(squadVid.startsWith('CMD-P1')).toBe(false);
@@ -443,6 +452,10 @@ describe('Site Server Wave 2 WS Integration (all 8 messages, deltas, cleanup, pe
     server.world.t = getCommanderRun(server.world, c1Id)!.runEndsAt + 1;
     await server.stepTick(Date.now());
     expect(getCommanderSquadVehicles(server.world, c1Id)).toHaveLength(0);
+    await waitFor(() => {
+      const hb = persistence.heartbeats.get('den-1');
+      return hb !== undefined && !(hb.commanderClientIds ?? []).includes(c1Id);
+    });
     const board = await persistence.getCommanderLeaderboard(10, 'den-1');
     expect(board).toHaveLength(1);
     expect(board[0]!.publicId).toBe(pid(c1Id));

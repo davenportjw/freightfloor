@@ -307,6 +307,9 @@ export async function createSiteServer(
     }
   }
 
+  // Wired after `lifecycle` is created below so Shift Commander endings flush heartbeats immediately.
+  let scheduleCommanderHeartbeatFlush: (() => void) | null = null;
+
   world.listeners.push((ev) => {
     pendingEvents.push(ev);
     runMasteryTracker.onSimEvent(world, ev);
@@ -355,6 +358,9 @@ export async function createSiteServer(
     }
 
     // Persist completed (non-aborted) Shift Commander runs to commander_scores/{clientId} (non-blocking)
+    if (ev.type === 'commander_end') {
+      scheduleCommanderHeartbeatFlush?.();
+    }
     if (
       ev.type === 'commander_end' &&
       !ev.aborted &&
@@ -413,6 +419,7 @@ export async function createSiteServer(
     },
     onOffer: (offer) => sendToVehicleDriver(clients, offer.vid, offer.screen),
   });
+
   world.listeners.push((ev) => {
     const reveal = dispatchersCall.onSimEvent(ev);
     if (reveal && typeof ev.vid === 'string') {
@@ -487,6 +494,7 @@ export async function createSiteServer(
 
   const delta = createDeltaEncoder(ctx);
   const lifecycle = createLifecycle(ctx, delta);
+  scheduleCommanderHeartbeatFlush = () => lifecycle.scheduleHeartbeatFlush();
   const wsHandler = createWsHandler(ctx, delta, lifecycle);
 
   wsHandler.attach();

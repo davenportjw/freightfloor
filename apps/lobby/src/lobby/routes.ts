@@ -58,9 +58,10 @@ import {
   type DailyGhostStore,
 } from './dailyBoard.js';
 import {
-  HeatRoomRegistry,
   normalizeHeatRoomCode,
   registerHeatRoomRoutes,
+  type HeatRoomRecord,
+  type HeatRoomRegistryLike,
 } from './heatRooms.js';
 import {
   registerCommanderBoardRoutes,
@@ -79,6 +80,7 @@ import {
   countActiveLiveSites,
   defaultWsUrlForSite,
   isBreakSite,
+  isFreshLiveSite,
   normalizePhase,
   selectSiteForJoin,
   selectSpectateSite,
@@ -136,7 +138,7 @@ export interface CoreLobbyRoutesDeps {
   scaler: ShardScaler;
   recordInternalSiteUrls: (sites: StoredSiteDoc[]) => void;
   getCachedTopPlayers: (nowMs: number) => Promise<StoredPlayerDoc[]>;
-  heatRooms?: HeatRoomRegistry;
+  heatRooms?: HeatRoomRegistryLike;
   fetchLiveHeatRoom?: (siteId: SiteId, roomCode: string) => Promise<Partial<HeatRoomState> | null>;
   dailyGhosts?: DailyGhostStore | null;
   commanderBoard?: CommanderBoardStore | null;
@@ -214,10 +216,24 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
       roomCode: rawRoomCode,
     } = parsedBody.data;
     const normalizedRoomCode = rawRoomCode ? normalizeHeatRoomCode(rawRoomCode) : undefined;
-    const heatRoomRecord =
-      normalizedRoomCode && heatRooms ? heatRooms.getRoom(normalizedRoomCode, nowMs) : null;
-    if (heatRoomRecord && heatRooms) {
-      heatRooms.touchRoom(heatRoomRecord.roomCode, undefined, nowMs);
+    let heatRoomRecord: HeatRoomRecord | null = null;
+    if (normalizedRoomCode && heatRooms) {
+      try {
+        heatRoomRecord = await heatRooms.getRoom(normalizedRoomCode, nowMs);
+      } catch (err) {
+        req.log.error({ err }, 'heat room lookup failed during /api/join');
+        return reply.code(503).send({
+          error: 'heat_rooms_unavailable',
+          message: 'Blitz Heat room lookup is temporarily unavailable. Please retry.',
+        });
+      }
+      if (heatRoomRecord) {
+        try {
+          await heatRooms.touchRoom(heatRoomRecord.roomCode, undefined, nowMs);
+        } catch (err) {
+          req.log.warn({ err }, 'heat room TTL touch failed during /api/join');
+        }
+      }
     }
     const pinnedSiteId: SiteId | undefined = heatRoomRecord?.siteId;
     const mode = runModeField ?? modeField ?? (normalizedRoomCode ? 'heat' : undefined);
@@ -317,6 +333,44 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
         resolvedName = runSuffixMatch ? `${identity.name}${runSuffixMatch}` : identity.name;
       }
 
+      const sites = await store.getSites();
+      recordInternalSiteUrls(sites);
+
+      // If this client is already commanding an active Shift Commander squad on a live shard,
+      // skip driver-lease / queue allocation (e.g. when opening a 2nd browser tab) and connect
+      // as a spectator pinned to the shard hosting their squad.
+      const activeCommanderSite = sites.find(
+        (s) =>
+          isFreshLiveSite(s, nowMs) &&
+          Array.isArray(s.commanderClientIds) &&
+          s.commanderClientIds.includes(resolvedClientId),
+      );
+      if (activeCommanderSite && !spectateOnly) {
+        if (requestedLeaseId) {
+          await queue.removeFromQueue(
+            resolvedClientId !== clientId ? [resolvedClientId, clientId] : [resolvedClientId],
+          );
+        }
+        if (store.recordAssignment) {
+          store.recordAssignment(activeCommanderSite.id, resolvedClientId, 'spectator', nowMs);
+        }
+        return {
+          ok: true as const,
+          placement: {
+            siteId: activeCommanderSite.id,
+            wsUrl: defaultWsUrlForSite(activeCommanderSite.id, activeCommanderSite),
+            role: 'spectator' as const,
+            wokeBreakSite: false,
+          },
+          resolvedClientId,
+          resolvedName,
+          seatLeaseId: undefined,
+          effectiveMode: 'commander' as const,
+          queueStatus: undefined,
+          skipRoomCode: true as const,
+        };
+      }
+
       // Case 1: Explicit seatLeaseId claim via POST /api/join
       if (requestedLeaseId) {
         const claimed = await queue.claimReadyLease(
@@ -360,9 +414,6 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
           }),
         };
       }
-
-      const sites = await store.getSites();
-      recordInternalSiteUrls(sites);
 
       // Case 2: Explicit spectateOnly request (bypass driver placement & queue)
       if (spectateOnly) {
@@ -544,6 +595,7 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
     }
 
     const { placement, resolvedClientId, resolvedName, seatLeaseId, effectiveMode, queueStatus } = outcome;
+    const includeRoomCode = normalizedRoomCode && !('skipRoomCode' in outcome && outcome.skipRoomCode);
     if (!isBot) {
       recordHumanVisitAsync(store, resolvedClientId, nowMs, (err) => {
         req.log.warn({ err }, 'recordVisit failed');
@@ -561,7 +613,7 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
         ...(seatLeaseId ? { seatLeaseId } : {}),
         exp: expiresAt,
         ...(effectiveMode ? { runMode: effectiveMode } : {}),
-        ...(normalizedRoomCode ? { roomCode: normalizedRoomCode } : {}),
+        ...(includeRoomCode ? { roomCode: normalizedRoomCode } : {}),
       },
       secret,
     );
@@ -638,6 +690,24 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
 
     const outcome = await queue.withJoinLock(async () => {
       await queue.pruneExpiredQueueEntries(nowMs);
+      const sites = await store.getSites();
+      recordInternalSiteUrls(sites);
+      const activeCommanderSite = sites.find(
+        (s) =>
+          isFreshLiveSite(s, nowMs) &&
+          Array.isArray(s.commanderClientIds) &&
+          s.commanderClientIds.includes(clientId),
+      );
+      if (activeCommanderSite) {
+        await queue.removeFromQueue([clientId]);
+        return {
+          ok: false as const,
+          status: 409 as const,
+          error: 'commander_active',
+          message:
+            'Cannot claim a driver seat while commanding an active Shift Commander squad.',
+        };
+      }
       const claimed = await queue.claimReadyLease([clientId], seatLeaseId, nowMs);
       if (!claimed) {
         return {

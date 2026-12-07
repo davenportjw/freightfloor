@@ -25,6 +25,11 @@ import {
   type CommanderBoardStore,
 } from './commanderBoard.js';
 import {
+  FirestoreHeatRoomRegistry,
+  HeatRoomRegistry,
+  type HeatRoomStore,
+} from './heatRooms.js';
+import {
   CALLSIGN_LOOKUP_ATTEMPTS,
   HEARTBEAT_STALE_MS,
   MAX_DRIVERS_PER_SITE,
@@ -201,6 +206,7 @@ export class FirestoreLobbyStore implements LobbyStore {
   readonly dailyGhosts: DailyGhostStore;
   readonly commanderBoard: CommanderBoardStore;
   readonly coopHall: CoopHallReadStore;
+  readonly heatRooms: HeatRoomStore;
 
   constructor(db?: Firestore, siteUrls?: Partial<Record<SiteId, string>>) {
     this.suffix = process.env.SUFFIX || '';
@@ -219,6 +225,9 @@ export class FirestoreLobbyStore implements LobbyStore {
     this.dailyGhosts = new FirestoreDailyGhostStore(this.db, (base) => this.colName(base));
     this.commanderBoard = new FirestoreCommanderBoardStore(this.db, (base) => this.colName(base));
     this.coopHall = new FirestoreCoopHallReadStore(this.db, (base) => this.colName(base));
+    this.heatRooms = new FirestoreHeatRoomRegistry(this.db, {
+      colName: (base) => this.colName(base),
+    });
   }
 
   async getPlayerName(clientId: string): Promise<string | null> {
@@ -393,6 +402,12 @@ export class FirestoreLobbyStore implements LobbyStore {
           )
         : [];
 
+      const commanderClientIds = Array.isArray(data.commanderClientIds)
+        ? data.commanderClientIds.filter(
+            (cid: unknown): cid is string => typeof cid === 'string' && cid.length > 0,
+          )
+        : [];
+
       byId.set(id, {
         id,
         state: isRecentlyWoken
@@ -401,6 +416,7 @@ export class FirestoreLobbyStore implements LobbyStore {
         phase: isRecentlyWoken ? 'running' : data.phase,
         drivers,
         driverClientIds: countedDriverIds,
+        ...(commanderClientIds.length > 0 ? { commanderClientIds } : {}),
         externalAgentClientIds,
         ...(recentExternalDisconnects.length > 0
           ? { recentExternalDisconnects }
@@ -912,6 +928,7 @@ export class InMemoryLobbyStore implements LobbyStore {
   readonly dailyGhosts: InMemoryDailyGhostStore = new InMemoryDailyGhostStore();
   readonly commanderBoard: MemoryCommanderBoardStore = new MemoryCommanderBoardStore();
   readonly coopHall: MemoryCoopHallReadStore = new MemoryCoopHallReadStore();
+  readonly heatRooms: HeatRoomRegistry = new HeatRoomRegistry();
 
   async getPlayerName(clientId: string): Promise<string | null> {
     const p = this.players.get(clientId);
@@ -994,7 +1011,12 @@ export class InMemoryLobbyStore implements LobbyStore {
   }
 
   async getSites(): Promise<StoredSiteDoc[]> {
-    return Array.from(this.sites.values()).map((s) => ({ ...s }));
+    return Array.from(this.sites.values()).map((s) => ({
+      ...s,
+      ...(s.driverClientIds ? { driverClientIds: [...s.driverClientIds] } : {}),
+      ...(s.commanderClientIds ? { commanderClientIds: [...s.commanderClientIds] } : {}),
+      ...(s.externalAgentClientIds ? { externalAgentClientIds: [...s.externalAgentClientIds] } : {}),
+    }));
   }
 
   async getTopPlayers(limit: number): Promise<StoredPlayerDoc[]> {

@@ -318,6 +318,19 @@ resource "google_firestore_field" "daily_scores_ttl" {
   depends_on = [google_firestore_database.default]
 }
 
+# Synced Blitz Heat room mappings (heat_rooms/{roomCode}) expire automatically after their TTL.
+resource "google_firestore_field" "heat_rooms_ttl" {
+  count      = var.suffix == "" ? 1 : 0
+  project    = var.project_id
+  database   = google_firestore_database.default[0].name
+  collection = "heat_rooms"
+  field      = "expireAt"
+
+  ttl_config {}
+
+  depends_on = [google_firestore_database.default]
+}
+
 # 6. Pub/Sub Topics, Subscriptions & Resource-Scoped IAM for Cross-Site Transfers
 resource "google_pubsub_topic" "site_transfers_dlq" {
   project    = var.project_id
