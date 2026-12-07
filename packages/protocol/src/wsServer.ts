@@ -14,6 +14,11 @@ import {
   RunModeSchema,
 } from './constants.js';
 import { CosmeticLoadoutSchema } from './cosmetics.js';
+import {
+  CommanderSquadStateSchema,
+  CoopWaveStateSchema,
+  HeatRoomStateSchema,
+} from './modes.js';
 import { SiteIdSchema } from './sites.js';
 import { AgentDirectiveSchema } from './wsClient.js';
 
@@ -215,6 +220,12 @@ export const QuantisedVehicleDeltaSchema = z.object({
   buzzerGraceUntil: z.number().nullable().optional(),
   /** Game time of this vehicle's most recent horn honk. */
   honkAt: z.number().optional(),
+  /** Synced Blitz Heat room code this vehicle is currently racing in. */
+  heatRoomCode: z.string().nullable().optional(),
+  /** Public id of the Shift Commander managing this squad vehicle. */
+  commanderId: z.string().nullable().optional(),
+  /** True when this vehicle belongs to an active Shift Commander squad. */
+  isCommanderSquad: z.boolean().optional(),
 });
 export const VehicleDeltaSchema = QuantisedVehicleDeltaSchema;
 export const WireVehicleSchema = QuantisedVehicleDeltaSchema;
@@ -294,11 +305,14 @@ export const OrderDeltaSchema = z
   .passthrough();
 export type OrderDelta = z.infer<typeof OrderDeltaSchema>;
 
-/** Backwards-compatible world snapshot envelope validating typed world extensions such as `activeCrisis` & `bayWindows`. */
+/** Backwards-compatible world snapshot envelope validating typed world extensions such as `activeCrisis`, `bayWindows`, and Wave 2 mode state. */
 export const WorldSnapshotDeltaSchema = z
   .object({
     activeCrisis: ActiveCrisisSchema.nullable().optional(),
     bayWindows: z.record(BayWindowSchema).nullable().optional(),
+    coopWave: CoopWaveStateSchema.nullable().optional(),
+    heatRoom: HeatRoomStateSchema.nullable().optional(),
+    commanderSquad: CommanderSquadStateSchema.nullable().optional(),
   })
   .passthrough();
 export type WorldSnapshotDelta = z.infer<typeof WorldSnapshotDeltaSchema>;
@@ -532,6 +546,12 @@ export const DeltaMessageSchema = z.object({
   activeCrisis: ActiveCrisisSchema.nullable().optional(),
   /** Timed dock bay windows (e.g. PHX-3 cleanroom airlock cycles) keyed by bay id. */
   bayWindows: z.record(BayWindowSchema).nullable().optional(),
+  /** Active Co-Op Shift Quota Wave state (null when inactive). */
+  coopWave: CoopWaveStateSchema.nullable().optional(),
+  /** Active Synced Blitz Heat room state for this recipient (null when not in a heat). */
+  heatRoom: HeatRoomStateSchema.nullable().optional(),
+  /** Active Shift Commander squad state for this recipient (null when inactive). */
+  commanderSquad: CommanderSquadStateSchema.nullable().optional(),
 });
 export type DeltaMessage = z.infer<typeof DeltaMessageSchema>;
 

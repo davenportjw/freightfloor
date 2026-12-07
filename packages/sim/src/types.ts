@@ -1,9 +1,14 @@
 import type {
   ActiveCrisis,
   CargoTrait,
+  CommanderSquadState,
+  CoopMutatorId,
+  CoopWaveState,
   CosmeticLoadout,
   DailyModifierId,
   ForkliftClass,
+  HeatRoomState,
+  RunMode,
 } from '@warehouse/protocol';
 
 export const SIM_VERSION = 5;
@@ -459,7 +464,7 @@ export interface VehicleTarget {
   bay?: string;
 }
 
-export type RunMode = 'blitz' | 'freerange' | 'daily';
+export type { RunMode };
 export const BLITZ_DURATION_MIN = 180; // 180 sim-min = 180 real seconds (3 real min) at 10 Hz (0.1 sim-min/tick)
 export const RUN_CARD_GRACE_MIN = 15; // informational card-pick window (runGraceUntil); the Blitz clock itself starts only on first input, keepCards, or Co-Pilot
 
@@ -730,6 +735,12 @@ export interface Vehicle {
   buzzerGraceUntil?: number | null;
   /** Game time of this vehicle's most recent horn honk. */
   honkAt?: number;
+  /** Synced Blitz Heat room code this vehicle is currently racing in (null when not in a heat). */
+  heatRoomCode?: string | null;
+  /** Public id of the Shift Commander managing this squad vehicle (null for normal vehicles). */
+  commanderId?: string | null;
+  /** True when this vehicle belongs to an active Shift Commander squad. */
+  isCommanderSquad?: boolean;
 }
 
 /** AI vehicle stats snapshotted when a human takes the wheel (restored on release). */
@@ -1055,6 +1066,14 @@ export type SimEventKind =
   | 'buzzer_beater'
   | 'honk'
   | 'scrape'
+  | 'coop_wave_start'
+  | 'coop_wave_clear'
+  | 'coop_wave_fail'
+  | 'coop_perk_selected'
+  | 'heat_start'
+  | 'heat_end'
+  | 'commander_start'
+  | 'commander_end'
   | (string & {});
 
 export interface SimEvent {
@@ -1263,6 +1282,14 @@ export interface World {
   nextCrisisAt?: number;
   /** Timed bay acceptance/bonus windows keyed by bay id. */
   bayWindows?: Record<string, BayWindow>;
+  /** Active Co-Op Shift Quota Wave state (null when inactive). */
+  coopWave?: CoopWaveState | null;
+  /** Per-player Co-Op intermission mutator votes keyed by client/public id. */
+  coopVotes?: Record<string, CoopMutatorId>;
+  /** Active Synced Blitz Heat rooms hosted on this shard, keyed by roomCode. */
+  heatRooms?: Record<string, HeatRoomState>;
+  /** Active Shift Commander squad runs hosted on this shard, keyed by commander id. */
+  commanderRuns?: Record<string, CommanderSquadState>;
   /** Optional convenience RNG method bound to this world. */
   rng?: () => number;
 }
@@ -1320,6 +1347,10 @@ export interface WorldSnapshotV5 {
   activeCrisis?: ActiveCrisis | null;
   nextCrisisAt?: number;
   bayWindows?: Record<string, BayWindow>;
+  coopWave?: CoopWaveState | null;
+  coopVotes?: Record<string, CoopMutatorId>;
+  heatRooms?: Record<string, HeatRoomState>;
+  commanderRuns?: Record<string, CommanderSquadState>;
 }
 
 export type DispatchSourceZone =

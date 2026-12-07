@@ -253,6 +253,29 @@ describe('@warehouse/protocol', () => {
         cosmetics: { livery: 'standard', hat: 'standard', beacon: 'amber', horn: 'beep' },
       },
       { type: 'honk' as const },
+      { type: 'voteCoopPerk' as const, mutator: 'turbo_chargers' as const },
+      { type: 'startCoopWave' as const },
+      { type: 'joinHeatRoom' as const, roomCode: 'HEAT42' },
+      { type: 'leaveHeatRoom' as const },
+      { type: 'startHeatRoom' as const, roomCode: 'HEAT42' },
+      {
+        type: 'startCommanderRun' as const,
+        trucks: [
+          { chassis: 'speedster' as const, strategy: 'Sprinter' as const, focusZone: 'A' },
+          { chassis: 'reach' as const, strategy: 'Batcher' as const, focusBay: 'E2' },
+          { chassis: 'counterbalance' as const, strategy: 'Steady' as const },
+        ],
+      },
+      {
+        type: 'commanderOrder' as const,
+        vid: 'CMD-01',
+        directive: { autopilot: true, strategy: 'Sprinter' as const, priority: 'p0_first' as const },
+      },
+      {
+        type: 'submitDailyGhost' as const,
+        dayKey: '2026-12-07',
+        track: 'AQIDBAUGBwgJCgsMDQ4PEA',
+      },
     ];
 
     it('parses every valid ClientMessage variant', () => {

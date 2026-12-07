@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DayKeySchema } from './calendar.js';
 import {
   DifficultyLevelSchema,
   DispatchParamsSchema,
@@ -7,6 +8,11 @@ import {
   RunModeSchema,
 } from './constants.js';
 import { CosmeticLoadoutSchema } from './cosmetics.js';
+import {
+  CommanderTruckSpecSchema,
+  CoopMutatorIdSchema,
+  HeatRoomCodeSchema,
+} from './modes.js';
 import { SiteIdSchema } from './sites.js';
 
 // ============================================================================
@@ -239,6 +245,54 @@ export const HonkMessageSchema = z.object({
 });
 export type HonkMessage = z.infer<typeof HonkMessageSchema>;
 
+export const VoteCoopPerkMessageSchema = z.object({
+  type: z.literal('voteCoopPerk'),
+  mutator: CoopMutatorIdSchema,
+});
+export type VoteCoopPerkMessage = z.infer<typeof VoteCoopPerkMessageSchema>;
+
+export const StartCoopWaveMessageSchema = z.object({
+  type: z.literal('startCoopWave'),
+});
+export type StartCoopWaveMessage = z.infer<typeof StartCoopWaveMessageSchema>;
+
+export const JoinHeatRoomMessageSchema = z.object({
+  type: z.literal('joinHeatRoom'),
+  roomCode: HeatRoomCodeSchema,
+});
+export type JoinHeatRoomMessage = z.infer<typeof JoinHeatRoomMessageSchema>;
+
+export const LeaveHeatRoomMessageSchema = z.object({
+  type: z.literal('leaveHeatRoom'),
+});
+export type LeaveHeatRoomMessage = z.infer<typeof LeaveHeatRoomMessageSchema>;
+
+export const StartHeatRoomMessageSchema = z.object({
+  type: z.literal('startHeatRoom'),
+  roomCode: HeatRoomCodeSchema,
+});
+export type StartHeatRoomMessage = z.infer<typeof StartHeatRoomMessageSchema>;
+
+export const StartCommanderRunMessageSchema = z.object({
+  type: z.literal('startCommanderRun'),
+  trucks: z.array(CommanderTruckSpecSchema).length(3),
+});
+export type StartCommanderRunMessage = z.infer<typeof StartCommanderRunMessageSchema>;
+
+export const CommanderOrderMessageSchema = z.object({
+  type: z.literal('commanderOrder'),
+  vid: z.string().min(1),
+  directive: AgentDirectiveSchema,
+});
+export type CommanderOrderMessage = z.infer<typeof CommanderOrderMessageSchema>;
+
+export const SubmitDailyGhostMessageSchema = z.object({
+  type: z.literal('submitDailyGhost'),
+  dayKey: DayKeySchema,
+  track: z.string().min(1).max(24000),
+});
+export type SubmitDailyGhostMessage = z.infer<typeof SubmitDailyGhostMessageSchema>;
+
 export const ClientMessageSchema = z
   .discriminatedUnion('type', [
     HelloMessageSchema,
@@ -261,6 +315,14 @@ export const ClientMessageSchema = z
     SetChassisMessageSchema,
     SetCosmeticsMessageSchema,
     HonkMessageSchema,
+    VoteCoopPerkMessageSchema,
+    StartCoopWaveMessageSchema,
+    JoinHeatRoomMessageSchema,
+    LeaveHeatRoomMessageSchema,
+    StartHeatRoomMessageSchema,
+    StartCommanderRunMessageSchema,
+    CommanderOrderMessageSchema,
+    SubmitDailyGhostMessageSchema,
   ])
   .superRefine((m, ctx) => {
     if (
@@ -296,4 +358,12 @@ export const CLIENT_MESSAGE_TYPES = [
   'setChassis',
   'setCosmetics',
   'honk',
+  'voteCoopPerk',
+  'startCoopWave',
+  'joinHeatRoom',
+  'leaveHeatRoom',
+  'startHeatRoom',
+  'startCommanderRun',
+  'commanderOrder',
+  'submitDailyGhost',
 ] as const;

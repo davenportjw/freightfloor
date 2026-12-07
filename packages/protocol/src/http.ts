@@ -9,6 +9,7 @@ import {
   UnlockedCosmeticsSchema,
 } from './cosmetics.js';
 import { DailyModifierIdSchema, DailyModifierSchema } from './daily.js';
+import { HeatRoomCodeSchema } from './modes.js';
 import { SiteIdSchema, type SiteId } from './sites.js';
 
 // ============================================================================
@@ -45,6 +46,8 @@ export const JoinRequestSchema = z.object({
   requeue: z.boolean().optional(),
   seatLeaseId: z.string().min(4).max(96).optional(),
   spectateOnly: z.boolean().optional(),
+  /** Optional Synced Blitz Heat room code for direct `?room=XXXX` joins. */
+  roomCode: HeatRoomCodeSchema.optional(),
 });
 export type JoinRequest = z.infer<typeof JoinRequestSchema>;
 
@@ -193,6 +196,8 @@ export const TicketPayloadSchema = z.object({
   role: z.enum(['driver', 'spectator']).optional(),
   jti: z.string().min(4).max(64).optional(),
   seatLeaseId: z.string().min(4).max(64).optional(),
+  /** Optional Synced Blitz Heat room code embedded from `?room=XXXX` join. */
+  roomCode: HeatRoomCodeSchema.optional(),
 });
 export const JoinTicketPayloadSchema = TicketPayloadSchema;
 export type TicketPayload = z.infer<typeof TicketPayloadSchema>;

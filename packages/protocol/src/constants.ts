@@ -172,16 +172,16 @@ export function normaliseDifficultyKey(
   }
 }
 
-export const RUN_MODES = ['blitz', 'freerange', 'daily'] as const;
+export const RUN_MODES = ['blitz', 'freerange', 'daily', 'coop', 'heat', 'commander'] as const;
 export const RunModeSchema = z.enum(RUN_MODES);
 export type RunMode = z.infer<typeof RunModeSchema>;
 
 /**
- * Runs on the 3-minute clock: Blitz and the Daily Shift (a Blitz with a seeded hand and a
- * personal modifier). Use this instead of `mode === 'blitz'` for timer semantics.
+ * Runs on the personal 3-minute clock: Blitz, Daily Shift (a Blitz with a seeded hand and
+ * personal modifier), and Synced Blitz Heats. Use this instead of `mode === 'blitz'` for timer semantics.
  */
 export function isTimedRun(mode: RunMode | null | undefined): boolean {
-  return mode === 'blitz' || mode === 'daily';
+  return mode === 'blitz' || mode === 'daily' || mode === 'heat';
 }
 
 export const FREE_RANGE_SOFT_CAP = 26;

@@ -16,11 +16,12 @@ Authenticates display name hygiene, enforces per-IP connection rate limits, sele
 | `name` | `string` | No | Optional retry run callsign (`2..20` chars after NFKC normalization). For human drivers, the lobby assigns or preserves an official `Adjective-Noun-NN` callsign (`generateDriverCallsign`) and never adds custom user-defined names. |
 | `resume` | `string` | No | Optional **resume code** (`wr1_` + 32 base64url chars, the `resumeToken` returned by a previous join) or **existing driver callsign** to find and switch to an existing driver identity in the game. Unknown callsigns, raw `clientId`s, and invalid resume codes are rejected (`404 invalid_resume_code`) and never create a new name. |
 | `prefer` | `SiteId` (`^(den\|slc\|phx\|abq)-[1-9]\d*$`) | No | Optional preferred canonical or overflow regional site ID (used when reconnecting or transferring sites). |
-| `mode` | `RunMode` (`'blitz' \| 'freerange' \| 'daily'`) | No | Optional driver run mode (`'blitz'` for 3-Minute Blitz scored runs; `'freerange'` for open-ended continuous runs routed below the 26-driver soft cap; `'daily'` for the Daily Shift, a timed run like Blitz). The lobby join schema, the shared `RunModeSchema` and the site all accept it. |
-| `runMode` | `RunMode` (`'blitz' \| 'freerange' \| 'daily'`) | No | Alias for `mode` accepted on both Lobby and Site `POST /api/join` endpoints and embedded into the signed HMAC ticket. |
+| `mode` | `RunMode` (`'blitz' \| 'freerange' \| 'daily' \| 'coop' \| 'heat' \| 'commander'`) | No | Optional driver run mode (`'blitz'` for 3-Minute Blitz scored runs; `'freerange'` for open-ended continuous runs routed below the 26-driver soft cap; `'daily'` for the Daily Shift; `'coop'` for Co-Op Shift Quota Waves; `'heat'` for Synced Blitz Heats; `'commander'` for Shift Commander Mode). The lobby join schema, the shared `RunModeSchema` and the site all accept it. |
+| `runMode` | `RunMode` (`'blitz' \| 'freerange' \| 'daily' \| 'coop' \| 'heat' \| 'commander'`) | No | Alias for `mode` accepted on both Lobby and Site `POST /api/join` endpoints and embedded into the signed HMAC ticket. |
 | `requeue` | `boolean` | No | Optional flag requesting re-entry into the FIFO driver seat queue after a completed or evicted run. |
 | `seatLeaseId` | `string` | No | Optional active or promoted seat lease ID (`4..64` chars) when claiming a reserved driver seat. |
 | `spectateOnly` | `boolean` | No | Optional flag to connect strictly as a spectator without requesting or queuing for a driver seat. |
+| `roomCode` | `string` (`4..12` chars) | No | Optional Synced Blitz Heat room code for direct `?room=XXXX` joins; embedded into the signed HMAC ticket. |
 
 **Response Body (`JoinResponseSchema` / `ExtendedJoinResponseSchema`)**
 | Field | Type | Description |
@@ -140,6 +141,33 @@ Authenticates an external agent via `Authorization: Bearer ffa_...` (bypasses br
 Public Agent League standings (BYO external agents only, cached 30 s per lobby instance; never mixed into the human `GET /api/network` leaderboard).
 
 **Response (`200`, `AgentLeaderboardResponseSchema`)**: `{ leaderboard: LeaderboardEntry[] }` (with `isBot: true`, `externalAgent: true`, `agentModel?`, `ppm?`, `bestBlitzPts?`).
+
+### `GET /api/coop/hall`
+Co-Op Shift Quota Waves Hall of Fame leaderboard across warehouse shards.
+
+**Response (`200`, `CoopHallResponseSchema`)**: `{ entries: CoopHallEntry[], siteId?, updatedAt? }`.
+
+### `GET /api/daily/ghosts[?dayKey=YYYY-MM-DD&publicId=p1_…]`
+Returns the top Daily Ghost recording (`leader`) and optional caller personal best (`myBest`) for the requested UTC day.
+
+**Response (`200`, `DailyGhostsResponseSchema`)**: `{ dayKey, leader: DailyGhostEntry | null, myBest: DailyGhostEntry | null }`.
+
+### `POST /api/heats`, `GET /api/heats`, `GET /api/heats/:roomCode`
+Create, list, and inspect Synced Blitz Heat rooms (4–12 char room code, shared seed, synchronized countdown/live/podium phases).
+
+- **`POST /api/heats`** (`CreateHeatRoomRequestSchema` → `HeatRoomResponseSchema`): `{ clientId?, siteId?, isPublic?, maxPlayers?, roomCode? }` → `{ room: HeatRoomState, joinUrl? }`.
+- **`GET /api/heats`** (`HeatListResponseSchema`): `{ rooms: HeatRoomState[], updatedAt? }`.
+- **`GET /api/heats/:roomCode`** (`HeatRoomResponseSchema`): `{ room: HeatRoomState, joinUrl? }`.
+
+### `GET /api/trials/weekly`
+Returns the featured Multi-Site Weekly Floor Trial (`den-1 | slc-2 | phx-3 | abq-4 | custom`) and its medal leaderboard (`none | bronze | silver | gold | platinum`).
+
+**Response (`200`, `WeeklyTrialResponseSchema`)**: `{ weekKey, levelId, siteId, label, leaderboard }`.
+
+### `GET /api/commander/leaderboard`
+Returns top Shift Commander 3-truck squad shift scores across shards.
+
+**Response (`200`, `CommanderLeaderboardResponseSchema`)**: `{ leaderboard: CommanderLeaderboardEntry[], siteId?, updatedAt? }`.
 ---
 
 ## 2. Client-to-Site WebSocket Messages (`ClientMessageSchema`)
@@ -169,7 +197,15 @@ type ClientMessage =
   | { type: 'dispatchersCallPref'; enabled: boolean }
   | { type: 'setChassis'; chassis: ForkliftClass }
   | { type: 'setCosmetics'; cosmetics: CosmeticLoadout }
-  | { type: 'honk' };
+  | { type: 'honk' }
+  | { type: 'voteCoopPerk'; mutator: CoopMutatorId }
+  | { type: 'startCoopWave' }
+  | { type: 'joinHeatRoom'; roomCode: string }
+  | { type: 'leaveHeatRoom' }
+  | { type: 'startHeatRoom'; roomCode: string }
+  | { type: 'startCommanderRun'; trucks: [CommanderTruckSpec, CommanderTruckSpec, CommanderTruckSpec] }
+  | { type: 'commanderOrder'; vid: string; directive: AgentDirective }
+  | { type: 'submitDailyGhost'; dayKey: string; track: string };
 ```
 
 | `type` | Fields | Description |
@@ -188,12 +224,20 @@ type ClientMessage =
 | `transferSite` | `siteId: SiteId` | Requests a clean handoff to another shard (`'den-1' \| 'slc-2' \| 'phx-3' \| 'abq-4'`), releasing the current vehicle lease and persisting player stats. |
 | `layers` | `traffic: boolean` | Opt-in overlay subscription. `traffic: true` subscribes this connection to the sparse heat layer (`stats.heat`, see §3.2); `false` unsubscribes. Default is unsubscribed on every (re)connect. |
 | `a2uiAction` | `screenId: string`, `actionId: string`, `dispatch?: DispatchParams`, `managerOp?: ManagerOp` | Submits an interactive A2UI clarification screen selection. For a Dispatcher's Call card, `screenId` is the minigame `id` and `actionId` is `dc-opt-<idx>`; the server executes its own stored option and ignores `dispatch` (§3.7). |
-| `setRunMode` | `mode: 'blitz' \| 'freerange' \| 'daily'` | Switches the driver's active run mode between 3-Minute Blitz (`'blitz'`), Free Range (`'freerange'`) and the Daily Shift (`'daily'`). `isTimedRun(mode)` is true for `'blitz'` and `'daily'` (both run the personal 3-minute clock). |
+| `setRunMode` | `mode: 'blitz' \| 'freerange' \| 'daily' \| 'coop' \| 'heat' \| 'commander'` | Switches the driver's active run mode across 3-Minute Blitz (`'blitz'`), Free Range (`'freerange'`), Daily Shift (`'daily'`), Co-Op Waves (`'coop'`), Synced Blitz Heat (`'heat'`), and Shift Commander (`'commander'`). `isTimedRun(mode)` is true for `'blitz'`, `'daily'`, and `'heat'`. |
 | `acceptRelocation` | `targetSite: SiteId` | Accepts a Cross-Site Surge Relocation offer, awarding `+75` relocation bonus points and minting a carry-over ticket to `targetSite`. |
 | `dispatchersCallPref` | `enabled: boolean` | Per-connection opt-out of the Dispatcher's Call minigame (§3.7). The client sends `enabled: false` after `welcome` when the player turned it off. |
 | `setChassis` | `chassis: 'counterbalance' \| 'reach' \| 'speedster'` | Selects the player's forklift chassis class for the next/active run. |
 | `setCosmetics` | `cosmetics: CosmeticLoadout` | Equips a player's unlocked forklift cosmetic loadout (`livery`, `hat`, `beacon`, `horn`); server sanitizes against earned milestones. |
 | `honk` | *(none)* | Sounds the player forklift's equipped horn (rate-limited; broadcasts `honkAt` and a `honk` event). |
+| `voteCoopPerk` | `mutator: CoopMutatorId` | Casts or updates the driver's intermission mutator vote in Co-Op Shift Quota Waves. |
+| `startCoopWave` | *(none)* | Starts or restarts a Co-Op Shift Quota Wave run on the shard. |
+| `joinHeatRoom` | `roomCode: string` (`4..12`) | Joins an active Synced Blitz Heat lobby/room on this shard. |
+| `leaveHeatRoom` | *(none)* | Leaves the player's current Synced Blitz Heat room. |
+| `startHeatRoom` | `roomCode: string` (`4..12`) | Host command to trigger the synchronized countdown for a Synced Blitz Heat room. |
+| `startCommanderRun` | `trucks: CommanderTruckSpec[3]` | Launches a Shift Commander run with a 3-truck squad configuration (`chassis`, `strategy`, optional `focusZone`/`focusBay`). |
+| `commanderOrder` | `vid: string`, `directive: AgentDirective` | Issues a live tactical `AgentDirective` to one of the Shift Commander's owned squad vehicles. |
+| `submitDailyGhost` | `dayKey: YYYY-MM-DD`, `track: string` (`1..24000`) | Uploads a recorded Daily Shift ghost track for Daily Ghost Racing comparisons. |
 
 ---
 
@@ -204,7 +248,7 @@ All WebSocket frames sent from the site server to connected clients match the di
 ```ts
 type ServerMessage =
   | { type: 'welcome'; you: PlayerSessionInfo; snapshot: WorldSnapshot; limits?: SiteLimits; floorOrders?: FloorOrdersStatus }
-  | { type: 'delta'; t: number; vehicles: QuantisedVehicleDelta[]; orders?: OrderDelta[]; hazards?: HazardDelta[]; events: SimEvent[]; stats?: DeltaStats; hands?: Record<string, CardHand>; floorOrders?: FloorOrdersStatus; activeCrisis?: ActiveCrisis | null; bayWindows?: Record<string, BayWindow> | null }
+  | { type: 'delta'; t: number; vehicles: QuantisedVehicleDelta[]; orders?: OrderDelta[]; hazards?: HazardDelta[]; events: SimEvent[]; stats?: DeltaStats; hands?: Record<string, CardHand>; floorOrders?: FloorOrdersStatus; activeCrisis?: ActiveCrisis | null; bayWindows?: Record<string, BayWindow> | null; coopWave?: CoopWaveState | null; heatRoom?: HeatRoomState | null; commanderSquad?: CommanderSquadState | null }
   | { type: 'ack'; seq: number; t?: number; x?: number; y?: number; vx?: number; vy?: number; angle?: number; speedNow?: number; sway?: number; swayVel?: number }
   | { type: 'presence'; players: PresenceEntry[] }
   | { type: 'brainHealth'; ok: boolean; model?: string; errors1m: number; p50ms: number; budgetLeftUsd: number; armorBlocks1h?: number }
@@ -222,7 +266,7 @@ type ServerMessage =
 | `type` | Fields | Description |
 |---|---|---|
 | `welcome` | `you: { clientId, playerId?, name, vid, siteId, isBot? }`, `snapshot: WorldSnapshot`, `limits?: SiteLimits`, `floorOrders?: FloorOrdersStatus` | Sent immediately after a valid `hello`. Contains the player's assigned opaque ID (`P1`, etc.), leased vehicle ID, full v5 world snapshot, the real server/sim caps (§3.1), and the recipient's own Floor-order state (§3.2). `snapshot.cards` contains only agent hands (`ai: true`) plus the recipient's own hand. |
-| `delta` | `t: number`, `vehicles: QuantisedVehicleDelta[]`, `orders?: OrderDelta[]`, `hazards?: HazardDelta[]`, `events: SimEvent[]`, `stats?: DeltaStats`, `hands?: Record<string, CardHand>`, `floorOrders?: FloorOrdersStatus`, `activeCrisis?: ActiveCrisis \| null`, `bayWindows?: Record<string, BayWindow> \| null` | Broadcast at 10 Hz. Vehicle coordinates are quantized to `1/32` of a tile. Light deltas (9 of every 10 background ticks) carry only pose/cargo fields (plus `activeCrisis` when active or transitioning); full deltas (1 Hz) add orders, stats, hands, `activeCrisis`, site `bayWindows` (e.g. PHX-3 airlock cycles), the recipient's changed `floorOrders` and inspector detail (§3.2). |
+| `delta` | `t: number`, `vehicles: QuantisedVehicleDelta[]`, `orders?: OrderDelta[]`, `hazards?: HazardDelta[]`, `events: SimEvent[]`, `stats?: DeltaStats`, `hands?: Record<string, CardHand>`, `floorOrders?: FloorOrdersStatus`, `activeCrisis?: ActiveCrisis \| null`, `bayWindows?: Record<string, BayWindow> \| null`, `coopWave?: CoopWaveState \| null`, `heatRoom?: HeatRoomState \| null`, `commanderSquad?: CommanderSquadState \| null` | Broadcast at 10 Hz. Vehicle coordinates are quantized to `1/32` of a tile. Light deltas (9 of every 10 background ticks) carry only pose/cargo fields (plus `activeCrisis` when active or transitioning); full deltas (1 Hz) add orders, stats, hands, `activeCrisis`, site `bayWindows` (e.g. PHX-3 airlock cycles), optional Wave 2 mode envelopes (`coopWave`, `heatRoom`, `commanderSquad`, also mirrored on `WorldSnapshotDeltaSchema`), vehicle mode tags (`heatRoomCode`, `commanderId`, `isCommanderSquad`), the recipient's changed `floorOrders`, and inspector detail (§3.2). |
 | `ack` | `seq: number`, `t?: number`, `x?: number`, `y?: number`, `vx?: number`, `vy?: number`, `angle?: number`, `speedNow?: number`, `sway?: number`, `swayVel?: number` | Acknowledges the latest processed `input.seq` with the vehicle pose **after** that input's `dt` slice was applied, plus `world.t` as `t` (and `vx`/`vy` when rear-steer lateral slip is non-zero, `sway`/`swayVel` when live stack sway is non-zero). For client-timed streams, ack N therefore means "every input slice with seq <= N applied": the client rebases pose, slip, and sway on the ack and replays only newer slices with `predictOnly: true` and the same sub-step partition, so steady driving reconciles to ~0 correction (no heading wobble or phantom client topples). Legacy clients without `dt` also get a post-tick ack. |
 | `presence` | `players: Array<{ clientId?: string; playerId?: string; name: string; vid: string \| null; points?: number; score?: number; role?: 'driver' \| 'spectator'; isBot?: boolean }>` | Broadcast when players join, leave, rename, change vehicle leases, or when any active driver's current shift points (`sPts`) change. |
 | `brainHealth` | `ok: boolean`, `model?: string`, `errors1m: number`, `p50ms: number`, `budgetLeftUsd: number`, `armorBlocks1h?: number` | Periodic telemetry update for the HUD brain-health pill showing Gemini decision health, p50 latency, remaining daily budget (`$10/day` cap), and recent armor blocks. |
@@ -417,8 +461,8 @@ Shared by the sim, site, lobby and client so every shard agrees on the day's Dai
 
 | Export | Description |
 |---|---|
-| `RUN_MODES` / `RunModeSchema` | `'blitz' \| 'freerange' \| 'daily'`. |
-| `isTimedRun(mode)` | `true` for `'blitz'` and `'daily'`. Use it wherever behaviour depends on the personal run clock. |
+| `RUN_MODES` / `RunModeSchema` | `'blitz' \| 'freerange' \| 'daily' \| 'coop' \| 'heat' \| 'commander'`. |
+| `isTimedRun(mode)` | `true` for `'blitz'`, `'daily'`, and `'heat'`. Use it wherever behaviour depends on the personal run clock. |
 | `DAILY_EPOCH_DAY` | Day key of Daily #1 (`'2026-11-12'`, the launch day). |
 | `dailyNumber(dayKey)` | 1-based Daily number (≤ 0 before the epoch). |
 | `dailySeed(dayKey)` | FNV-1a of `'ff-daily:' + dayKey`; throws on a malformed key. |
