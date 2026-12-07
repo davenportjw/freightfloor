@@ -4,6 +4,7 @@
  * (`setRunMode`; the Daily shows the day's shared modifier) and "Start run · keep N ↵" (`keepCards`). Esc minimises the sheet
  * (`ui.dealMinimizedKey`) — the contracts card then shows "offer waiting".
  */
+import type { ForkliftClass } from '@warehouse/protocol';
 import type { Card } from '@warehouse/sim';
 import { canKeep, cardKind, initialOfferSel, keepIds, offerKey, perkText, togglePickSel } from './cards.js';
 import type { UiCtx, UiModule } from './context.js';
@@ -11,6 +12,34 @@ import { el, kbd, KeyedView } from './dom.js';
 import { ALERT_MS } from './notify.js';
 import { dailyBest, dailyBoardKey, dailyLeaderText, dailyOf, dailyResetText } from './daily.js';
 import { browserStorage } from '../changelog.js';
+
+export interface ChassisOptionView {
+  id: ForkliftClass;
+  label: string;
+  traits: string;
+  tip: string;
+}
+
+export const CHASSIS_OPTIONS: readonly ChassisOptionView[] = [
+  {
+    id: 'counterbalance',
+    label: 'Counterbalance',
+    traits: 'Balanced · 2 stack',
+    tip: 'Balanced speed and handling, 2-pallet forks, and scrape shield.',
+  },
+  {
+    id: 'reach',
+    label: 'Reach',
+    traits: 'Agile · Wide lift',
+    tip: 'Tight turning (+22%), 2-pallet forks, and +35% rack-lift sweet spot.',
+  },
+  {
+    id: 'speedster',
+    label: 'Speedster',
+    traits: 'Fast · 1 stack',
+    tip: '+15% top speed and +30% faster charging, 1-pallet solo sniper.',
+  },
+];
 
 /**
  * Why the last pick action was refused. Shown inline in the sheet foot (the HUD alert line sits
@@ -85,9 +114,21 @@ export function mountContractPick(root: HTMLElement, ctx: UiCtx): UiModule {
       const sel = store.ui.offerSel;
       const ids = keepIds(o.offer, sel);
       const mode = store.ui.runMode;
+      const chassis: ForkliftClass =
+        typeof store.chassis === 'function' ? store.chassis() : (store.ui.chassis ?? 'counterbalance');
       if (pickNote && Date.now() >= pickNote.until) pickNote = null;
       const note = pickNote?.text ?? null;
-      view.render(JSON.stringify([o.key, [...sel].sort(), mode, o.pick, note, mode === 'daily' ? dailyBoardKey(store.dailyBoard) : '']), () => {
+      view.render(
+        JSON.stringify([
+          o.key,
+          [...sel].sort(),
+          mode,
+          chassis,
+          o.pick,
+          note,
+          mode === 'daily' ? dailyBoardKey(store.dailyBoard) : '',
+        ]),
+        () => {
         const cards = o.offer.map((c, i) => {
           const on = sel.has(c.id);
           const perk = perkText(c);
@@ -143,11 +184,49 @@ export function mountContractPick(root: HTMLElement, ctx: UiCtx): UiModule {
           [`Start run · keep ${ids.length} `, kbd('↵')],
         );
         (go as HTMLButtonElement).disabled = !can;
+        const chassisChips = el(
+          'div',
+          {
+            class: 'chassis-bar',
+            attrs: { role: 'group', 'aria-label': 'Forklift class', 'data-role': 'chassis-selector' },
+          },
+          [
+            el('span', { class: 'chassis-bar__label', text: 'Forklift' }),
+            el(
+              'div',
+              { class: 'chassis-chips' },
+              CHASSIS_OPTIONS.map((opt) => {
+                const active = chassis === opt.id;
+                return el(
+                  'button',
+                  {
+                    class: `chassis-chip${active ? ' on' : ''}`,
+                    title: opt.tip,
+                    attrs: {
+                      type: 'button',
+                      'data-chassis': opt.id,
+                      'aria-pressed': String(active),
+                    },
+                    onClick: () => {
+                      if (typeof actions.setChassis === 'function') actions.setChassis(opt.id);
+                      else store.setChassis(opt.id);
+                    },
+                  },
+                  [
+                    el('span', { class: 'chassis-chip__name', text: opt.label }),
+                    el('span', { class: 'chassis-chip__meta', text: opt.traits }),
+                  ],
+                );
+              }),
+            ),
+          ],
+        );
         return [
           el('div', { class: 'sheet-head' }, [
             el('h2', { text: o.pick != null ? `Pick ${o.pick} of ${o.offer.length}` : 'Pick your contracts' }),
             el('span', { class: 'muted', text: 'Esc to decide later' }),
           ]),
+          chassisChips,
           dailyNote,
           el('div', { class: 'pcards' }, cards),
           el('div', { class: 'sheet-foot' }, [

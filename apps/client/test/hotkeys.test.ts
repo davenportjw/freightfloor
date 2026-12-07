@@ -124,5 +124,14 @@ describe('hotkeys: docs/gameplay.md ⇄ HOTKEYS ⇄ resolveHotkey', () => {
     expect(resolveHotkey(eventFor('Enter'), PICK_CTX)).toBe('pick:keep');
     expect(resolveHotkey(eventFor('B'), LIVE_CTX)).toBeNull();
     expect(resolveHotkey(eventFor('B'), FLOOR_CTX)).toBe('board');
+    expect(resolveHotkey(eventFor('K'), LIVE_CTX)).toBe('chaseView');
+    expect(resolveHotkey(eventFor('P'), LIVE_CTX)).toBe('cabView');
+    expect(resolveHotkey(eventFor('X'), LIVE_CTX)).toBe('honk');
+    expect(resolveHotkey(eventFor('X'), FLOOR_CTX)).toBeNull();
+    expect(resolveHotkey(eventFor('U'), LIVE_CTX)).toBe('wardrobe');
+    expect(resolveHotkey(eventFor('U'), FLOOR_CTX)).toBe('wardrobe');
+    expect(resolveHotkey(eventFor('U'), { ...LIVE_CTX, wardrobeOpen: true })).toBe('wardrobe');
+    expect(resolveHotkey(eventFor('Esc'), { ...LIVE_CTX, wardrobeOpen: true })).toBe('closeWardrobe');
+    expect(resolveHotkey(eventFor('H'), LIVE_CTX)).toBe('drawer');
   });
 });

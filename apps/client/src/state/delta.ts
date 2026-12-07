@@ -7,8 +7,12 @@
  */
 import {
   dequantiseCoord,
+  FORKLIFT_CLASSES,
   isTimedRun,
+  type ActiveCrisis,
+  type ForkliftClass,
   type HeatLayer,
+  type OrderDelta,
   type QuantisedVehicleDelta,
   type ValueSample,
   type VehicleDecision,
@@ -17,6 +21,7 @@ import {
   defaultTacticsFor,
   type Archetype,
   type CardHand,
+  type Order,
   type Point,
   type SimEvent,
   type Vehicle,
@@ -239,7 +244,32 @@ export function makeClientVehicle(d: QuantisedVehicleDelta): Vehicle {
     speedyTrips: d.speedyTrips,
     ...(d.dailyKey !== undefined ? { dailyKey: d.dailyKey } : {}),
     ...(d.runTape !== undefined ? { runTape: d.runTape } : {}),
+    ...(d.chassis && (FORKLIFT_CLASSES as readonly string[]).includes(d.chassis) ? { chassis: d.chassis } : {}),
+    ...(d.cosmetics && typeof d.cosmetics === 'object' ? { cosmetics: { ...d.cosmetics } } : {}),
+    ...(typeof d.sway === 'number' ? { sway: d.sway } : {}),
+    ...(typeof d.swayWarn === 'number' ? { swayWarn: d.swayWarn } : {}),
+    ...(typeof d.nearMissStreak === 'number' ? { nearMissStreak: d.nearMissStreak } : {}),
+    ...(d.buzzerGraceUntil !== undefined ? { buzzerGraceUntil: d.buzzerGraceUntil } : {}),
+    ...(typeof d.honkAt === 'number' ? { honkAt: d.honkAt } : {}),
   };
+}
+
+/** Merge incoming wire orders into `w.orders`, preserving Wave 1 `trait` and `freshness`. */
+export function applyOrdersDelta(w: World, incoming: readonly OrderDelta[]): void {
+  w.orders = incoming.map((o) => {
+    const next = { ...o } as unknown as Order;
+    if (o.trait !== undefined) next.trait = o.trait;
+    if (typeof o.freshness === 'number') next.freshness = o.freshness;
+    return next;
+  });
+}
+
+/** Merge incoming `activeCrisis` (`null` clears; `undefined` leaves current value unchanged). */
+export function applyActiveCrisisDelta(w: World, activeCrisis: ActiveCrisis | null | undefined): void {
+  if (activeCrisis === undefined) return;
+  w.activeCrisis = activeCrisis
+    ? { ...activeCrisis, targetBays: [...activeCrisis.targetBays] }
+    : null;
 }
 
 /**
@@ -346,14 +376,18 @@ export function applyQuantisedDelta(
     if (typeof d.streak === 'number') v.streak = d.streak;
     if (typeof d.bestStreak === 'number') v.bestStreak = d.bestStreak;
     if (typeof d.runFinished === 'boolean') {
+      const effectiveEnd =
+        v.buzzerGraceUntil != null && v.runEndsAt != null
+          ? Math.max(v.runEndsAt, v.buzzerGraceUntil)
+          : v.runEndsAt;
       if (
         !(
           v.id === myVid &&
           isTimedRun(v.runMode) &&
           v.runFinished &&
           !d.runFinished &&
-          v.runEndsAt != null &&
-          w.t >= v.runEndsAt
+          effectiveEnd != null &&
+          w.t >= effectiveEnd
         )
       ) {
         v.runFinished = d.runFinished;
@@ -363,6 +397,23 @@ export function applyQuantisedDelta(
     if (typeof d.comboBest === 'number') v.comboBest = d.comboBest;
     if (typeof d.fareTrips === 'number') v.fareTrips = d.fareTrips;
     if (typeof d.speedyTrips === 'number') v.speedyTrips = d.speedyTrips;
+    if (d.chassis !== undefined && (FORKLIFT_CLASSES as readonly string[]).includes(d.chassis)) {
+      v.chassis = d.chassis as ForkliftClass;
+    }
+    if (d.cosmetics !== undefined && d.cosmetics && typeof d.cosmetics === 'object') {
+      v.cosmetics = { ...d.cosmetics };
+    }
+    // Server omits zero sway / swayWarn on human/full deltas to save bandwidth; reset when omitted there.
+    const hasHumanOrFullTelemetry = typeof d.battery === 'number' || Array.isArray(d.cargo);
+    if (typeof d.sway === 'number') v.sway = d.sway;
+    else if (hasHumanOrFullTelemetry) v.sway = 0;
+    if (typeof d.swayWarn === 'number') v.swayWarn = d.swayWarn;
+    else if (hasHumanOrFullTelemetry) v.swayWarn = 0;
+    if (typeof d.nearMissStreak === 'number') v.nearMissStreak = d.nearMissStreak;
+    else if (Array.isArray(d.cargo)) v.nearMissStreak = 0;
+    if (d.buzzerGraceUntil !== undefined) v.buzzerGraceUntil = d.buzzerGraceUntil;
+    else if (v.buzzerGraceUntil != null && w.t >= v.buzzerGraceUntil) v.buzzerGraceUntil = null;
+    if (typeof d.honkAt === 'number') v.honkAt = d.honkAt;
     if (typeof d.extra === 'boolean') v.extra = d.extra;
     if (d.tactics && typeof d.tactics === 'object') v.tactics = { ...v.tactics, ...d.tactics };
     if (Array.isArray(d.path)) v.path = unflattenPath(d.path);

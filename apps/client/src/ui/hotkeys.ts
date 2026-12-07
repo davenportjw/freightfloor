@@ -18,6 +18,7 @@ export type HotkeyAction =
   | 'closeAgentDesigner'
   | 'closeHelp'
   | 'closeLeaderboardModal'
+  | 'closeWardrobe'
   | 'closeDispatchersCall'
   | 'closeA2ui'
   | 'closeOverlay'
@@ -28,13 +29,16 @@ export type HotkeyAction =
   | 'agentDesigner'
   | 'drawer'
   | 'leaderboardModal'
+  | 'wardrobe'
   | 'board'
   | 'menu'
   | 'standings'
   | 'chat'
   | 'hudMinimal'
   | 'driveCamera'
+  | 'chaseView'
   | 'cabView'
+  | 'honk'
   | 'drive'
   | 'pick:1'
   | 'pick:2'
@@ -63,7 +67,9 @@ export const HOTKEYS: ReadonlyArray<{ key: string; action: string }> = [
   { key: 'M', action: 'Open / close the ☰ menu' },
   { key: 'V', action: 'HUD Full / Minimal (minimal hides hints and the contracts card)' },
   { key: 'R', action: 'Drive camera: Fixed floor vs Forklift up (rotate floor while driving)' },
+  { key: 'K', action: 'Chase Cam on / off: 3rd-person follow camera behind your forklift (while driving)' },
   { key: 'P', action: 'Cab View on / off: first-person from the forklift seat (while driving; turns Lift Mode on)' },
+  { key: 'X', action: 'Honk your equipped forklift horn (only while driving)' },
   { key: '1 2 3', action: 'Contract pick sheet: toggle card 1 / 2 / 3' },
   { key: '1 2 3 4', action: 'Floor view: Floor orders — 1 Rush · 2 ★ P0 · 3 🚧 Cones · 4 📦 Dispatch' },
   { key: 'B', action: 'Floor view: open / close Team Standings' },
@@ -71,6 +77,7 @@ export const HOTKEYS: ReadonlyArray<{ key: string; action: string }> = [
   { key: 'T', action: 'Take the wheel of the selected vehicle' },
   { key: 'H', action: 'Open / close the day history drawer' },
   { key: 'L', action: 'Open / close the full Leaderboard & Silly Awards modal' },
+  { key: 'U', action: 'Open / close the Mastery Wardrobe modal (liveries, hats, beacons, horns)' },
   { key: 'Esc', action: 'Close things only: the open sheet / menu / modal, finish cone placing, hand back an AI vehicle, deselect, or close the drawer' },
   { key: '?', action: 'Open How to play (Esc closes it)' },
 ];
@@ -93,6 +100,7 @@ export interface HotkeyContext {
   helpOpen: boolean;
   agentDesignerOpen?: boolean;
   leaderboardModalOpen?: boolean;
+  wardrobeOpen?: boolean;
   drawerOpen: boolean;
   coneMode: boolean;
   selectedVid: string | null;
@@ -120,6 +128,7 @@ export function hotkeyLayer(ctx: HotkeyContext): TopLayer {
     overlay: ctx.overlay ?? null,
     agentDesignerOpen: ctx.agentDesignerOpen,
     leaderboardModalOpen: ctx.leaderboardModalOpen,
+    wardrobeOpen: ctx.wardrobeOpen,
     dispatchersCallOpen: ctx.dispatchersCallOpen,
     a2uiOpen: ctx.a2uiOpen,
   });
@@ -160,6 +169,8 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
         return 'closeAgentDesigner';
       case 'leaderboard':
         return 'closeLeaderboardModal';
+      case 'wardrobe':
+        return 'closeWardrobe';
       case 'dispatchersCall':
         return 'closeDispatchersCall';
       case 'a2ui':
@@ -188,6 +199,8 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return ev.code === 'KeyG' ? 'agentDesigner' : null;
     case 'leaderboard':
       return ev.code === 'KeyL' ? 'leaderboardModal' : null;
+    case 'wardrobe':
+      return ev.code === 'KeyU' ? 'wardrobe' : null;
     case 'dispatchersCall':
     case 'a2ui':
       return null;
@@ -208,8 +221,12 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return 'hudMinimal';
     case 'KeyR':
       return 'driveCamera';
+    case 'KeyK':
+      return 'chaseView';
     case 'KeyP':
       return 'cabView';
+    case 'KeyX':
+      return ctx.driving && !overlay ? 'honk' : null;
     case 'KeyC':
       return ctx.driving && !overlay ? 'toggleCopilot' : null;
     case 'KeyG':
@@ -218,6 +235,8 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return ctx.selectedVid && !ctx.canHandBack ? 'takeWheel' : null;
     case 'KeyL':
       return 'leaderboardModal';
+    case 'KeyU':
+      return 'wardrobe';
     case 'KeyH':
       return 'drawer';
     case 'KeyB':

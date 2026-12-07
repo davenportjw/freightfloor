@@ -4,18 +4,23 @@
  * All reads fail gracefully when storage or `window.location` is unavailable
  * (Node unit tests, private browsing, sandboxed iframes).
  */
+import { FORKLIFT_CLASSES, type ForkliftClass } from '@warehouse/protocol';
 import type { DriveCameraMode } from '../render/iso.js';
-import type { GfxOverride } from '../ui/types.js';
+import type { CameraViewMode, GfxOverride } from '../ui/types.js';
 
 export const HUD_MINIMAL_KEY = 'warehouse.hud.minimal';
 export const RACK_LIFT_KEY = 'warehouse.feature.rackLift';
 export const DRIVE_CAMERA_KEY = 'warehouse.camera.driveMode';
 export const CAB_VIEW_KEY = 'warehouse.camera.cabView';
+export const CAMERA_VIEW_KEY = 'warehouse.camera.viewMode';
+export const CHASSIS_KEY = 'warehouse.chassis';
 
 /** Subtle architectural shift lighting (default ON). */
 export const SHIFT_LIGHTING_KEY = 'warehouse.gfx.shiftLighting';
 /** Client-side particles & cargo stack lean (default ON). */
 export const VISUAL_FX_KEY = 'warehouse.gfx.fx';
+/** Bloom & Post-FX pipeline toggle (default ON). */
+export const POST_FX_KEY = 'warehouse.gfx.postFx';
 /** Procedural Web Audio soundscape toggle (default OFF — muted by default). */
 export const SOUND_ENABLED_KEY = 'warehouse.audio.enabled';
 /** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
@@ -129,30 +134,92 @@ export function saveRackLiftPref(on: boolean): void {
 
 /** Cab View preference: `?view=cab|iso` (also `?cab=1|0`) beats localStorage; default off. */
 export function readCabViewPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  return readCameraViewMode(storage) === 'cab';
+}
+
+export function saveCabViewPref(on: boolean): void {
+  saveCameraViewMode(on ? 'cab' : 'iso');
+}
+
+/** 3-mode camera view preference: `?view=iso|chase|cab` (or `?cab=1` / `?chase=1`) beats localStorage; default `'iso'`. */
+export function readCameraViewMode(storage?: Pick<Storage, 'getItem'> | null): CameraViewMode {
   try {
     if (typeof window !== 'undefined' && window.location?.search) {
       const params = new URLSearchParams(window.location.search);
       const view = (params.get('view') ?? '').toLowerCase();
-      if (view === 'cab' || view === 'fpv' || view === 'first-person') return true;
-      if (view === 'iso') return false;
-      const q = params.get('cab');
-      if (q === '1' || q === 'true') return true;
-      if (q === '0' || q === 'false') return false;
+      if (view === 'cab' || view === 'fpv' || view === 'first-person') return 'cab';
+      if (view === 'chase' || view === 'follow' || view === '3p') return 'chase';
+      if (view === 'iso') return 'iso';
+      const cab = params.get('cab');
+      if (cab === '1' || cab === 'true') return 'cab';
+      if (cab === '0' || cab === 'false') return 'iso';
+      const chase = params.get('chase');
+      if (chase === '1' || chase === 'true') return 'chase';
+      if (chase === '0' || chase === 'false') return 'iso';
     }
   } catch {
     /* ignore URL parsing errors */
   }
   try {
     const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
-    return s?.getItem(CAB_VIEW_KEY) === '1';
+    if (s) {
+      const v = s.getItem(CAMERA_VIEW_KEY);
+      if (v === 'iso' || v === 'chase' || v === 'cab') return v;
+      if (s.getItem(CAB_VIEW_KEY) === '1') return 'cab';
+    }
   } catch {
-    return false;
+    /* storage unavailable */
+  }
+  return 'iso';
+}
+
+export function saveCameraViewMode(mode: CameraViewMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CAMERA_VIEW_KEY, mode);
+      localStorage.setItem(CAB_VIEW_KEY, mode === 'cab' ? '1' : '0');
+    }
+  } catch {
+    /* storage unavailable */
   }
 }
 
-export function saveCabViewPref(on: boolean): void {
+/** Forklift chassis class preference (`counterbalance` | `reach` | `speedster`), default `'counterbalance'`. */
+export function readChassisPref(storage?: Pick<Storage, 'getItem'> | null): ForkliftClass {
   try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(CAB_VIEW_KEY, on ? '1' : '0');
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const v = s?.getItem(CHASSIS_KEY);
+    if (v && (FORKLIFT_CLASSES as readonly string[]).includes(v)) return v as ForkliftClass;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'counterbalance';
+}
+
+export function saveChassisPref(chassis: ForkliftClass): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(CHASSIS_KEY, chassis);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Bloom & Post-FX preference (default true). */
+export function readPostFxPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    const v = s?.getItem(POST_FX_KEY);
+    if (v === '0' || v === 'false') return false;
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* storage unavailable */
+  }
+  return true;
+}
+
+export function savePostFxPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(POST_FX_KEY, on ? '1' : '0');
   } catch {
     /* storage unavailable */
   }

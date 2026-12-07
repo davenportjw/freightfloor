@@ -8,13 +8,14 @@ import type {
   ClientMessage,
   JoinResponse,
   NetworkResponse,
+  ProfileCosmeticsResponse,
   QueueStatus,
   RunMode,
   ServerMessage,
   SiteId,
   DailyBoardResponse,
 } from '@warehouse/protocol';
-import { DailyBoardResponseSchema } from '@warehouse/protocol';
+import { DailyBoardResponseSchema, ProfileCosmeticsResponseSchema } from '@warehouse/protocol';
 import { lobbyErrorMessage } from './resumeCode.js';
 
 export const RECONNECT_BASE_MS = 500;
@@ -574,6 +575,26 @@ export async function fetchDaily(publicId?: string | null): Promise<DailyFetch> 
     if (!res.ok) return { ok: false, error: `/api/daily ${await readError(res)}` };
     const parsed = DailyBoardResponseSchema.safeParse(await res.json());
     if (!parsed.success) return { ok: false, error: '/api/daily returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type ProfileCosmeticsFetch =
+  | { ok: true; data: ProfileCosmeticsResponse }
+  | { ok: false; error: string };
+
+/** `GET /api/profile/cosmetics?clientId=...`: real mastery stats, unlocked items, and equipped loadout. */
+export async function fetchProfileCosmetics(clientId: string): Promise<ProfileCosmeticsFetch> {
+  if (!clientId || !clientId.trim()) {
+    return { ok: false, error: 'Missing player identity for cosmetics profile.' };
+  }
+  try {
+    const res = await fetch(`/api/profile/cosmetics?clientId=${encodeURIComponent(clientId)}`);
+    if (!res.ok) return { ok: false, error: `/api/profile/cosmetics ${await readError(res)}` };
+    const parsed = ProfileCosmeticsResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/profile/cosmetics returned an unexpected payload' };
     return { ok: true, data: parsed.data };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

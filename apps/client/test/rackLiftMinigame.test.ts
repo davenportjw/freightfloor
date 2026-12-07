@@ -39,10 +39,15 @@ describe('RackLiftController & Rack Lift Minigame feature flag', () => {
     });
   });
 
-  it('1. defaults the feature flag to OFF (store.isRackLiftEnabled() === false)', () => {
+  it('1. defaults the feature flag to ON (store.isRackLiftEnabled() === true) unless explicitly disabled', () => {
     const store = new ClientStore();
     expect(readRackLiftOverride(memStorage)).toBeNull();
-    expect(store.isRackLiftEnabled()).toBe(false);
+    expect(store.isRackLiftEnabled()).toBe(true);
+
+    memStorage.setItem(RACK_LIFT_KEY, '0');
+    const storeOff = new ClientStore();
+    expect(readRackLiftOverride(memStorage)).toBe(false);
+    expect(storeOff.isRackLiftEnabled()).toBe(false);
   });
 
   it('2. store.setRackLiftMinigame(true) enables the minigame and persists to localStorage', () => {
@@ -288,30 +293,26 @@ describe('RackLiftController & Rack Lift Minigame feature flag', () => {
 
       const helpMod = mountHelp(overlay as unknown as HTMLElement, ctx, {});
 
-      // Default OFF
+      // Default ON
       const steps = overlay.queryAll((e) => e.className === 'intro-step__body');
-      expect(steps[1]?.textContent).toBe('Pull up to a glowing pallet and press E.');
+      expect(steps[1]?.textContent).toBe(
+        'Pull up to a glowing pallet and tap E to grab it. At racks, hold E to raise forks (L1–L3) and release in the sweet spot for a bonus.',
+      );
       const chips = overlay.queryAll((e) => e.className === 'intro-chip');
       const liftChip = chips.find((c) => c.textContent.includes('perfect lift'))!;
       expect(liftChip).toBeDefined();
-      expect(liftChip.hidden).toBe(true);
-      expect(liftChip.style.display).toBe('none');
+      expect(liftChip.hidden).toBe(false);
+      expect(liftChip.style.display).toBe('');
       const rows = overlay.queryAll((e) => e.tagName === 'TR');
       const eRow = rows.find((r) => r.children[0]?.textContent === 'E')!;
-      expect(eRow.children[1]?.textContent).toBe('Pick up pallet, drop at bay, or start charging');
+      expect(eRow.children[1]?.textContent).toBe(
+        'Tap to pick / drop / charge · Hold at a rack to lift for a bonus (L1–L3)',
+      );
 
       const toggleBtn = overlay.queryAll((e) => e.getAttribute('data-role') === 'lift-mode-toggle')[0]!;
       const explainer = overlay.queryAll((e) => e.getAttribute('data-role') === 'lift-mode-explainer')[0]!;
       expect(toggleBtn).toBeDefined();
       expect(explainer).toBeDefined();
-      expect(toggleBtn.textContent).toBe('Lift Mode: OFF');
-      expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
-      expect(explainer.hidden).toBe(true);
-      expect(explainer.style.display).toBe('none');
-
-      // Clicking the intro page Lift Mode toggle button enables the feature flag and shows the explanation
-      toggleBtn.click();
-      expect(store.isRackLiftEnabled()).toBe(true);
       expect(toggleBtn.textContent).toBe('Lift Mode: ON');
       expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
       expect(explainer.hidden).toBe(false);
@@ -323,18 +324,10 @@ describe('RackLiftController & Rack Lift Minigame feature flag', () => {
       expect(explainer.textContent).toContain('Perfect Lift');
       expect(explainer.textContent).toContain('Clean Lift');
       expect(explainer.textContent).toContain('Rack Scrape');
-      expect(steps[1]?.textContent).toBe(
-        'Pull up to a glowing pallet and tap E to grab it. At racks, hold E to raise forks (L1–L3) and release in the sweet spot for a bonus.',
-      );
-      expect(liftChip.hidden).toBe(false);
-      expect(liftChip.style.display).toBe('');
-      expect(eRow.children[1]?.textContent).toBe(
-        'Tap to pick / drop / charge · Hold at a rack to lift for a bonus (L1–L3)',
-      );
 
-      // Disable again -> reverts cleanly and hides the explanation
-      store.setRackLiftMinigame(false);
-      helpMod.update();
+      // Clicking the intro page Lift Mode toggle button disables the feature flag and hides the explanation
+      toggleBtn.click();
+      expect(store.isRackLiftEnabled()).toBe(false);
       expect(toggleBtn.textContent).toBe('Lift Mode: OFF');
       expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
       expect(explainer.hidden).toBe(true);
@@ -343,6 +336,22 @@ describe('RackLiftController & Rack Lift Minigame feature flag', () => {
       expect(liftChip.hidden).toBe(true);
       expect(liftChip.style.display).toBe('none');
       expect(eRow.children[1]?.textContent).toBe('Pick up pallet, drop at bay, or start charging');
+
+      // Re-enable -> restores Lift Mode copy and shows the explanation
+      store.setRackLiftMinigame(true);
+      helpMod.update();
+      expect(toggleBtn.textContent).toBe('Lift Mode: ON');
+      expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(explainer.hidden).toBe(false);
+      expect(explainer.style.display).toBe('');
+      expect(steps[1]?.textContent).toBe(
+        'Pull up to a glowing pallet and tap E to grab it. At racks, hold E to raise forks (L1–L3) and release in the sweet spot for a bonus.',
+      );
+      expect(liftChip.hidden).toBe(false);
+      expect(liftChip.style.display).toBe('');
+      expect(eRow.children[1]?.textContent).toBe(
+        'Tap to pick / drop / charge · Hold at a rack to lift for a bonus (L1–L3)',
+      );
 
       // Camera card buttons follow the Lift Mode pattern: one click flips the store and the label.
       const camBtn = overlay.queryAll((e) => e.getAttribute('data-role') === 'drive-camera-mode-toggle')[0]!;

@@ -1,8 +1,9 @@
 /**
- * Opt-in 3D Vertical Rack Lift Minigame (tap E = standard grab; hold E = graded lift).
+ * 3D Vertical Rack Lift Minigame (tap E = standard grab; hold E = graded lift).
  *
- * - Default OFF (`store.isRackLiftEnabled() === false`); when disabled, `onInteractDown`
- *   immediately sends `{ type: 'interact' }` with no `forkHeight`, preserving 100% existing behavior.
+ * - Default ON (`store.isRackLiftEnabled() === true` unless explicitly turned off via Settings or
+ *   `?rackLift=0`); when disabled, `onInteractDown` immediately sends `{ type: 'interact' }` with
+ *   no `forkHeight`, preserving 100% 1-tap behavior.
  * - When enabled and in reach of a rack slot (`requiresRackLift(order, action)`):
  *   - Holding `E` (`onInteractDown`) smoothly raises the 3D forklift mast & fork carriage from
  *     `0.08` up to `0.98` (oscillating between `0.06` and `0.98` if held past top).

@@ -102,6 +102,8 @@ export interface RunEndSummary {
   deliveries: number;
   incidents: number;
   nearMisses: number;
+  /** Consecutive near-miss surge streak reached during this run. */
+  nearMissStreak?: number;
   rank: number;
   totalVehicles: number;
   humanRank?: number;
@@ -242,6 +244,7 @@ export function selectActiveOverlay(state: {
   helpOpen: boolean;
   agentDesignerOpen: boolean;
   leaderboardModalOpen: boolean;
+  wardrobeOpen?: boolean;
 }): ActiveOverlay {
   return activeOverlay({
     mode: state.mode,
@@ -249,7 +252,7 @@ export function selectActiveOverlay(state: {
     hand: state.welcomed ? state.hand : null,
     dealMinimizedKey: state.dealMinimizedKey,
     overlay: state.overlay,
-    modalOpen: state.helpOpen || state.agentDesignerOpen || state.leaderboardModalOpen,
+    modalOpen: state.helpOpen || state.agentDesignerOpen || state.leaderboardModalOpen || Boolean(state.wardrobeOpen),
   });
 }
 
@@ -263,6 +266,7 @@ export function selectTopLayer(
     overlay: ActiveOverlay;
     agentDesignerOpen: boolean;
     leaderboardModalOpen: boolean;
+    wardrobeOpen?: boolean;
     dispatchersCall: DispatchersCallCard | null;
     activeA2uiOpen: boolean;
   },
@@ -273,6 +277,7 @@ export function selectTopLayer(
     overlay: state.overlay,
     agentDesignerOpen: state.agentDesignerOpen,
     leaderboardModalOpen: state.leaderboardModalOpen,
+    wardrobeOpen: state.wardrobeOpen,
     dispatchersCallOpen: selectDispatchersCallVisible(state.dispatchersCall, now),
     a2uiOpen: state.activeA2uiOpen,
   });

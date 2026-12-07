@@ -6,10 +6,13 @@
  * Boost has no meter of its own in the sim — it drains the battery — so the boost track shows
  * whether boost is engaged (held) and is disabled on a flat battery.
  */
+import type { CameraViewMode } from './types.js';
 import type { UiCtx, UiModule } from './context.js';
 import { el, kbd, setText } from './dom.js';
 import { LOW_BATTERY_PCT } from './objective.js';
 import { showBatteryMeter } from './runOne.js';
+
+export type SwayTone = 'ok' | 'warn' | 'bad';
 
 export interface DashView {
   battery: number;
@@ -20,6 +23,14 @@ export interface DashView {
   boostDisabled: boolean;
   cargoRisk: boolean;
   autopilot: boolean;
+  /** Shown only when carrying >= 2 pallets or any fragile pallet. */
+  showSway: boolean;
+  hasFragile: boolean;
+  /** Normalized lateral stack sway (-1..1). */
+  sway: number;
+  /** Normalized tip warning (0..1). */
+  swayWarn: number;
+  swayTone: SwayTone;
 }
 
 export function dashView(me: {
@@ -27,21 +38,46 @@ export function dashView(me: {
   humanCharging?: boolean;
   autopilot?: boolean;
   input?: { boost?: boolean };
-  cargo?: readonly unknown[] | null;
+  cargo?: ReadonlyArray<{ trait?: string } | unknown> | null;
+  sway?: number;
+  swayWarn?: number;
 }): DashView {
   const rawBat = Math.max(0, Math.min(100, me.battery));
   const battery = rawBat <= 0 ? 0 : rawBat < 100 ? Math.max(1, Math.floor(rawBat)) : 100;
   const boosting = Boolean(me.input?.boost) && battery > 0;
+  const cargo = me.cargo ?? [];
+  const hasFragile = cargo.some(
+    (item) => typeof item === 'object' && item !== null && (item as { trait?: unknown }).trait === 'fragile',
+  );
+  const showSway = cargo.length >= 2 || hasFragile;
+  const sway =
+    typeof me.sway === 'number' && Number.isFinite(me.sway) ? Math.max(-1, Math.min(1, me.sway)) : 0;
+  const swayWarn =
+    typeof me.swayWarn === 'number' && Number.isFinite(me.swayWarn)
+      ? Math.max(0, Math.min(1, me.swayWarn))
+      : Math.min(1, Math.abs(sway));
+  const swayTone: SwayTone = swayWarn >= 0.78 ? 'bad' : swayWarn >= 0.48 ? 'warn' : 'ok';
   return {
     battery,
     showBattery: showBatteryMeter({ battery, humanCharging: me.humanCharging, boosting }),
     low: battery < LOW_BATTERY_PCT,
     boosting,
     boostDisabled: battery <= 0,
-    cargoRisk: boosting && (me.cargo?.length ?? 0) > 0,
+    cargoRisk: boosting && cargo.length > 0,
     autopilot: Boolean(me.autopilot),
+    showSway,
+    hasFragile,
+    sway,
+    swayWarn,
+    swayTone,
   };
 }
+
+const VIEW_MODE_LABEL: Record<CameraViewMode, string> = {
+  iso: 'Iso',
+  chase: 'Chase',
+  cab: 'Cab',
+};
 
 export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
   const { actions } = ctx;
@@ -52,6 +88,19 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
     el('span', { class: 'track' }, [batFill]),
     batVal,
   ]);
+
+  const swayLabel = el('span', { class: 'sub', text: 'Balance' });
+  const swayPin = el('i', { class: 'sway-pin' });
+  const swayMeter = el(
+    'div',
+    {
+      class: 'meter sway',
+      title: 'Load balance — ease off boost on hard turns to keep tall or fragile stacks steady',
+      attrs: { 'data-role': 'sway-meter', role: 'meter', 'aria-label': 'Load balance' },
+    },
+    [swayLabel, el('span', { class: 'track sway-track' }, [swayPin])],
+  );
+  swayMeter.hidden = true;
 
   // Driving controls legend (left of Boost) so the core keys are visible right where you drive.
   const legend = (keys: string[], label: string, title: string) =>
@@ -92,6 +141,25 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
     },
     [copilotKey, copilotLabel],
   );
+  const viewLabel = el('span', { text: 'Iso' });
+  const viewKey = kbd('K');
+  const viewBtn = el(
+    'button',
+    {
+      class: 'hint-key',
+      title: 'Camera view: Iso · Chase (K) · Cab (P) — click to cycle',
+      attrs: {
+        type: 'button',
+        'data-role': 'camera-view-toggle',
+        'data-act': 'cycle-camera-view',
+      },
+      onClick: () => {
+        if (typeof actions.cycleCameraView === 'function') actions.cycleCameraView();
+        else if (typeof ctx.store.cycleCameraViewMode === 'function') ctx.store.cycleCameraViewMode();
+      },
+    },
+    [viewKey, viewLabel],
+  );
   const cameraLabel = el('span', { text: 'Fixed floor' });
   const cameraBtn = el(
     'button',
@@ -125,8 +193,9 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
     { class: 'hint-key', title: 'All controls (How to play)', attrs: { type: 'button', 'data-role': 'all-controls' }, onClick: () => actions.showHelp(true) },
     [kbd('?'), el('span', { text: 'Controls' })],
   );
-  const hints = el('div', { class: 'hints' }, [el('span', { class: 'dash-sep' }), copilot, cameraBtn, chat, standings, allControls]);
+  const hints = el('div', { class: 'hints' }, [el('span', { class: 'dash-sep' }), copilot, viewBtn, cameraBtn, chat, standings, allControls]);
   root.replaceChildren(battery, driveKeys, boost, hints);
+  root.insertBefore(swayMeter, driveKeys);
 
   let last = '';
   let seenBoost = false;
@@ -149,7 +218,28 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
         typeof store.driveCameraMode === 'function'
           ? store.driveCameraMode()
           : (store.ui?.driveCameraMode ?? 'fixed');
-      const key = JSON.stringify([v, showBattery, store.ui.hudMinimal, camMode]);
+      const viewMode: CameraViewMode =
+        typeof store.cameraViewMode === 'function'
+          ? store.cameraViewMode()
+          : (store.ui?.cameraViewMode ?? (store.ui?.cabView ? 'cab' : 'iso'));
+      const swayQuant = Math.round(v.sway * 50) / 50;
+      const key = JSON.stringify([
+        v.battery,
+        v.showBattery,
+        v.low,
+        v.boosting,
+        v.boostDisabled,
+        v.cargoRisk,
+        v.autopilot,
+        v.showSway,
+        v.hasFragile,
+        swayQuant,
+        v.swayTone,
+        showBattery,
+        store.ui.hudMinimal,
+        camMode,
+        viewMode,
+      ]);
       if (key === last) return;
       last = key;
       hints.hidden = store.ui.hudMinimal;
@@ -158,6 +248,14 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
       battery.classList.toggle('low', v.low);
       batFill.style.width = `${v.battery}%`;
       setText(batVal, `${v.battery}%`);
+      swayMeter.hidden = !v.showSway;
+      if (v.showSway) {
+        swayMeter.classList.toggle('warn', v.swayTone === 'warn');
+        swayMeter.classList.toggle('bad', v.swayTone === 'bad');
+        setText(swayLabel, v.hasFragile ? 'Fragile' : 'Balance');
+        swayPin.style.left = `${(50 + v.sway * 42).toFixed(1)}%`;
+        swayMeter.setAttribute('aria-valuenow', String(Math.round(v.swayWarn * 100)));
+      }
       boost.classList.toggle('on', v.boosting);
       boost.classList.toggle('risk', v.cargoRisk);
       boost.disabled = v.boostDisabled;
@@ -174,6 +272,12 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
       copilot.title = v.autopilot
         ? 'Co-Pilot is driving — click (or press W A S D) to take back control'
         : 'Hand the wheel to your Co-Pilot (C) — you keep your vehicle and score';
+      viewBtn.classList.toggle('on', viewMode !== 'iso');
+      viewBtn.setAttribute('aria-pressed', viewMode !== 'iso' ? 'true' : 'false');
+      viewBtn.dataset.viewMode = viewMode;
+      setText(viewLabel, VIEW_MODE_LABEL[viewMode]);
+      setText(viewKey, viewMode === 'cab' ? 'P' : 'K');
+      viewBtn.title = `Camera view: ${VIEW_MODE_LABEL[viewMode]} — click to cycle Iso / Chase (K) / Cab (P)`;
       const headingUp = camMode === 'headingUp';
       cameraBtn.classList.toggle('on', headingUp);
       cameraBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');

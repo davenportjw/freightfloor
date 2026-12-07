@@ -13,7 +13,7 @@
 import type { RenderLayers } from '../renderer.js';
 import { browserStorage, hasUnseenChanges } from '../changelog.js';
 import type { UiCtx, UiModule } from './context.js';
-import type { FlyoutId } from './types.js';
+import type { CameraViewMode, FlyoutId } from './types.js';
 import { el, kbd, KeyedView, setText } from './dom.js';
 import { mountFleet } from './fleet.js';
 import { mountNetwork } from './network.js';
@@ -124,6 +124,18 @@ export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): 
               },
             },
             {
+              label: 'Chase Cam',
+              key: 'K',
+              detail: store.isChaseViewPref?.() ? '3rd person' : 'Off',
+              active: Boolean(store.isChaseViewPref?.()),
+              attrs: { 'data-role': 'menu-chase-view-toggle', 'data-act': 'toggle-chase-view' },
+              title: 'Follow behind your forklift in 3rd-person Chase Cam while driving (K).',
+              onClick: () => {
+                if (typeof actions.toggleChaseView === 'function') actions.toggleChaseView();
+                else store.toggleChaseView?.();
+              },
+            },
+            {
               label: 'Cab View',
               key: 'P',
               detail: store.isCabViewPref() ? 'First person' : 'Off',
@@ -153,6 +165,17 @@ export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): 
         [
           'Game',
           [
+            {
+              label: 'Wardrobe',
+              key: 'U',
+              active: Boolean(store.ui.wardrobeOpen),
+              attrs: { 'data-role': 'wardrobe-btn' },
+              title: 'Mastery Wardrobe: equip unlocked liveries, hard hats, beacons, and horns (U)',
+              onClick: () => {
+                actions.setOverlay(null);
+                actions.showWardrobe?.(true);
+              },
+            },
             { label: 'Settings', active: fly === 'settings', attrs: { 'data-flyout': 'settings' }, onClick: () => actions.setFlyout('settings') },
             {
               label: 'Leaderboard & awards',
@@ -284,22 +307,57 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       else if (typeof ctx.store.toggleDriveCameraMode === 'function') ctx.store.toggleDriveCameraMode();
     },
   });
-  const cabViewBtn = el('button', {
-    class: 'btn',
-    text: `Cab View: ${ctx.store.isCabViewPref() ? 'ON' : 'OFF'}`,
-    title: 'First-person camera from the forklift seat while driving (P). Lift Mode is on while you are in the cab.',
-    attrs: {
-      type: 'button',
-      'data-act': 'toggle-cab-view',
-      'data-role': 'settings-cab-view-toggle',
-      'aria-pressed': ctx.store.isCabViewPref() ? 'true' : 'false',
-    },
-    onClick: () => ctx.actions.toggleCabView?.(),
-  });
+  const getViewMode = (): CameraViewMode =>
+    typeof ctx.store.cameraViewMode === 'function'
+      ? ctx.store.cameraViewMode()
+      : (ctx.store.ui?.cameraViewMode ?? (ctx.store.isCabViewPref() ? 'cab' : 'iso'));
+  const setViewMode = (mode: CameraViewMode): void => {
+    if (typeof ctx.actions.setCameraViewMode === 'function') ctx.actions.setCameraViewMode(mode);
+    else if (typeof ctx.store.setCameraViewMode === 'function') ctx.store.setCameraViewMode(mode);
+  };
+  const viewModeBtns: Record<CameraViewMode, HTMLButtonElement> = {
+    iso: el('button', {
+      class: `seg-btn${getViewMode() === 'iso' ? ' on' : ''}`,
+      text: 'Iso',
+      title: 'Isometric overview camera',
+      attrs: { type: 'button', 'data-view-mode': 'iso', 'aria-pressed': String(getViewMode() === 'iso') },
+      onClick: () => setViewMode('iso'),
+    }) as HTMLButtonElement,
+    chase: el('button', {
+      class: `seg-btn${getViewMode() === 'chase' ? ' on' : ''}`,
+      text: 'Chase',
+      title: '3rd-person Chase Cam behind your forklift while driving (K)',
+      attrs: {
+        type: 'button',
+        'data-view-mode': 'chase',
+        'data-role': 'settings-chase-view-toggle',
+        'aria-pressed': String(getViewMode() === 'chase'),
+      },
+      onClick: () => setViewMode('chase'),
+    }) as HTMLButtonElement,
+    cab: el('button', {
+      class: `seg-btn${getViewMode() === 'cab' ? ' on' : ''}`,
+      text: 'Cab',
+      title: 'First-person camera from the forklift seat while driving (P). Lift Mode is on while you are in the cab.',
+      attrs: {
+        type: 'button',
+        'data-view-mode': 'cab',
+        'data-act': 'toggle-cab-view',
+        'data-role': 'settings-cab-view-toggle',
+        'aria-pressed': String(getViewMode() === 'cab'),
+      },
+      onClick: () => setViewMode('cab'),
+    }) as HTMLButtonElement,
+  };
+  const viewModeRow = el(
+    'div',
+    { class: 'seg-tabs', attrs: { role: 'group', 'aria-label': 'Camera view', 'data-role': 'settings-camera-view' } },
+    [viewModeBtns.iso, viewModeBtns.chase, viewModeBtns.cab],
+  );
   const rackLiftBtn = el('button', {
     class: 'btn',
     text: `Rack Lift Minigame: ${ctx.store.isRackLiftEnabled() ? 'ON' : 'OFF'}`,
-    title: 'Opt-in 3D vertical rack shelf lifting: hold E to raise forks to L1 / L2 / L3 and release in the sweet spot for +$5',
+    title: '3D vertical rack shelf lifting: hold E to raise forks to L1 / L2 / L3 and release in the sweet spot for +$5',
     attrs: {
       type: 'button',
       'data-act': 'toggle-rack-lift',
@@ -326,6 +384,10 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
     typeof ctx.store.isVisualFxEnabled === 'function'
       ? ctx.store.isVisualFxEnabled()
       : (ctx.store.ui?.visualFx ?? true);
+  const getPostFx = () =>
+    typeof ctx.store.isPostFxEnabled === 'function'
+      ? ctx.store.isPostFxEnabled()
+      : (ctx.store.ui?.postFx ?? true);
   const getSoundEnabled = () =>
     typeof ctx.store.isSoundEnabled === 'function'
       ? ctx.store.isSoundEnabled()
@@ -365,6 +427,22 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       const next = !getVisualFx();
       if (typeof ctx.actions.setVisualFx === 'function') ctx.actions.setVisualFx(next);
       else if (typeof ctx.store.setVisualFx === 'function') ctx.store.setVisualFx(next);
+    },
+  });
+  const postFxBtn = el('button', {
+    class: 'btn',
+    text: `Bloom & Post-FX: ${getPostFx() ? 'ON' : 'OFF'}`,
+    title: 'Selective emissive bloom, AgX tone mapping, and boost vignette in 3D WebGL view',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-post-fx',
+      'data-role': 'settings-post-fx-toggle',
+      'aria-pressed': getPostFx() ? 'true' : 'false',
+    },
+    onClick: () => {
+      const next = !getPostFx();
+      if (typeof ctx.actions.setPostFx === 'function') ctx.actions.setPostFx(next);
+      else if (typeof ctx.store.setPostFx === 'function') ctx.store.setPostFx(next);
     },
   });
   const soundBtn = el('button', {
@@ -412,14 +490,14 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       el('button', { class: 'btn', text: 'Zoom −', attrs: { type: 'button' }, onClick: () => ctx.actions.zoomBy(1 / 1.2) }),
     ]),
     el('div', { class: 'row' }, [driveCamBtn]),
-    el('div', { class: 'row' }, [cabViewBtn]),
+    el('div', { class: 'row' }, [el('span', { class: 'muted', text: 'View' }), viewModeRow]),
     el('div', {
       class: 'hint',
-      text: 'Fixed Floor keeps the board orientation locked; Forklift Up rotates the floor so your forklift always drives up.',
+      text: 'Switch between Iso, 3rd-person Chase (K), and first-person Cab (P) while driving. Fixed Floor / Forklift Up (R) rotates Iso.',
     }),
     el('div', { class: 'sub', text: 'Visuals & Sound' }),
     el('div', { class: 'row' }, [shiftLightingBtn, visualFxBtn]),
-    el('div', { class: 'row' }, [soundBtn]),
+    el('div', { class: 'row' }, [postFxBtn, soundBtn]),
     el('label', { class: 'row' }, [el('span', { class: 'muted', text: 'Volume' }), volInput, volValue]),
     el('div', { class: 'sub', text: 'Gameplay' }),
     el('div', { class: 'row' }, [rackLiftBtn]),
@@ -452,7 +530,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       }
       if (id === 'settings') {
         const headingUp = getCamMode() === 'headingUp';
-        const cabOn = store.isCabViewPref();
+        const viewMode = getViewMode();
         const on = store.isRackLiftEnabled();
         // Site doesn't grade lifts (server kill switch) → the minigame is ungraded practice here.
         const graded = store.isRackLiftGraded();
@@ -460,17 +538,19 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
         const dcServer = Boolean(store.limits?.dispatchersCall);
         const shiftLightOn = getShiftLighting();
         const visualFxOn = getVisualFx();
+        const postFxOn = getPostFx();
         const soundOn = getSoundEnabled();
         const volPct = getSoundVolumePct();
         const settingsKey = JSON.stringify([
           headingUp,
-          cabOn,
+          viewMode,
           on,
           graded,
           dc,
           dcServer,
           shiftLightOn,
           visualFxOn,
+          postFxOn,
           soundOn,
           volPct,
         ]);
@@ -479,9 +559,11 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
           setText(driveCamBtn, `Drive Camera: ${headingUp ? 'Forklift Up (Rotate Floor)' : 'Fixed Floor'}`);
           driveCamBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
           driveCamBtn.classList.toggle('active', headingUp);
-          setText(cabViewBtn, `Cab View: ${cabOn ? 'ON' : 'OFF'}`);
-          cabViewBtn.setAttribute('aria-pressed', cabOn ? 'true' : 'false');
-          cabViewBtn.classList.toggle('active', cabOn);
+          for (const m of ['iso', 'chase', 'cab'] as const) {
+            const active = viewMode === m;
+            viewModeBtns[m].classList.toggle('on', active);
+            viewModeBtns[m].setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
           setText(rackLiftBtn, `Rack Lift Minigame: ${on ? 'ON' : 'OFF'}${on && !graded ? ' (practice)' : ''}`);
           rackLiftBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
           rackLiftBtn.classList.toggle('active', on);
@@ -494,6 +576,9 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
           setText(visualFxBtn, `Particles & Lean: ${visualFxOn ? 'ON' : 'OFF'}`);
           visualFxBtn.setAttribute('aria-pressed', visualFxOn ? 'true' : 'false');
           visualFxBtn.classList.toggle('active', visualFxOn);
+          setText(postFxBtn, `Bloom & Post-FX: ${postFxOn ? 'ON' : 'OFF'}`);
+          postFxBtn.setAttribute('aria-pressed', postFxOn ? 'true' : 'false');
+          postFxBtn.classList.toggle('active', postFxOn);
           setText(soundBtn, `Sound FX: ${soundOn ? 'ON' : 'OFF'}`);
           soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
           soundBtn.classList.toggle('active', soundOn);

@@ -1,0 +1,238 @@
+/*
+ * Mastery Wardrobe modal (#wardrobeModal) — Workspace-tight neutral surfaces using existing tokens.
+ */
+@layer overlays {
+  .wardrobe-modal {
+    width: min(700px, 94vw);
+    max-height: 88dvh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px;
+    overflow-y: auto;
+    user-select: text;
+  }
+
+  .wardrobe-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+  }
+
+  .wardrobe-head__left {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .wardrobe-head__left h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+
+  .wardrobe-head__right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+
+  .wardrobe-loadout {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .wardrobe-slot-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--ink);
+  }
+
+  .wardrobe-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    border: 1px solid rgba(15, 23, 42, 0.25);
+    display: inline-block;
+    flex: none;
+  }
+
+  .wardrobe-horn-ico {
+    font-size: 11px;
+    line-height: 1;
+  }
+
+  .wardrobe-tabs {
+    align-self: flex-start;
+  }
+
+  .wardrobe-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .wardrobe-card {
+    background: #fff;
+    border: 1px solid var(--line-2);
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+  }
+
+  .wardrobe-card.equipped {
+    border-color: var(--teal);
+    background: var(--teal-l);
+    box-shadow: 0 0 0 1px var(--teal);
+  }
+
+  .wardrobe-card.locked {
+    background: var(--soft-2);
+    border-color: var(--line);
+  }
+
+  .wardrobe-card__top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .wardrobe-card__id {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .wardrobe-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    border: 1px solid rgba(15, 23, 42, 0.22);
+    flex: none;
+    margin-top: 1px;
+  }
+
+  .wardrobe-swatch--horn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--soft);
+    font-size: 13px;
+  }
+
+  .wardrobe-card__titles {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .wardrobe-card__titles h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .wardrobe-card__blurb {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+
+  .wardrobe-card__actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+
+  .wardrobe-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: auto;
+  }
+
+  .wardrobe-progress__track {
+    height: 5px;
+    border-radius: 999px;
+    background: var(--line);
+    overflow: hidden;
+  }
+
+  .wardrobe-progress__track > i {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--blue);
+  }
+
+  .wardrobe-card.unlocked .wardrobe-progress__track > i {
+    background: var(--teal);
+  }
+
+  .wardrobe-progress__text {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .wardrobe-state {
+    padding: 22px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--soft-2);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .wardrobe-error {
+    background: var(--bad-bg);
+    border-color: #fecaca;
+  }
+
+  .wardrobe-state__title {
+    font-weight: 700;
+    color: var(--red);
+    font-size: 13.5px;
+  }
+
+  .wardrobe-state__msg {
+    font-size: 12.5px;
+    color: var(--ink-2);
+  }
+
+  .wardrobe-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
+    font-size: 12px;
+  }
+
+  @media (max-width: 680px) {
+    .wardrobe-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+}

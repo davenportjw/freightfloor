@@ -18,7 +18,7 @@ import {
   type Vehicle,
 } from '@warehouse/sim';
 import { InputController } from './input.js';
-import { fetchDaily, fetchNetwork, NetClient, type NetStatus } from './net.js';
+import { fetchDaily, fetchNetwork, fetchProfileCosmetics, NetClient, type NetStatus } from './net.js';
 import { guardedFrame } from './frameLoop.js';
 import { NetworkPoller } from './networkPoller.js';
 import { blocksDriving } from './ui/modal.js';
@@ -32,6 +32,7 @@ import {
   nextRunDisplayName,
   parseRunDisplayName,
   selectRunEndRankStats,
+  type CameraViewMode,
   type RunEndSummary,
 } from './state.js';
 import { createSessionActions } from './sessionActions.js';
@@ -63,6 +64,7 @@ import { mountShieldCard } from './ui/shieldCard.js';
 import { mountStandings } from './ui/standings.js';
 import { mountTeamStandings } from './ui/teamStandings.js';
 import { mountTouchControls } from './ui/touchControls.js';
+import { mountWardrobeModal } from './ui/wardrobe.js';
 import { RackLiftController } from './ui/rackLiftMinigame.js';
 import {
   noticeAlert,
@@ -92,6 +94,38 @@ export { applyQuantisedDelta, formatRunDisplayName, nextRunDisplayName, parseRun
 export { reconcilePredictedVehicle } from './input.js';
 
 export const CLIENT_VERSION = 1;
+
+/**
+ * Bridge contract with Lane 1B (`unifiedRenderer.ts` + `soundscape.ts`):
+ * Lane 1B widens `ViewMode` to `'iso' | 'chase' | 'cab'`, adds `postFx` to `VisualSettings`,
+ * and adds `playHorn` to `Soundscape`. These helpers compile strictly against current types
+ * while forwarding the widened values seamlessly once Lane 1B merges.
+ */
+interface UnifiedRendererBridge {
+  getViewMode(): CameraViewMode;
+  setViewMode(mode: CameraViewMode, nowMs: number): void;
+  setVisualSettings(settings: { shiftLighting?: boolean; visualFx?: boolean; postFx?: boolean }): void;
+}
+
+function applyUnifiedViewMode(engine: UnifiedWebGLRenderer, mode: CameraViewMode, nowMs: number): void {
+  const bridged = engine as unknown as UnifiedRendererBridge;
+  if (bridged.getViewMode() !== mode) {
+    bridged.setViewMode(mode, nowMs);
+  }
+}
+
+function applyUnifiedVisualSettings(
+  engine: UnifiedWebGLRenderer | null,
+  settings: { shiftLighting: boolean; visualFx: boolean; postFx: boolean },
+): void {
+  if (!engine) return;
+  (engine as unknown as UnifiedRendererBridge).setVisualSettings(settings);
+}
+
+function playHornSafe(sound: Soundscape, hornId: string): void {
+  const bridged = sound as Soundscape & { playHorn?: (horn?: string) => void };
+  bridged.playHorn?.(hornId);
+}
 
 const DISPLAY_NAME_REGEX = /^[A-Za-z0-9 _.-]{2,18}$/;
 export const DISPLAY_NAME_KEY = 'warehouse_display_name';
@@ -411,9 +445,38 @@ function boot(): void {
   }, DAILY_POLL_MS);
   refreshDaily(true);
 
+  // Mastery Wardrobe profile fetch (`GET /api/profile/cosmetics?clientId=...`): surfaces real errors, never mocks unlocks.
+  let cosmeticsSeq = 0;
+  async function refreshCosmetics(): Promise<void> {
+    const seq = ++cosmeticsSeq;
+    store.cosmeticsProfile = {
+      ...store.cosmeticsProfile,
+      status: 'loading',
+      error: null,
+    };
+    store.changed();
+    const res = await fetchProfileCosmetics(clientId);
+    if (seq !== cosmeticsSeq) return;
+    if (res.ok) {
+      store.cosmeticsProfile = {
+        status: 'ok',
+        error: null,
+        data: res.data,
+        updatedAt: Date.now(),
+      };
+    } else {
+      store.cosmeticsProfile = {
+        ...store.cosmeticsProfile,
+        status: 'error',
+        error: res.error,
+      };
+    }
+    store.changed();
+  }
+
   const rackLift = new RackLiftController();
 
-  // ---- Unified 3D WebGL Engine (Iso + Cab + 450 ms CameraMorph) -------------
+  // ---- Unified 3D WebGL Engine (Iso + Chase + Cab + CameraMorph) -----------
   // Three.js + UnifiedWebGLRenderer stay in a lazy chunk for fast initial paint. Default is 3D
   // WebGL (unless `?gfx=2d`); Canvas2D handles boot frames and automatic fallback if WebGL fails.
   const preferWebGL = store.gfxOverride() !== '2d';
@@ -423,23 +486,24 @@ function boot(): void {
   let unifiedError = '';
   const activeCameraRenderer = () => (preferWebGL && unified ? unified : renderer);
 
-  function ensureUnified(explicitCabRequest = false): void {
+  function ensureUnified(explicitCameraRequest = false): void {
     if (unified || unifiedLoading) return;
     if (unifiedFailed) {
-      if (explicitCabRequest && store.isCabViewActive()) {
-        store.setCabView(false);
-        notify('error', 'Cab View unavailable on this device', unifiedError || 'WebGL unavailable');
+      if (explicitCameraRequest && store.activeCameraViewMode() !== 'iso') {
+        store.setCameraViewMode('iso');
+        notify('error', '3D camera view unavailable on this device', unifiedError || 'WebGL unavailable');
       }
       return;
     }
     unifiedLoading = true;
     import('./webgl/unifiedRenderer.js')
       .then((m) => {
+        const initMode = store.activeCameraViewMode();
         const engine = new m.UnifiedWebGLRenderer({
           container: canvas.parentElement ?? document.body,
           anchorCanvas: canvas,
           presentation,
-          initialViewMode: store.isCabViewActive() ? 'cab' : 'iso',
+          initialViewMode: (initMode === 'cab' ? 'cab' : 'iso'),
           visualSettings: {
             shiftLighting: store.isShiftLightingEnabled(),
             visualFx: store.isVisualFxEnabled(),
@@ -449,6 +513,14 @@ function boot(): void {
           onRightClickTile,
           onFollowLost,
         });
+        applyUnifiedVisualSettings(engine, {
+          shiftLighting: store.isShiftLightingEnabled(),
+          visualFx: store.isVisualFxEnabled(),
+          postFx: store.isPostFxEnabled(),
+        });
+        if (initMode !== 'iso') {
+          applyUnifiedViewMode(engine, initMode, performance.now());
+        }
         const snap = renderer.cameraSnapshot();
         if (snap.x !== 0 || snap.y !== 0) {
           const w = store.world;
@@ -462,9 +534,9 @@ function boot(): void {
           canvas.style.display = 'none';
           engine.setVisible(true);
         } else {
-          const useCabNow = store.isCabViewActive();
-          engine.setVisible(useCabNow);
-          canvas.style.display = useCabNow ? 'none' : 'block';
+          const use3dView = store.activeCameraViewMode() !== 'iso';
+          engine.setVisible(use3dView);
+          canvas.style.display = use3dView ? 'none' : 'block';
         }
       })
       .catch((err: unknown) => {
@@ -472,9 +544,9 @@ function boot(): void {
         unifiedError = err instanceof Error ? err.message : String(err);
         canvas.style.display = 'block';
         console.warn('Unified WebGL renderer unavailable; staying on Canvas2D fallback.', err);
-        if (explicitCabRequest || store.isCabViewActive()) {
-          store.setCabView(false);
-          notify('error', 'Cab View unavailable on this device', unifiedError);
+        if (explicitCameraRequest || store.activeCameraViewMode() !== 'iso') {
+          store.setCameraViewMode('iso');
+          notify('error', '3D camera view unavailable on this device', unifiedError);
         }
       })
       .finally(() => {
@@ -503,6 +575,15 @@ function boot(): void {
       if (on) soundscape.unlock();
     },
     onSoundVolumeChange: (v) => soundscape.setVolume(v),
+    refreshCosmetics,
+    onPreviewHorn: (hornId) => {
+      if (store.isSoundEnabled()) {
+        soundscape.unlock();
+        playHornSafe(soundscape, hornId);
+      } else {
+        notify('hint', 'Turn Sound FX ON in Settings to preview horns.');
+      }
+    },
     pollNetwork,
     refreshDaily,
     switchHelpTab: (tab) => help.switchTab(tab),
@@ -577,6 +658,8 @@ function boot(): void {
   if (lbModalEl) modules.push(mountLeaderboardModal(lbModalEl, ctx));
   const agentDesignerEl = document.getElementById('agent-designer-modal');
   if (agentDesignerEl) modules.push(mountAgentDesigner(agentDesignerEl, ctx));
+  const wardrobeEl = document.getElementById('wardrobeModal');
+  if (wardrobeEl) modules.push(mountWardrobeModal(wardrobeEl, ctx));
   const touchControlsEl = document.getElementById('touchControls');
   if (touchControlsEl) {
     modules.push(mountTouchControls(touchControlsEl, ctx, () => Boolean(input.held.boost)));
@@ -602,7 +685,7 @@ function boot(): void {
       visualFx: store.isVisualFxEnabled(),
     };
     presentation.setVisualSettings(visSettings);
-    unified?.setVisualSettings(visSettings);
+    applyUnifiedVisualSettings(unified, { ...visSettings, postFx: store.isPostFxEnabled() });
     document.body.dataset.mode = mode;
     document.body.classList.toggle('hud-minimal', store.ui.hudMinimal);
     scrim.hidden = !(ov === 'pick' || ov === 'standings' || ov === 'results');
@@ -732,11 +815,15 @@ function boot(): void {
   function checkRunEnd(): void {
     const me = store.myVehicle();
     if (!me || !store.isDriving()) return;
+    const effectiveRunEnd =
+      me.buzzerGraceUntil != null && me.runEndsAt != null
+        ? Math.max(me.runEndsAt, me.buzzerGraceUntil)
+        : me.runEndsAt;
     if (
       !me.runFinished &&
       isTimedRun(me.runMode) &&
-      me.runEndsAt != null &&
-      store.world.t >= me.runEndsAt
+      effectiveRunEnd != null &&
+      store.world.t >= effectiveRunEnd
     ) {
       me.runFinished = true;
       me.speedNow = 0;
@@ -792,6 +879,7 @@ function boot(): void {
     // Results take the top layer: close any modal that would otherwise suspend the sheet.
     store.ui.agentDesignerOpen = false;
     store.ui.leaderboardModalOpen = false;
+    store.ui.wardrobeOpen = false;
     store.ui.runEnd = {
       playerName: currentName,
       runNumber,
@@ -801,6 +889,7 @@ function boot(): void {
       deliveries,
       incidents,
       nearMisses: me.nearMisses ?? 0,
+      nearMissStreak: me.nearMissStreak,
       rank: stats.rank,
       totalVehicles: stats.totalVehicles,
       humanRank: stats.humanRank,
@@ -938,10 +1027,14 @@ function boot(): void {
     const elapsed = Math.min(250, now - lastFrame);
     lastFrame = now;
     const me = store.isDriving() ? store.myVehicle() : null;
+    const effectiveRunEnd =
+      me && me.buzzerGraceUntil != null && me.runEndsAt != null
+        ? Math.max(me.runEndsAt, me.buzzerGraceUntil)
+        : me?.runEndsAt;
     if (
       me &&
       isTimedRun(me.runMode) &&
-      (me.runFinished || (me.runEndsAt != null && store.world.t >= me.runEndsAt)) &&
+      (me.runFinished || (effectiveRunEnd != null && store.world.t >= effectiveRunEnd)) &&
       !store.ui.runEnd &&
       store.ui.runEndDismissedVid !== me.id
     ) {
@@ -952,8 +1045,10 @@ function boot(): void {
     const predicting = Boolean(me && input.predicting(inputNow, me));
     if (me && predicting) input.predict(store.world, me, elapsed);
     input.tick(inputNow, document.hasFocus(), Boolean(me && Math.abs(me.speedNow) > 0.001));
-    const cabWanted = store.isCabViewActive();
-    if (cabWanted) ensureUnified(true);
+    const wantViewMode = store.activeCameraViewMode();
+    const nonIsoWanted = wantViewMode !== 'iso';
+    const cabWanted = wantViewMode === 'cab';
+    if (nonIsoWanted) ensureUnified(true);
     // Lift Mode: the player's toggle, or forced on in the cab. Ungraded sites → PRACTICE flashes.
     const rackLiftEnabled = store.isRackLiftActive();
     rackLift.practice = rackLiftEnabled && !store.isRackLiftGraded();
@@ -989,12 +1084,9 @@ function boot(): void {
     }
 
     const myPose = me && predicting ? input.visualPose(me) : null;
-    const useUnified = Boolean(unified && (preferWebGL || cabWanted));
+    const useUnified = Boolean(unified && (preferWebGL || nonIsoWanted));
     if (unified) {
-      const wantViewMode = cabWanted ? 'cab' : 'iso';
-      if (unified.getViewMode() !== wantViewMode) {
-        unified.setViewMode(wantViewMode, now);
-      }
+      applyUnifiedViewMode(unified, wantViewMode, now);
       if (unified.isVisible() !== useUnified) unified.setVisible(useUnified);
       const wantCanvas2d = !useUnified;
       const canvasDisplay = wantCanvas2d ? 'block' : 'none';
@@ -1112,6 +1204,9 @@ function boot(): void {
       case 'closeLeaderboardModal':
         actions.showLeaderboardModal(false);
         break;
+      case 'closeWardrobe':
+        actions.showWardrobe?.(false);
+        break;
       case 'closeOverlay':
         closeOverlay();
         break;
@@ -1135,6 +1230,9 @@ function boot(): void {
         break;
       case 'leaderboardModal':
         actions.showLeaderboardModal(!store.ui.leaderboardModalOpen);
+        break;
+      case 'wardrobe':
+        actions.showWardrobe?.(!store.ui.wardrobeOpen);
         break;
       case 'board':
         actions.setFlyout('board');
@@ -1160,8 +1258,14 @@ function boot(): void {
       case 'driveCamera':
         actions.toggleDriveCamera?.();
         break;
+      case 'chaseView':
+        actions.toggleChaseView?.();
+        break;
       case 'cabView':
         actions.toggleCabView?.();
+        break;
+      case 'honk':
+        actions.honk?.();
         break;
       case 'drive':
         actions.driveFromFloor();
@@ -1259,6 +1363,7 @@ function boot(): void {
       helpOpen: store.ui.helpOpen,
       agentDesignerOpen: store.ui.agentDesignerOpen,
       leaderboardModalOpen: store.ui.leaderboardModalOpen,
+      wardrobeOpen: store.ui.wardrobeOpen,
       drawerOpen: store.ui.drawerOpen,
       coneMode: store.coneMode,
       selectedVid: store.selectedVid,

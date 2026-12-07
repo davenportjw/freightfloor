@@ -339,9 +339,9 @@ The fleet stepper adds or removes AI agents (shared cooldown; only removable age
 
 Hotkeys never fire while you are typing in a text box (the one exception: `Esc` on an A2UI screen closes it). Driving keys are only captured while you are driving. Some keys mean different things in the Drive HUD, the Floor HUD, and the contract pick sheet.
 
-**Single modal policy** (`topLayer` in `apps/client/src/ui/modal.ts`). Exactly one layer is "on top", by this priority: intro (`#help`) > results sheet > contract pick sheet > Agent Designer / Leaderboard modal > Dispatcher's Call card > A2UI builder > chat / standings / menu. That layer gates every hotkey and the driving keys:
+**Single modal policy** (`topLayer` in `apps/client/src/ui/modal.ts`). Exactly one layer is "on top", by this priority: intro (`#help`) > results sheet > contract pick sheet > Agent Designer / Leaderboard / Wardrobe modal > Dispatcher's Call card > A2UI builder > chat / standings / menu. That layer gates every hotkey and the driving keys:
 
-- **Blocking layers** (intro, results, pick sheet, Agent Designer, Leaderboard) swallow the driving keys (W A S D / arrows / Shift / Space / E) and get only their own keys: intro `Enter`; results `Enter`; pick sheet `Enter` and `1 2 3`; Agent Designer `G`; Leaderboard `L`. Keyboard focus is trapped inside the intro, Leaderboard and results sheet while they are open, and returns to where it was when they close.
+- **Blocking layers** (intro, results, pick sheet, Agent Designer, Leaderboard, Wardrobe) swallow the driving keys (W A S D / arrows / Shift / Space / E) and get only their own keys: intro `Enter`; results `Enter`; pick sheet `Enter` and `1 2 3`; Agent Designer `G`; Leaderboard `L`; Wardrobe `U`. Keyboard focus is trapped inside the intro, Leaderboard, Wardrobe and results sheet while they are open, and returns to where it was when they close.
 - **In-HUD cards** (Dispatcher's Call card, A2UI builder) let you keep driving, but no other hotkey fires while they are up; `Esc` closes them.
 - Opening the results sheet closes the Agent Designer and Leaderboard. A modal opened on top of a sheet (for example **Full standings** from results) hides that sheet until the modal closes, so `Enter` never acts on a sheet you cannot see.
 
@@ -358,7 +358,9 @@ Hotkeys never fire while you are typing in a text box (the one exception: `Esc` 
 | M | Open / close the ☰ menu |
 | V | HUD Full / Minimal |
 | R | Drive camera: Fixed floor vs Forklift up (rotate floor orientation while driving) |
+| K | Chase Cam on / off: 3rd-person follow camera behind your forklift (while driving) |
 | P | Cab View on / off: first-person from the forklift seat (while driving; turns Lift Mode on) |
+| X | Honk your equipped forklift horn (only while driving) |
 | 1 2 3 | Contract pick sheet: toggle card 1 / 2 / 3 |
 | 1 2 3 4 | Floor HUD: Floor orders: 1 ⚡ Rush · 2 ★ P0 · 3 🚧 Cones · 4 📦 Dispatch |
 | B | Floor HUD: open / close Team Standings |
@@ -366,6 +368,7 @@ Hotkeys never fire while you are typing in a text box (the one exception: `Esc` 
 | T | Take the wheel of the selected vehicle |
 | H | Open / close the day history drawer |
 | L | Toggle Full-Screen Leaderboard & Silly Superlatives modal (`#leaderboardModal`) |
+| U | Open / close the Mastery Wardrobe modal (`#wardrobeModal`) |
 | Esc | Close things only: the top layer first (intro, results, pick sheet, Agent Designer, Leaderboard, Dispatcher's Call card, A2UI screen), then the menu / flyout / dispatch drawer, finish cone placing, hand back an AI vehicle, deselect, or close the drawer (in that order). On the pick sheet it tucks the deal away; on results it means Watch the floor. It never toggles the Co-Pilot (that is `C`). |
 | ? | Open the Intro & Rules page (`#help`); `Esc` or the close button dismisses it |
 

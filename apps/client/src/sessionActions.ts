@@ -5,7 +5,7 @@
  * `InputController`, `RackLiftController`, and camera controls without
  * letting UI modules touch WebSocket transport directly.
  */
-import type { ClientMessage, SiteId } from '@warehouse/protocol';
+import type { ClientMessage, CosmeticLoadout, ForkliftClass, SiteId } from '@warehouse/protocol';
 import { flatPathFlag } from '@warehouse/sim';
 import { cabTouchDirs } from './fpv/cabMath.js';
 import type { InputController } from './input.js';
@@ -56,6 +56,9 @@ export interface SessionActionsDeps {
   /** Optional hooks for Wave 3 Web Audio soundscape wiring. */
   onSoundEnabledChange?: (on: boolean) => void;
   onSoundVolumeChange?: (volume: number) => void;
+  /** Optional Wardrobe profile refresh & local horn preview hooks. */
+  refreshCosmetics?: () => Promise<void>;
+  onPreviewHorn?: (hornId: string) => void;
 }
 
 export function createSessionActions(deps: SessionActionsDeps): Actions {
@@ -88,6 +91,8 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     setRejoinFinishedVid,
     onSoundEnabledChange,
     onSoundVolumeChange,
+    refreshCosmetics,
+    onPreviewHorn,
   } = deps;
 
   const actions: Actions = {
@@ -256,6 +261,28 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     toggleDriveCamera() {
       store.toggleDriveCameraMode();
     },
+    setCameraViewMode(mode) {
+      store.setCameraViewMode(mode);
+      if (mode === 'cab' && store.hudMode() !== 'driving') {
+        notify('hint', 'Cab View starts when you drive.');
+      } else if (mode === 'chase' && store.hudMode() !== 'driving') {
+        notify('hint', 'Chase Cam starts when you drive.');
+      }
+    },
+    cycleCameraView() {
+      const next = store.cycleCameraViewMode();
+      if (next === 'cab' && store.hudMode() !== 'driving') {
+        notify('hint', 'Cab View starts when you drive.');
+      } else if (next === 'chase' && store.hudMode() !== 'driving') {
+        notify('hint', 'Chase Cam starts when you drive.');
+      }
+    },
+    toggleChaseView() {
+      const on = store.toggleChaseView();
+      if (on && store.hudMode() !== 'driving') {
+        notify('hint', 'Chase Cam starts when you drive.');
+      }
+    },
     toggleCabView() {
       const on = store.toggleCabView();
       if (on && store.hudMode() !== 'driving') {
@@ -271,6 +298,9 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     setVisualFx(on) {
       store.setVisualFx(on);
     },
+    setPostFx(on) {
+      store.setPostFx(on);
+    },
     setSoundEnabled(on) {
       store.setSoundEnabled(on);
       onSoundEnabledChange?.(store.isSoundEnabled());
@@ -278,6 +308,32 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     setSoundVolume(volume) {
       store.setSoundVolume(volume);
       onSoundVolumeChange?.(store.soundVolume());
+    },
+    setChassis(chassis: ForkliftClass) {
+      store.setChassis(chassis);
+      if (store.welcomed) {
+        send({ type: 'setChassis', chassis }, !store.isDriving());
+      }
+    },
+    honk() {
+      if (!store.isDriving()) return;
+      send({ type: 'honk' }, true);
+    },
+    showWardrobe(open: boolean) {
+      store.ui.wardrobeOpen = open;
+      if (open) void refreshCosmetics?.();
+      store.changed();
+    },
+    refreshCosmetics() {
+      void refreshCosmetics?.();
+    },
+    setCosmetics(cosmetics: CosmeticLoadout) {
+      if (send({ type: 'setCosmetics', cosmetics })) {
+        store.applyLocalCosmetics(cosmetics);
+      }
+    },
+    previewHorn(hornId: string) {
+      onPreviewHorn?.(hornId);
     },
     follow(vid) {
       store.ui.followVid = vid;

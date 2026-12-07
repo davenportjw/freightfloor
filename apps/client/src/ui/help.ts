@@ -6,6 +6,8 @@
  */
 import type { UiCtx, UiModule } from './context.js';
 import { button, el, kbd, setText } from './dom.js';
+import type { ForkliftClass } from '@warehouse/protocol';
+import { CHASSIS_OPTIONS } from './contractPick.js';
 import { HOTKEYS } from './hotkeys.js';
 import { forkliftIcon } from './forkliftIcon.js';
 import { createFocusTrap, type TrapContainer } from './focusTrap.js';
@@ -355,7 +357,7 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
           el('span', { class: 'intro-lift-mode__title' }, ['🏗️ ', b('Lift Mode')]),
           el('span', {
             class: 'intro-lift-mode__sub',
-            text: 'Opt-in 3D rack lifting (L1–L3) with sweet-spot bonuses.',
+            text: '3D rack lifting (L1–L3) with sweet-spot bonuses.',
           }),
         ]),
         liftModeBtn,
@@ -441,15 +443,35 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     syncCameraBox();
   };
 
-  // Highlight the Camera card like the Lift Mode card whenever either camera option is on.
+  // Highlight the Camera card like the Lift Mode card whenever any camera option is on.
   let lastCameraBoxOn: boolean | null = null;
   const syncCameraBox = (): void => {
-    const on = getDriveCameraMode() === 'headingUp' || ctx.store.isCabViewPref();
+    const on =
+      getDriveCameraMode() === 'headingUp' ||
+      ctx.store.isCabViewPref() ||
+      Boolean(ctx.store.isChaseViewPref?.());
     if (lastCameraBoxOn === on) return;
     lastCameraBoxOn = on;
     cameraBox.dataset.enabled = on ? 'true' : 'false';
     cameraBox.classList.toggle('active', on);
   };
+
+  const chaseViewBtn = el('button', {
+    class: 'btn intro-lift-toggle',
+    text: `Chase: ${ctx.store.isChaseViewPref?.() ? 'ON' : 'OFF'}`,
+    title: 'Toggle Chase Cam (K): 3rd-person follow camera behind your forklift while driving.',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-chase-view',
+      'data-role': 'intro-chase-view-toggle',
+      'aria-pressed': ctx.store.isChaseViewPref?.() ? 'true' : 'false',
+    },
+    onClick: () => {
+      ctx.store.toggleChaseView?.();
+      syncChaseViewHelp();
+      syncCabViewHelp();
+    },
+  });
 
   // Cab View: first-person from the forklift seat (auto-enables Lift Mode while in the cab).
   const cabViewBtn = el('button', {
@@ -467,9 +489,10 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       const next = !ctx.store.isCabViewPref();
       ctx.store.setCabView(next);
       syncCabViewHelp();
+      syncChaseViewHelp();
     },
   });
-  // One compact Camera card for both view controls (orientation + first-person cab), so the
+  // One compact Camera card for both view controls (orientation + Chase / Cab), so the
   // intro fits on one screen.
   const cameraBox = el(
     'div',
@@ -479,6 +502,7 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
         'data-role': 'intro-camera',
         'data-mode': getDriveCameraMode(),
         'data-cab': ctx.store.isCabViewPref() ? 'true' : 'false',
+        'data-chase': ctx.store.isChaseViewPref?.() ? 'true' : 'false',
       },
     },
     [
@@ -487,13 +511,24 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
           el('span', { class: 'intro-lift-mode__title' }, ['🎥 ', b('Camera')]),
           el('span', {
             class: 'intro-lift-mode__sub',
-            text: 'Rotate with your forklift (R) or drive from the seat (P).',
+            text: 'Rotate floor (R), Chase Cam (K), or drive from the seat (P).',
           }),
         ]),
-        el('div', { class: 'intro-camera__btns' }, [driveCameraBtn, cabViewBtn]),
+        el('div', { class: 'intro-camera__btns' }, [driveCameraBtn, chaseViewBtn, cabViewBtn]),
       ]),
     ],
   );
+  let lastChaseViewPref: boolean | null = null;
+  const syncChaseViewHelp = (): void => {
+    const on = Boolean(ctx.store.isChaseViewPref?.());
+    if (lastChaseViewPref === on) return;
+    lastChaseViewPref = on;
+    cameraBox.dataset.chase = on ? 'true' : 'false';
+    setText(chaseViewBtn, `Chase: ${on ? 'ON' : 'OFF'}`);
+    chaseViewBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    chaseViewBtn.classList.toggle('active', on);
+    syncCameraBox();
+  };
   let lastCabViewPref: boolean | null = null;
   const syncCabViewHelp = (): void => {
     const on = ctx.store.isCabViewPref();
@@ -506,7 +541,69 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     syncCameraBox();
   };
   syncDriveCameraHelp();
+  syncChaseViewHelp();
   syncCabViewHelp();
+
+  // ---- Pre-run Forklift Class selector (persisted; does not block Run 1) ----
+  const getChassis = (): ForkliftClass =>
+    typeof ctx.store.chassis === 'function' ? ctx.store.chassis() : (ctx.store.ui?.chassis ?? 'counterbalance');
+  const chassisBtns = new Map<ForkliftClass, HTMLElement>();
+  const chassisBox = el(
+    'div',
+    { class: 'intro-lift-mode intro-chassis', attrs: { 'data-role': 'intro-chassis' } },
+    [
+      el('div', { class: 'intro-lift-mode__bar' }, [
+        el('div', { class: 'intro-lift-mode__info' }, [
+          el('span', { class: 'intro-lift-mode__title' }, [FORKLIFT_ICON, ' ', b('Forklift')]),
+          el('span', {
+            class: 'intro-lift-mode__sub',
+            text: 'Choose your chassis before moving (Counterbalance, Reach, or Speedster).',
+          }),
+        ]),
+        el(
+          'div',
+          { class: 'chassis-chips', attrs: { role: 'group', 'aria-label': 'Forklift class' } },
+          CHASSIS_OPTIONS.map((opt) => {
+            const btn = el(
+              'button',
+              {
+                class: `chassis-chip${getChassis() === opt.id ? ' on' : ''}`,
+                title: opt.tip,
+                attrs: {
+                  type: 'button',
+                  'data-chassis': opt.id,
+                  'aria-pressed': String(getChassis() === opt.id),
+                },
+                onClick: () => {
+                  if (typeof ctx.actions.setChassis === 'function') ctx.actions.setChassis(opt.id);
+                  else ctx.store.setChassis?.(opt.id);
+                  syncChassisHelp();
+                },
+              },
+              [
+                el('span', { class: 'chassis-chip__name', text: opt.label }),
+                el('span', { class: 'chassis-chip__meta', text: opt.traits }),
+              ],
+            );
+            chassisBtns.set(opt.id, btn);
+            return btn;
+          }),
+        ),
+      ]),
+    ],
+  );
+  let lastChassis: ForkliftClass | null = null;
+  const syncChassisHelp = (): void => {
+    const cur = getChassis();
+    if (lastChassis === cur) return;
+    lastChassis = cur;
+    for (const [id, btn] of chassisBtns) {
+      const on = id === cur;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  };
+  syncChassisHelp();
 
   let lastRackLift: boolean | null = null;
   let lastMobile: boolean | null = null;
@@ -699,6 +796,7 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
         ],
       ),
       dailyBox,
+      chassisBox,
       // Lift Mode + Camera side by side; Lift Mode spans both columns while its explainer is open.
       el('div', { class: 'intro-options' }, [liftModeBox, cameraBox]),
       el('details', { class: 'intro-keys' }, [
@@ -1483,7 +1581,9 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     update() {
       syncRackLiftHelp(ctx.store.isRackLiftEnabled(), isTouchControlsEnvironment(opts.isMobile));
       syncDriveCameraHelp();
+      syncChaseViewHelp();
       syncCabViewHelp();
+      syncChassisHelp();
       syncDailyHelp();
       syncSpinup();
       const pending = Boolean(ctx.store.ui.pendingDrive);

@@ -93,6 +93,12 @@
     #run .streak {
       font-size: 12px;
     }
+    #run .seg-crisis {
+      padding: 0 7px;
+    }
+    #run .crisis-pill__text {
+      font-size: 11px;
+    }
 
     /* Contracts card collapses into a compact single-line top-right pill by default on mobile */
     #contracts.collapsed {
