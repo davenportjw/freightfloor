@@ -3,8 +3,19 @@
  * (`dailyInfo`, `DAILY_EFFECTS`); the server stamps the run's `dailyKey`. These helpers only
  * describe the day for the HUD and keep a per-browser "today's best" until `/api/daily` lands.
  */
-import { dayKey, type DailyBoardResponse, type DailyInfo } from '@warehouse/protocol';
+import {
+  dayKey,
+  type DailyBoardResponse,
+  type DailyGhostsResponse,
+  type DailyInfo,
+} from '@warehouse/protocol';
 import { dailyInfo, type Vehicle } from '@warehouse/sim';
+import {
+  DAILY_GHOST_MODES,
+  dailyGhostModeLabel,
+  type DailyGhostMode,
+} from '../render/ghost.js';
+import { el, setText } from './dom.js';
 import type { StorageLike } from './panel.js';
 
 export const DAILY_BEST_KEY = 'warehouse.daily.best';
@@ -107,4 +118,171 @@ export function dailyYouText(board: DailyBoardResponse | null | undefined, key: 
 export function dailyBoardKey(board: DailyBoardResponse | null | undefined): string {
   if (!board) return '';
   return `${board.dayKey}|${board.total}|${board.top.map((r) => `${r.publicId}:${r.pts}`).join(',')}|${board.you?.rank ?? ''}:${board.you?.pts ?? ''}`;
+}
+
+// ============================================================================
+// Daily Shift Ghost Selector Pill & Real Availability Indicator (Wave 2 Lane 2B)
+// ============================================================================
+
+export const DAILY_GHOST_MODE_KEY = 'warehouse.daily.ghostMode';
+
+/** Read persisted Daily Shift ghost mode (`leader` | `mine` | `off`), defaulting to `'leader'`. */
+export function loadDailyGhostMode(storage: StorageLike | null | undefined): DailyGhostMode {
+  try {
+    const raw = storage?.getItem(DAILY_GHOST_MODE_KEY);
+    return (DAILY_GHOST_MODES as readonly string[]).includes(raw ?? '')
+      ? (raw as DailyGhostMode)
+      : 'leader';
+  } catch {
+    return 'leader';
+  }
+}
+
+/** Persist the selected Daily Shift ghost mode. */
+export function saveDailyGhostMode(
+  storage: StorageLike | null | undefined,
+  mode: DailyGhostMode,
+): void {
+  try {
+    storage?.setItem(DAILY_GHOST_MODE_KEY, mode);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+export interface DailyGhostAvailability {
+  hasLeader: boolean;
+  hasMyBest: boolean;
+  /** Compact leader availability status (real server track only; never fabricated). */
+  leaderText: string;
+  /** Compact personal best ghost text, or `null` when none exists yet today. */
+  myBestText: string | null;
+  /** True when the currently selected mode has at least one real ghost track to render. */
+  activeAvailable: boolean;
+}
+
+/**
+ * Pure viewmodel describing real Daily Shift ghost availability for `key`.
+ * Never fabricates a ghost when `ghosts` is absent, for a different day, or lacks tracks.
+ */
+export function dailyGhostAvailability(
+  ghosts: DailyGhostsResponse | null | undefined,
+  key: string,
+  mode: DailyGhostMode,
+): DailyGhostAvailability {
+  const sameDay = Boolean(ghosts && ghosts.dayKey === key);
+  const leader = sameDay && ghosts?.leader && ghosts.leader.track ? ghosts.leader : null;
+  const myBest = sameDay && ghosts?.myBest && ghosts.myBest.track ? ghosts.myBest : null;
+
+  const hasLeader = leader !== null;
+  const hasMyBest = myBest !== null;
+  const leaderText = leader
+    ? `#1 ${leader.name} · ${Math.round(leader.score)} pts`
+    : 'No leader ghost yet';
+  const myBestText = myBest ? `My Best · ${Math.round(myBest.score)} pts` : null;
+
+  const activeAvailable =
+    mode === 'off' ? false : mode === 'mine' ? hasMyBest : hasLeader || hasMyBest;
+
+  return {
+    hasLeader,
+    hasMyBest,
+    leaderText,
+    myBestText,
+    activeAvailable,
+  };
+}
+
+export interface DailyGhostPillCallbacks {
+  onSelectMode: (mode: DailyGhostMode) => void;
+}
+
+export interface DailyGhostPillView {
+  readonly el: HTMLElement;
+  update(
+    mode: DailyGhostMode,
+    ghosts: DailyGhostsResponse | null | undefined,
+    key: string,
+  ): void;
+}
+
+/**
+ * Compact Daily Shift ghost selector pill (`Ghost: #1 · My Best · Off`) plus a real leader
+ * ghost availability indicator. Keeps button nodes stable across 10 Hz HUD refreshes so clicks
+ * are never dropped.
+ */
+export function createDailyGhostPill(callbacks: DailyGhostPillCallbacks): DailyGhostPillView {
+  const prefixEl = el('span', { class: 'daily-ghost-pill__label', text: 'Ghost:' });
+  const btnMap = new Map<DailyGhostMode, HTMLButtonElement>();
+  const modeButtons = DAILY_GHOST_MODES.map((m) => {
+    const b = el('button', {
+      class: 'daily-ghost-pill__opt',
+      text: dailyGhostModeLabel(m),
+      title: `Show Daily Ghost: ${dailyGhostModeLabel(m)} (G to cycle)`,
+      attrs: {
+        type: 'button',
+        'data-ghost-mode': m,
+        'aria-pressed': 'false',
+      },
+      onClick: () => callbacks.onSelectMode(m),
+    });
+    btnMap.set(m, b);
+    return b;
+  });
+
+  const groupEl = el(
+    'span',
+    {
+      class: 'daily-ghost-pill__group',
+      attrs: { role: 'group', 'aria-label': 'Daily Shift ghost selector' },
+    },
+    modeButtons,
+  );
+
+  const statusEl = el('span', {
+    class: 'daily-ghost-pill__status',
+    text: 'No leader ghost yet',
+    attrs: { 'data-role': 'daily-ghost-status' },
+  });
+
+  const root = el(
+    'div',
+    {
+      class: 'daily-ghost-pill',
+      attrs: { 'data-role': 'daily-ghost-pill' },
+    },
+    [prefixEl, groupEl, statusEl],
+  );
+
+  let lastKey = '';
+
+  return {
+    el: root,
+    update(mode, ghosts, key) {
+      const avail = dailyGhostAvailability(ghosts, key, mode);
+      const sig = `${mode}|${avail.hasLeader ? 1 : 0}|${avail.hasMyBest ? 1 : 0}|${avail.leaderText}|${avail.myBestText ?? ''}`;
+      if (sig === lastKey) return;
+      lastKey = sig;
+
+      for (const m of DAILY_GHOST_MODES) {
+        const b = btnMap.get(m);
+        if (!b) continue;
+        const active = m === mode;
+        b.className = active ? 'daily-ghost-pill__opt on' : 'daily-ghost-pill__opt';
+        b.setAttribute('aria-pressed', String(active));
+      }
+
+      const statusText =
+        mode === 'off'
+          ? 'Off'
+          : mode === 'mine'
+            ? (avail.myBestText ?? 'No personal ghost yet')
+            : avail.leaderText;
+      setText(statusEl, statusText);
+      statusEl.className = avail.activeAvailable
+        ? 'daily-ghost-pill__status live'
+        : 'daily-ghost-pill__status empty';
+      root.setAttribute('data-leader-available', String(avail.hasLeader));
+    },
+  };
 }
