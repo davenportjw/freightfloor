@@ -34,6 +34,7 @@ import {
   MIN_AUTONOMOUS_AGENTS,
   SITE_LIMITS,
   createSiteServer,
+  parseRackLiftMinigameFlag,
   type BrainModelClient,
   type SiteServerInstance,
 } from '../src/index.js';
@@ -163,6 +164,25 @@ describe('UI-parity protocol additions (server wiring)', () => {
     expect(c.welcome()!.limits.dispatchersCall).toBe(false);
   });
 
+  it('welcome.limits.rackLiftMinigame defaults on and honors explicit false/0 override', async () => {
+    expect(parseRackLiftMinigameFlag({})).toBe(true);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: '' })).toBe(true);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: '1' })).toBe(true);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: 'true' })).toBe(true);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: '0' })).toBe(false);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: 'false' })).toBe(false);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: 'FALSE' })).toBe(false);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: 'off' })).toBe(false);
+    expect(parseRackLiftMinigameFlag({ ENABLE_RACK_LIFT_MINIGAME: 'no' })).toBe(false);
+
+    const { server, wsUrl } = await boot({ enableRackLiftMinigame: false });
+    const c = await connect(wsUrl, 'client-ui-rl-off', 'RackOff');
+    clients.push(c);
+    expect(c.welcome()!.limits.rackLiftMinigame).toBe(false);
+    expect(server.world.rackLiftMinigame).toBe(false);
+    expect(server.world.rackLiftMinigameKillSwitch).toBe(true);
+  });
+
   it('welcome carries real limits and a snapshot without other players’ hands; HTTP snapshots strip human hands', async () => {
     const { server, baseUrl, wsUrl } = await boot();
     const [a, b] = await two(wsUrl);
@@ -188,7 +208,7 @@ describe('UI-parity protocol additions (server wiring)', () => {
       coneTtlGameMin: CONE_EXPIRY_SEC,
       dispatchMaxCount: DISPATCH_MAX_COUNT,
       nlPerMinute: PLAYER_RATE_LIMIT_PER_MIN,
-      rackLiftMinigame: false,
+      rackLiftMinigame: true,
       dispatchersCall: true,
     });
     const cards = wb.snapshot.cards as Record<string, { ai?: boolean }>;

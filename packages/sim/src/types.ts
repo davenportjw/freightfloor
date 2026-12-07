@@ -1,4 +1,10 @@
-import type { DailyModifierId } from '@warehouse/protocol';
+import type {
+  ActiveCrisis,
+  CargoTrait,
+  CosmeticLoadout,
+  DailyModifierId,
+  ForkliftClass,
+} from '@warehouse/protocol';
 
 export const SIM_VERSION = 5;
 
@@ -289,6 +295,24 @@ export interface BayState {
   label: string;
 }
 
+/** Optional timed acceptance or bonus window for a dock bay. */
+export interface BayWindow {
+  /** Game time (`world.t`) when this window opens. */
+  openAt?: number;
+  /** Game time (`world.t`) when this window closes. */
+  closesAt?: number;
+  /** Periodic cycle length in game-minutes (mirrors `TrialWindow`). */
+  period?: number;
+  /** Open duration at the start of each cycle in game-minutes. */
+  open?: number;
+  /** Clock offset in game-minutes. */
+  offset?: number;
+  /** Optional payout multiplier while the window is open. */
+  multiplier?: number;
+  /** Optional HUD label for the active bay window. */
+  label?: string;
+}
+
 export interface Order {
   id: number;
   sku: string;
@@ -336,6 +360,12 @@ export interface Order {
   xdockDue?: number | null;
   /** Dispatcher's Call challenge id whose executed dispatch moved / created this order. */
   dispatchCallId?: string | null;
+  /** Cargo physical/gameplay trait (defaults to `'standard'`). */
+  trait?: CargoTrait;
+  /** Normalized freshness (0..1) for perishable cargo. */
+  freshness?: number;
+  /** Game time (`world.t`) when `freshness` was last updated. */
+  freshnessAt?: number;
 }
 
 /** Fare colour class: 🟢 short hop, 🟡 cross-floor, 🔴 long haul / P0, 🟣 contract. */
@@ -682,6 +712,24 @@ export interface Vehicle {
   runPausedLeft?: number | null;
   /** AI run/score stats saved by `takeWheel` and restored by `release`. */
   aiStash?: AiRunStash | null;
+  /** Selected forklift chassis class (`counterbalance`, `reach`, `speedster`). */
+  chassis?: ForkliftClass;
+  /** Equipped player cosmetic loadout. */
+  cosmetics?: CosmeticLoadout;
+  /** Current lateral load sway value. */
+  sway?: number;
+  /** Current lateral load sway velocity. */
+  swayVel?: number;
+  /** Normalized load sway tip warning (0..1). */
+  swayWarn?: number;
+  /** Consecutive near-miss boost streak count. */
+  nearMissStreak?: number;
+  /** Per-vehicle near-miss cooldown expiration game times keyed by other vehicle id. */
+  nearMissCooldowns?: Record<string, number>;
+  /** Game time until the Blitz buzzer-beater grace window expires (null when inactive). */
+  buzzerGraceUntil?: number | null;
+  /** Game time of this vehicle's most recent horn honk. */
+  honkAt?: number;
 }
 
 /** AI vehicle stats snapshotted when a human takes the wheel (restored on release). */
@@ -1000,9 +1048,19 @@ export interface HallEntry {
   diff: DifficultyKey;
 }
 
+export type SimEventKind =
+  | 'near_miss_boost'
+  | 'crisis_start'
+  | 'crisis_end'
+  | 'buzzer_beater'
+  | 'honk'
+  | 'scrape'
+  | (string & {});
+
 export interface SimEvent {
   t: number;
-  type: string;
+  type: SimEventKind;
+  kind?: SimEventKind;
   text: string;
   [key: string]: unknown;
 }
@@ -1195,10 +1253,16 @@ export interface World {
   decisions: DecisionJournalEntry[]; // Alias to decisionJournal
   players: Map<string, PlayerSession>;
   completedRuns?: CompletedRunRecord[];
-  /** Opt-in feature flag for the Rack Height Fork-Lift Minigame (default false). */
+  /** Feature flag for the Rack Height Fork-Lift Minigame (default true on site servers). */
   rackLiftMinigame?: boolean;
   /** Emergency kill-switch to ignore client-supplied forkHeight even when sent. */
   rackLiftMinigameKillSwitch?: boolean;
+  /** Active floor-wide crisis event (null when calm). */
+  activeCrisis?: ActiveCrisis | null;
+  /** Game time (`world.t`) when the next floor crisis may trigger. */
+  nextCrisisAt?: number;
+  /** Timed bay acceptance/bonus windows keyed by bay id. */
+  bayWindows?: Record<string, BayWindow>;
   /** Optional convenience RNG method bound to this world. */
   rng?: () => number;
 }
@@ -1253,6 +1317,9 @@ export interface WorldSnapshotV5 {
   players: Array<[string, PlayerSession]>;
   heat: number[];
   completedRuns?: CompletedRunRecord[];
+  activeCrisis?: ActiveCrisis | null;
+  nextCrisisAt?: number;
+  bayWindows?: Record<string, BayWindow>;
 }
 
 export type DispatchSourceZone =

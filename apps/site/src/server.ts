@@ -47,6 +47,7 @@ import {
   WS_MAX_PAYLOAD_BYTES,
   broadcastToClients,
   logAsyncError,
+  parseRackLiftMinigameFlag,
   sendToVehicleDriver,
   type ConnectedClient,
   type SiteServerContext,
@@ -75,6 +76,7 @@ export {
   DEFAULT_WIND_DOWN_MAX_MS,
   FLOOR_ORDERS_INTERVAL_MS,
   DEFAULT_TICKET_SECRET,
+  parseRackLiftMinigameFlag,
   pruneReceivedTransferIds,
   SITE_LIMITS,
   type TransferPushTokenVerifier,
@@ -125,9 +127,7 @@ export async function createSiteServer(
       process.env.REQUIRE_PROXY_AUTH === '1' ||
       process.env.REQUIRE_PROXY_AUTH === 'true');
   const enableRackLiftMinigame =
-    options.enableRackLiftMinigame ??
-    (process.env.ENABLE_RACK_LIFT_MINIGAME === '1' ||
-      process.env.ENABLE_RACK_LIFT_MINIGAME === 'true');
+    options.enableRackLiftMinigame ?? parseRackLiftMinigameFlag();
   const enableDispatchersCall = options.enableDispatchersCall ?? parseDispatchersCallFlag();
   // Fail loudly at startup if GEMINI_MODEL is not an allowed model.
   const geminiModel = resolveGeminiModel(process.env.GEMINI_MODEL);

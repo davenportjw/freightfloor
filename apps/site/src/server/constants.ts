@@ -113,10 +113,22 @@ export const SITE_LIMITS: SiteLimits = {
   coneTtlGameMin: CONE_EXPIRY_SEC,
   dispatchMaxCount: DISPATCH_MAX_COUNT,
   nlPerMinute: PLAYER_RATE_LIMIT_PER_MIN,
-  rackLiftMinigame: false,
+  /** Default on; the welcome carries the live `ENABLE_RACK_LIFT_MINIGAME` value. */
+  rackLiftMinigame: true,
   /** Default on; the welcome carries the live `ENABLE_DISPATCHERS_CALL` value. */
   dispatchersCall: true,
 };
+
+/**
+ * `ENABLE_RACK_LIFT_MINIGAME` — default ON; `0|false|off|no` switches it off cleanly.
+ */
+export function parseRackLiftMinigameFlag(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = env.ENABLE_RACK_LIFT_MINIGAME;
+  if (raw == null || raw.trim() === '') return true;
+  return !['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase());
+}
 
 /** Drop the oldest received-transfer ids (Set keeps insertion order) beyond `max`. */
 export function pruneReceivedTransferIds(
@@ -341,7 +353,7 @@ export interface SiteServerOptions {
    */
   requireProxyAuth?: boolean;
   /**
-   * Opt-in feature flag for the Rack Height Fork-Lift Minigame (ENABLE_RACK_LIFT_MINIGAME).
+   * Feature flag for the Rack Height Fork-Lift Minigame (ENABLE_RACK_LIFT_MINIGAME, default on; `0|false|off|no` disables).
    */
   enableRackLiftMinigame?: boolean;
   /**

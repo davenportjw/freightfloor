@@ -2,6 +2,12 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { DayKeySchema } from './calendar.js';
 import { PhaseSchema, RunModeSchema } from './constants.js';
+import {
+  CosmeticCatalogItemSchema,
+  CosmeticLoadoutSchema,
+  PlayerMasteryStatsSchema,
+  UnlockedCosmeticsSchema,
+} from './cosmetics.js';
 import { DailyModifierIdSchema, DailyModifierSchema } from './daily.js';
 import { SiteIdSchema, type SiteId } from './sites.js';
 
@@ -421,3 +427,15 @@ export const TrialGhostsResponseSchema = z.object({
   next: TrialGhostSchema.nullable(),
 });
 export type TrialGhostsResponse = z.infer<typeof TrialGhostsResponseSchema>;
+
+// ============================================================================
+// Player Mastery & Cosmetics Profile (`/api/profile/cosmetics`)
+// ============================================================================
+
+export const ProfileCosmeticsResponseSchema = z.object({
+  unlocked: UnlockedCosmeticsSchema,
+  equipped: CosmeticLoadoutSchema,
+  stats: PlayerMasteryStatsSchema,
+  catalog: z.array(CosmeticCatalogItemSchema),
+});
+export type ProfileCosmeticsResponse = z.infer<typeof ProfileCosmeticsResponseSchema>;

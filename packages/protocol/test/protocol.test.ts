@@ -247,6 +247,12 @@ describe('@warehouse/protocol', () => {
       { type: 'setRunMode' as const, mode: 'freerange' as const },
       { type: 'acceptRelocation' as const, targetSite: 'slc-2' as const },
       { type: 'dispatchersCallPref' as const, enabled: false },
+      { type: 'setChassis' as const, chassis: 'speedster' as const },
+      {
+        type: 'setCosmetics' as const,
+        cosmetics: { livery: 'standard', hat: 'standard', beacon: 'amber', horn: 'beep' },
+      },
+      { type: 'honk' as const },
     ];
 
     it('parses every valid ClientMessage variant', () => {

@@ -4,11 +4,15 @@ import {
   DispatchersCallRevealMessageSchema,
 } from './a2ui.js';
 import {
+  ActiveCrisisSchema,
+  CargoTraitSchema,
   DecisionKindSchema,
+  ForkliftClassSchema,
   MAX_PATH_WAYPOINTS,
   PhaseSchema,
   RunModeSchema,
 } from './constants.js';
+import { CosmeticLoadoutSchema } from './cosmetics.js';
 import { SiteIdSchema } from './sites.js';
 import { AgentDirectiveSchema } from './wsClient.js';
 
@@ -196,6 +200,20 @@ export const QuantisedVehicleDeltaSchema = z.object({
   autopilot: z.boolean().optional(),
   /** Active Co-Pilot / Agent Designer directive on this vehicle. */
   directive: AgentDirectiveSchema.nullable().optional(),
+  /** Selected forklift chassis class (`counterbalance`, `reach`, `speedster`). */
+  chassis: ForkliftClassSchema.optional(),
+  /** Equipped player cosmetic loadout. */
+  cosmetics: CosmeticLoadoutSchema.optional(),
+  /** Current lateral load sway value. */
+  sway: z.number().optional(),
+  /** Normalized load sway tip warning (0..1). */
+  swayWarn: z.number().min(0).max(1).optional(),
+  /** Consecutive near-miss boost streak count. */
+  nearMissStreak: z.number().int().nonnegative().optional(),
+  /** Game time until the Blitz buzzer-beater grace window expires (null when inactive). */
+  buzzerGraceUntil: z.number().nullable().optional(),
+  /** Game time of this vehicle's most recent horn honk. */
+  honkAt: z.number().optional(),
 });
 export const VehicleDeltaSchema = QuantisedVehicleDeltaSchema;
 export const WireVehicleSchema = QuantisedVehicleDeltaSchema;
@@ -231,7 +249,7 @@ export const SiteLimitsSchema = z.object({
   dispatchMaxCount: z.number().int().positive().optional(),
   /** `nlCommand` budget per player per real minute (armor `PLAYER_RATE_LIMIT_PER_MIN`). */
   nlPerMinute: z.number().int().positive().optional(),
-  /** Opt-in feature flag for the Rack Height Fork-Lift Minigame (site `FEATURE_RACK_LIFT_MINIGAME`). */
+  /** Feature flag for the Rack Height Fork-Lift Minigame (site `ENABLE_RACK_LIFT_MINIGAME`, default on). */
   rackLiftMinigame: z.boolean().optional(),
   /** Dispatcher's Call minigame enabled on this site (site `ENABLE_DISPATCHERS_CALL`, default on). */
   dispatchersCall: z.boolean().optional(),
@@ -255,11 +273,39 @@ export const FloorOrdersStatusSchema = z.object({
 });
 export type FloorOrdersStatus = z.infer<typeof FloorOrdersStatusSchema>;
 
+/** Wire order entry in `delta.orders` (backwards-compatible passthrough with typed cargo trait / freshness). */
+export const OrderDeltaSchema = z
+  .object({
+    id: z.number().int().nonnegative(),
+    sku: z.string().optional(),
+    slot: SlotSchema.optional(),
+    bay: z.string().optional(),
+    p0: z.boolean().optional(),
+    value: z.number().optional(),
+    created: z.number().optional(),
+    due: z.number().optional(),
+    state: z.enum(['open', 'claimed', 'picked', 'done']).optional(),
+    claimant: z.string().nullable().optional(),
+    card: z.string().nullable().optional(),
+    trait: CargoTraitSchema.optional(),
+    freshness: z.number().min(0).max(1).optional(),
+  })
+  .passthrough();
+export type OrderDelta = z.infer<typeof OrderDeltaSchema>;
+
+/** Backwards-compatible world snapshot envelope validating typed world extensions such as `activeCrisis`. */
+export const WorldSnapshotDeltaSchema = z
+  .object({
+    activeCrisis: ActiveCrisisSchema.nullable().optional(),
+  })
+  .passthrough();
+export type WorldSnapshotDelta = z.infer<typeof WorldSnapshotDeltaSchema>;
+
 export const WelcomeMessageSchema = z.object({
   type: z.literal('welcome'),
   role: z.enum(['driver', 'spectator']).optional(),
   you: PlayerSessionInfoSchema,
-  snapshot: z.any(),
+  snapshot: WorldSnapshotDeltaSchema as unknown as z.ZodType<any, z.ZodTypeDef, any>,
   limits: SiteLimitsSchema.optional(),
   /** Recipient's own Floor-order state at join time. */
   floorOrders: FloorOrdersStatusSchema.optional(),
@@ -466,7 +512,7 @@ export const DeltaMessageSchema = z.object({
   type: z.literal('delta'),
   t: z.number(),
   vehicles: z.array(QuantisedVehicleDeltaSchema),
-  orders: z.array(z.any()).optional(),
+  orders: z.array(OrderDeltaSchema as unknown as z.ZodType<any, z.ZodTypeDef, OrderDelta>).optional(),
   hazards: z.array(z.any()).optional(),
   cones: z.array(z.string()).optional(),
   bays: z.array(z.any()).optional(),
@@ -480,6 +526,8 @@ export const DeltaMessageSchema = z.object({
   floorOrders: FloorOrdersStatusSchema.optional(),
   difficulty: z.any().optional(),
   tier: z.number().optional(),
+  /** Active floor-wide crisis event (null when cleared). */
+  activeCrisis: ActiveCrisisSchema.nullable().optional(),
 });
 export type DeltaMessage = z.infer<typeof DeltaMessageSchema>;
 

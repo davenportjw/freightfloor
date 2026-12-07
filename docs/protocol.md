@@ -159,7 +159,10 @@ type ClientMessage =
   | { type: 'a2uiAction'; screenId: string; actionId: string; dispatch?: DispatchParams; managerOp?: ManagerOp }
   | { type: 'setRunMode'; mode: RunMode }
   | { type: 'acceptRelocation'; targetSite: SiteId }
-  | { type: 'dispatchersCallPref'; enabled: boolean };
+  | { type: 'dispatchersCallPref'; enabled: boolean }
+  | { type: 'setChassis'; chassis: ForkliftClass }
+  | { type: 'setCosmetics'; cosmetics: CosmeticLoadout }
+  | { type: 'honk' };
 ```
 
 | `type` | Fields | Description |
@@ -181,6 +184,9 @@ type ClientMessage =
 | `setRunMode` | `mode: 'blitz' \| 'freerange' \| 'daily'` | Switches the driver's active run mode between 3-Minute Blitz (`'blitz'`), Free Range (`'freerange'`) and the Daily Shift (`'daily'`). `isTimedRun(mode)` is true for `'blitz'` and `'daily'` (both run the personal 3-minute clock). |
 | `acceptRelocation` | `targetSite: SiteId` | Accepts a Cross-Site Surge Relocation offer, awarding `+75` relocation bonus points and minting a carry-over ticket to `targetSite`. |
 | `dispatchersCallPref` | `enabled: boolean` | Per-connection opt-out of the Dispatcher's Call minigame (§3.7). The client sends `enabled: false` after `welcome` when the player turned it off. |
+| `setChassis` | `chassis: 'counterbalance' \| 'reach' \| 'speedster'` | Selects the player's forklift chassis class for the next/active run. |
+| `setCosmetics` | `cosmetics: CosmeticLoadout` | Equips a player's unlocked forklift cosmetic loadout (`livery`, `hat`, `beacon`, `horn`); server sanitizes against earned milestones. |
+| `honk` | *(none)* | Sounds the player forklift's equipped horn (rate-limited; broadcasts `honkAt` and a `honk` event). |
 
 ---
 
@@ -244,7 +250,7 @@ Populated from real constants (never hardcoded on the client):
 | `coneTtlGameMin?` | site governance `CONE_EXPIRY_SEC` (60) | Cone lifetime in game-minutes (1 game-minute = 1 real second at 10 Hz). |
 | `dispatchMaxCount?` | protocol `DISPATCH_MAX_COUNT` (8) | Max `DispatchParams.count` (schema cap and sim clamp). |
 | `nlPerMinute?` | armor `PLAYER_RATE_LIMIT_PER_MIN` (6) | `nlCommand` budget per player per real minute (sliding window). |
-| `rackLiftMinigame?` | site `FEATURE_RACK_LIFT_MINIGAME` (`false` default) | Opt-in server default for the Rack Height Fork-Lift Minigame (`ENABLE_RACK_LIFT_MINIGAME=1\|true`). |
+| `rackLiftMinigame?` | site `ENABLE_RACK_LIFT_MINIGAME` (`true` default; `0\|false\|off\|no` disables) | Server default for the Rack Height Fork-Lift Minigame. |
 | `dispatchersCall?` | site `ENABLE_DISPATCHERS_CALL` (`true` default; `0\|false\|off\|no` disables) | Whether this site offers the Dispatcher's Call minigame (§3.7). |
 
 ### 3.2 Full-delta additions

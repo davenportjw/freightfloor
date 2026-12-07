@@ -71,9 +71,9 @@ variable "queue_scale_threshold" {
 }
 
 variable "enable_rack_lift_minigame" {
-  description = "Opt-in feature flag to enable the Rack Height Fork-Lift Minigame on regional site shards"
+  description = "Feature flag to enable the Rack Height Fork-Lift Minigame on regional site shards"
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "enable_dispatchers_call" {

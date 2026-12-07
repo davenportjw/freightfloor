@@ -187,3 +187,34 @@ export function isTimedRun(mode: RunMode | null | undefined): boolean {
 export const FREE_RANGE_SOFT_CAP = 26;
 export const FREE_RANGE_HARD_CAP = 30;
 export const RELOCATION_BONUS_PTS = 75;
+
+// ============================================================================
+// Wave 1 Gameplay Contracts: Forklift Classes, Cargo Traits & Floor Crises
+// ============================================================================
+
+export const FORKLIFT_CLASSES = ['counterbalance', 'reach', 'speedster'] as const;
+export const ForkliftClassSchema = z.enum(FORKLIFT_CLASSES);
+export type ForkliftClass = z.infer<typeof ForkliftClassSchema>;
+
+export const CARGO_TRAITS = ['standard', 'fragile', 'heavy', 'perishable', 'hazmat'] as const;
+export const CargoTraitSchema = z.enum(CARGO_TRAITS);
+export type CargoTrait = z.infer<typeof CargoTraitSchema>;
+
+export const FLOOR_CRISIS_KINDS = [
+  'express_convoy',
+  'brownout',
+  'xdock_surge',
+  'hazmat_leak',
+] as const;
+export const FloorCrisisKindSchema = z.enum(FLOOR_CRISIS_KINDS);
+export type FloorCrisisKind = z.infer<typeof FloorCrisisKindSchema>;
+
+export const ActiveCrisisSchema = z.object({
+  kind: FloorCrisisKindSchema,
+  label: z.string(),
+  startedAt: z.number(),
+  endsAt: z.number(),
+  targetBays: z.array(z.string()),
+  multiplier: z.number().positive(),
+});
+export type ActiveCrisis = z.infer<typeof ActiveCrisisSchema>;

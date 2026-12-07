@@ -2,9 +2,11 @@ import { z } from 'zod';
 import {
   DifficultyLevelSchema,
   DispatchParamsSchema,
+  ForkliftClassSchema,
   ManagerOpSchema,
   RunModeSchema,
 } from './constants.js';
+import { CosmeticLoadoutSchema } from './cosmetics.js';
 import { SiteIdSchema } from './sites.js';
 
 // ============================================================================
@@ -220,6 +222,23 @@ export const DispatchersCallPrefMessageSchema = z.object({
 });
 export type DispatchersCallPrefMessage = z.infer<typeof DispatchersCallPrefMessageSchema>;
 
+export const SetChassisMessageSchema = z.object({
+  type: z.literal('setChassis'),
+  chassis: ForkliftClassSchema,
+});
+export type SetChassisMessage = z.infer<typeof SetChassisMessageSchema>;
+
+export const SetCosmeticsMessageSchema = z.object({
+  type: z.literal('setCosmetics'),
+  cosmetics: CosmeticLoadoutSchema,
+});
+export type SetCosmeticsMessage = z.infer<typeof SetCosmeticsMessageSchema>;
+
+export const HonkMessageSchema = z.object({
+  type: z.literal('honk'),
+});
+export type HonkMessage = z.infer<typeof HonkMessageSchema>;
+
 export const ClientMessageSchema = z
   .discriminatedUnion('type', [
     HelloMessageSchema,
@@ -239,6 +258,9 @@ export const ClientMessageSchema = z
     SetRunModeMessageSchema,
     AcceptRelocationMessageSchema,
     DispatchersCallPrefMessageSchema,
+    SetChassisMessageSchema,
+    SetCosmeticsMessageSchema,
+    HonkMessageSchema,
   ])
   .superRefine((m, ctx) => {
     if (
@@ -271,4 +293,7 @@ export const CLIENT_MESSAGE_TYPES = [
   'setRunMode',
   'acceptRelocation',
   'dispatchersCallPref',
+  'setChassis',
+  'setCosmetics',
+  'honk',
 ] as const;
