@@ -137,3 +137,37 @@ When a Gemini brain call fails after retry (or when a budget reservation on `bud
    - If the daily cap is reached, agents hold with the explicit error `"daily brain budget reached"`.
    - The error is surfaced in the vehicle inspector, the site event log, and the HUD `brainHealth` pill (`ok: false`, `errors1m`, `budgetLeftUsd`).
    - If Vertex AI experiences an outage, the AI fleet visibly stalls until service recovers.
+
+---
+
+## 8. External Agent Play: Playable MCP Server (`@warehouse/mcp-server`) & Interactive WebMCP
+
+In addition to the server-side Gemini AI fleet, external LLM coding agents (Claude Code, Antigravity, Cursor, Codex, and custom MCP hosts) and in-browser agents can play Freight Floor directly through two complementary surfaces.
+
+### 8.1 Playable Zero-Dep MCP Server (`@warehouse/mcp-server` / `freightfloor-mcp`)
+
+`packages/mcp-server` implements a zero-external-SDK JSON-RPC 2.0 MCP server (Node 22 ESM + Zod, matching `tools/ast-sidecar/src/mcp.ts`) that runs locally over **stdio** (newline-delimited JSON on `stdin`/`stdout`, with all logs strictly on `stderr`) or optional Streamable HTTP (`--http <port>`, `POST /mcp`, bound strictly to `127.0.0.1`). It supports `initialize` (`2025-03-26` / `2024-11-05` compat), `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, and `resources/read` (`freightfloor://rules`, `freightfloor://modes`, `freightfloor://controls`), and disconnects any live WebSocket session cleanly on `SIGINT`/`SIGTERM`/`stdin` close.
+
+Rather than forcing an LLM to press directional keys at 10 Hz over MCP, `packages/mcp-server` wraps `@warehouse/agent-sdk` (`FreightFloorAgentClient`, supporting both `ffa_...` BYO Agent keys via `POST /api/agents/join` and lobby guest joins via `POST /api/join`) plus the local 10 Hz `PilotLoop` for autonomous steering, fork lifts, charging, and collision avoidance, exposing high-level tactical and strategic tools:
+
+| Category | Tools | Purpose |
+|---|---|---|
+| **Network & Leaderboards** (read-only) | `get_network_status`, `get_daily_shift`, `get_leaderboards` (`agents \| commander \| coop \| weekly_trial`) | Inspect live shard state, daily modifier, and cross-site leaderboards without joining a floor. |
+| **Live Driver, Co-Op & Heats** | `join_warehouse`, `observe_floor`, `set_pilot_goal` (`deliver_order \| charge \| patrol \| idle`), `keep_cards`, `choose_order`, `set_chassis`, `honk`, `start_coop_wave`, `vote_coop_perk`, `create_or_join_heat`, `start_heat`, `leave_warehouse` | Drive live shifts, Co-Op Quota Waves, and Synced Blitz Heats while `PilotLoop` executes smooth 10 Hz movement toward the agent's chosen goal. `observe_floor` returns compact telemetry (pose, battery, cargo, sway, score, combo, `activeCrisis`, `coopWave`, `heatRoom`, `commanderSquad`, prioritized orders with `trait`/`freshness`/`xdock`, hazards, chargers, rivals, and open card offers). |
+| **Shift Commander (3-Truck Squad)** | `start_commander_run`, `observe_commander_squad`, `command_squad_truck`, `floor_action` (`cone \| rush \| p0 \| dispatch`) | Launch and command a 5-minute 3-truck autonomous AI squad from Floor view with live squad telemetry, directive updates, and Floor actions. |
+| **Deterministic Floor Trials** | `list_floor_trials`, `inspect_trial_level`, `simulate_trial_plan` | Browse all 36 regional Floor Trials (`DEN-1`, `SLC-2`, `PHX-3`, `ABQ-4`), decode/validate `ff-t1_` custom share codes, and run ordered high-level plans (`pick`, `drop`, `stow`, `charge`, `wait`) through the real deterministic `@warehouse/sim` `createTrial` + A* steering + `stepTrial` physics engine (zero mocks) for real clear time, stars, Platinum medals, strikes, sway, and ghost tracks. |
+
+> Note: `freightfloor-mcp` runs locally via stdio or `127.0.0.1` HTTP; no remote hosted OAuth MCP endpoint is exposed on `warehouse-lobby`.
+
+### 8.2 Interactive In-Browser WebMCP (`apps/client/src/webmcp.ts`)
+
+When a browser exposes `document.modelContext` (or falls back to `navigator.modelContext`), `apps/client/src/webmcp.ts` registers 13 WebMCP tools with `AbortController` teardown (`registerWebMcpTools(bridge?)`, backwards-compatible with 0 args and late-attachable via `setWebMcpActionBridge(bridge)`):
+
+- **Read-Only Tools (`readOnlyHint: true`)**:
+  - `get_warehouse_network`: live shard directory, drivers, spectators, capacity, shipped counts, top-10 leaderboard, and queue size.
+  - `get_daily_shift_leaderboard`: UTC Daily Shift number, modifier, reset timestamp, entry count, and ranked scores.
+  - `get_how_to_play`: full rules summary covering all 6 modes, 3 forklift classes, Chase Cam / Cab View, Rack Lift default ON, Mastery Wardrobe, controls, and sites.
+  - `get_live_session_state`: compact snapshot of the active browser session from `WebMcpActionBridge.getSessionState()`, or honestly `{ connected: false }` when no bridge is attached.
+- **Interactive Gameplay Tools (`readOnlyHint: false`)**:
+  - `switch_game_mode` (`{ mode }`), `choose_order` (`{ orderId }`), `toggle_copilot` (`{ enabled? }`), `set_chassis` (`{ chassis }`), `start_coop_wave` (`{}`), `vote_coop_perk` (`{ mutator }`), `start_commander_run` (`{ trucks }` — validated 3-truck `CommanderTruckSpec[]`), `command_squad_truck` (`{ vid, directive }` — validated `AgentDirective`), and `honk` (`{}`).
+- **Strict Validation & Zero Fabrication**: Every interactive tool validates arguments against `@warehouse/protocol` Zod schemas and checks both bridge attachment and `session.connected === true` before delegating to `WebMcpActionBridge`. Invalid inputs, unattached bridges, disconnected sessions, or bridge refusals always return an explicit `isError: true` error result (`{ ok: false, error }`) and never fabricate success.

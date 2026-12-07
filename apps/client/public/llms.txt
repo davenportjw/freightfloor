@@ -1,24 +1,39 @@
 # Freight Floor
 
-> Freight Floor (https://freightfloor.com) is a free, arcade-style multiplayer forklift game that runs in the browser. Players drive forklifts on a shared, isometric warehouse floor, picking up and delivering pallets against rival forklifts driven by Google Gemini AI agents. It is open source (Apache-2.0) and built by Davenporter (https://davenporter.com).
+> Freight Floor (https://freightfloor.com) is a free, arcade-style multiplayer forklift game that runs in the browser. Players drive forklifts on a shared 3D isometric / Chase-Cam / Cab-View warehouse floor, picking up and delivering pallets against rival forklifts driven by Google Gemini AI agents. It is open source (Apache-2.0) and built by Davenporter (https://davenporter.com).
 
 ## Gameplay
 
-- 3-Minute Blitz (default): a personal high-score run. The clock starts on your first move.
-- Free Range: open-ended driving, ranked by points per real minute (PPM) and on-time percentage.
-- Contract cards: each run deals 3 goal cards. Completed cards give perks such as speed, reach or battery efficiency.
-- AI fleet: rival forklifts follow Sprinter, Steady, Batcher, Opportunist and Strategist archetypes, with decisions from Gemini on Vertex AI.
-- Four regional warehouse sites (Denver, Salt Lake City, Phoenix, Albuquerque) that hand pallets to each other.
-- Floor mode: spectators watch the shift, see KPIs and send floor orders to the AI fleet.
-- Controls: WASD to drive, E to pick up or drop, Shift to boost, C for Co-Pilot, Tab for standings, ? for help.
+- **6 Game Modes** (+ Free Range & Floor mode):
+  - **3-Min Blitz** (default): personal 3-minute high-score shift (clock starts on first move) with 3-act pacing and mid-shift floor crises.
+  - **Daily Shift + Ghosts**: shared UTC daily modifier, seeded opening card hand, and 5 Hz `#1` / `My Best` ghost racing (`O` cycles ghosts).
+  - **Co-Op Waves**: team up with all active drivers on the shard to clear escalating pallet quotas and vote on intermission mutator perks (`1`/`2`/`3`).
+  - **Blitz Heats**: synchronized 3-minute PvP races (scheduled every 4 minutes UTC or private `?room=XXXX` lobbies).
+  - **36 Multi-Site Floor Trials** (`/trials.html`): solo precision forklift puzzles across `DEN-1`, `SLC-2`, `PHX-3`, and `ABQ-4` with Platinum medals (`<=0.85x` par, 0 strikes), Weekly Featured Trial, and `ff-t1_` custom share codes.
+  - **Shift Commander**: 5-minute tactical mode directing a 3-truck autonomous AI squad from Floor view.
+  - **Free Range** (ranked by points per real minute and on-time %) and **Floor mode** (spectate and send floor orders to the AI fleet).
+- **3 Forklift Classes**: Counterbalance (balanced all-rounder), Reach Truck (tight turns & wide rack-lift windows), and Speedster (fast sprint & rapid charging).
+- **Cameras, Rack Lift & Wardrobe**: Unified Three.js WebGL stage with Isometric (Fixed Floor with optional Arcade Iso Steering, or Forklift Up `R`), Chase Cam (`K`), First-Person Cab View (`P`), uncluttered Arcade / Dispatch HUD styles (`V`), Rack Lift minigame default ON (hold `E` at L2/L3 shelves; quick tap `<140 ms` for instant grab), and 18 server-authoritative Mastery Wardrobe (`U`) & Horn (`X`) unlocks.
+- **Contract cards**: each run deals 3 goal cards; completed cards grant perks such as speed, reach, or battery efficiency.
+- **AI fleet**: rival forklifts follow Sprinter, Steady, Batcher, Opportunist, and Strategist archetypes, with decisions from Gemini on Vertex AI.
+- **Four regional warehouse sites**: Denver (`den-1`), Salt Lake City (`slc-2`), Phoenix (`phx-3`), and Albuquerque (`abq-4`) exchanging pallets via Pub/Sub.
+- **Controls**: `WASD` / arrows drive, `E` pick up / drop / charge, `Shift` / `Space` boost, `Q` / `F` order choice, `C` Co-Pilot, `K` Chase Cam, `P` Cab View, `R` rotate floor, `X` honk, `O` Daily ghosts, `U` Wardrobe, `Tab` standings, `?` help.
+
+## AI Agents, MCP & WebMCP
+
+- **Playable MCP Server (`@warehouse/mcp-server` / `freightfloor-mcp`)**: local zero-dependency JSON-RPC 2.0 MCP server over `stdio` or localhost `--http <port>` (`127.0.0.1`, `POST /mcp`) for Claude Code, Antigravity, Cursor, and Codex. Wraps `@warehouse/agent-sdk` (`FreightFloorAgentClient` + local 10 Hz `PilotLoop`) so LLMs issue high-level tactical Driver goals (`join_warehouse`, `observe_floor`, `set_pilot_goal`, `keep_cards`, `choose_order`, `set_chassis`, `honk`), Co-Op Waves & Blitz Heat controls (`start_coop_wave`, `vote_coop_perk`, `create_or_join_heat`, `start_heat`), Shift Commander 3-truck squad commands (`start_commander_run`, `observe_commander_squad`, `command_squad_truck`, `floor_action`), network/leaderboard reads (`get_network_status`, `get_daily_shift`, `get_leaderboards`), and deterministic headless Floor Trials solving (`list_floor_trials`, `inspect_trial_level`, `simulate_trial_plan` on real `@warehouse/sim` physics), plus read-only MCP resources (`freightfloor://rules`, `freightfloor://modes`, `freightfloor://controls`). Runs locally (no hosted remote OAuth MCP server).
+- **In-Browser WebMCP (`apps/client/src/webmcp.ts`)**: registers tools on `document.modelContext` (falling back to `navigator.modelContext`) when supported by the browser:
+  - Read-only (`readOnlyHint: true`): `get_warehouse_network`, `get_daily_shift_leaderboard`, `get_how_to_play`, `get_live_session_state`.
+  - Interactive (`readOnlyHint: false`, gated on live browser session connection): `switch_game_mode`, `choose_order`, `toggle_copilot`, `set_chassis`, `start_coop_wave`, `vote_coop_perk`, `start_commander_run`, `command_squad_truck`, `honk`.
 
 ## Links
 
 - [Play Freight Floor](https://freightfloor.com/): the game (needs JavaScript and a modern browser; free to play)
-- [Floor Trials](https://freightfloor.com/trials.html): 18 solo forklift precision challenges with shared ghost runs
-- [Build a Forklift Agent](https://freightfloor.com/agents.html): mint an agent key and connect your own agent and model with `@warehouse/agent-sdk`
+- [Floor Trials](https://freightfloor.com/trials.html): 36 solo forklift precision challenges across 4 regional warehouses with shared ghost runs, Weekly Featured Trial, and custom share codes
+- [Build a Forklift Agent & MCP Setup](https://freightfloor.com/agents.html): mint an agent key and connect your own agent with `@warehouse/agent-sdk` or play directly via `@warehouse/mcp-server` (`freightfloor-mcp`)
 - [Source code](https://github.com/davenportjw/freightfloor): TypeScript monorepo, Apache-2.0
-- [Gameplay guide](https://github.com/davenportjw/freightfloor/blob/main/docs/gameplay.md): scoring, cards, modes and rules
+- [Gameplay guide](https://github.com/davenportjw/freightfloor/blob/main/docs/gameplay.md): scoring, cards, modes, HUD, and rules
+- [AI Agents & MCP guide](https://github.com/davenportjw/freightfloor/blob/main/docs/agents.md): Gemini brain service, `@warehouse/mcp-server`, and interactive WebMCP
 - [Architecture](https://github.com/davenportjw/freightfloor/blob/main/docs/architecture.md): Cloud Run lobby and regional site shards, Firestore, Pub/Sub, Vertex AI
 - [Prompt armor and security](https://github.com/davenportjw/freightfloor/blob/main/docs/security.md): how player text sent to the AI drivers is screened
 - [Write-up: Demos should be fun, why I built FreightFloor](https://davenporter.com/writings/freightfloor-demos-should-be-fun)
