@@ -25,11 +25,14 @@ export interface VisualSettings {
   shiftLighting: boolean;
   /** Client-only visual effects (particles, skid marks, live multiplayer cargo lean). */
   visualFx: boolean;
+  /** WebGL post-processing pipeline (AgX bloom & boost radial speed-vignette; default `true`). */
+  postFx?: boolean;
 }
 
 export const DEFAULT_VISUAL_SETTINGS: Readonly<VisualSettings> = {
   shiftLighting: true,
   visualFx: true,
+  postFx: true,
 };
 
 export type ParticleKind = 'dust' | 'spark' | 'confetti' | 'exhaust' | 'splash' | 'puff';
@@ -85,6 +88,57 @@ export interface ActiveBubble extends RivalBubble {
   born: number;
 }
 
+/** 2D CSS-pixel screen shake offset produced by live impact jolts. */
+export interface ShakeOffset {
+  x: number;
+  y: number;
+}
+
+/** Minimal order appearance metadata preserved for sliding/tumbling cargo micro-animations. */
+export interface CargoVisualMeta {
+  id: number;
+  p0: boolean;
+  isTransfer?: boolean;
+  trait?: 'standard' | 'fragile' | 'heavy' | 'perishable' | 'hazmat';
+  freshness?: number;
+}
+
+/** 160 ms eased pickup/drop slide micro-tween keyed by vehicle id. */
+export interface PalletTween {
+  kind: 'pick' | 'drop';
+  /** Normalized cubic ease-out progress in `[0, 1]` (`1` = settled). */
+  t: number;
+  /** Order appearance metadata for rendering departing drop slides. */
+  order?: CargoVisualMeta;
+  /** Slide origin in grid tiles (`fromX`, `fromY`) and iso-px (`fromZ`). */
+  fromX?: number;
+  fromY?: number;
+  fromZ?: number;
+  /** Slide destination in grid tiles (`toX`, `toY`) and iso-px (`toZ`). */
+  toX?: number;
+  toY?: number;
+  toZ?: number;
+}
+
+/** Active 3D tumbling / bouncing dropped-pallet pose in regular play. */
+export interface LiveTumblePose {
+  orderId: number;
+  order: CargoVisualMeta;
+  /** Current grid coordinates (tiles). */
+  x: number;
+  y: number;
+  /** Current base elevation above floor (iso-px). */
+  z: number;
+  /** Heading rotation (rad). */
+  angle: number;
+  /** Forward/side tumble pitch (rad). */
+  pitch: number;
+  /** Sideways sway tilt in `[-1, 1]` while airborne. */
+  tilt: number;
+  /** Ground shadow scale factor (`0..1`, shrinks with height). */
+  shadowScale: number;
+}
+
 /**
  * Single read-only per-frame presentation snapshot shared across 2D and 3D renderers.
  * Strictly client-visual — never mutates sim state or prediction clocks.
@@ -116,4 +170,16 @@ export interface PresentationFrame {
   reducedMotion: boolean;
   /** Active visual settings applied for this frame. */
   visualSettings: Readonly<VisualSettings>;
+  /** Current live impact camera shake offset in CSS px (`{ x: 0, y: 0 }` when idle or reducedMotion). */
+  shakeOffset?: ShakeOffset;
+  /** True during a brief visual-only impact hitstop freeze frame (false under reducedMotion). */
+  hitstopActive?: boolean;
+  /** Active 160 ms pallet pickup/drop micro-tweens keyed by vehicle id. */
+  palletTweens?: ReadonlyMap<string, PalletTween>;
+  /** Active 160 ms floor pallet pop-in progress (`0..1`) keyed by order id. */
+  floorPalletPops?: ReadonlyMap<number, number>;
+  /** Active 3D tumbling / bouncing dropped pallets in regular play (empty under reducedMotion). */
+  tumbles?: readonly LiveTumblePose[];
+  /** Order IDs currently airborne in `tumbles` so static floor pallets wait until landing. */
+  hiddenTumbleOrderIds?: ReadonlySet<number>;
 }

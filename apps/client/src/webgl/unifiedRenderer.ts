@@ -17,6 +17,7 @@
  */
 import * as THREE from 'three';
 import {
+  BOOST_COLLISION_SPEED,
   evaluateRackLift,
   guide as simGuide,
   isRackSlot,
@@ -70,6 +71,7 @@ import {
 import { Painter } from '../render/painter.js';
 import { PresentationState } from '../render/presentationState.js';
 import {
+  cargoPrims,
   conveyorTotes,
   drawCargoItem,
   drawCharger,
@@ -81,7 +83,16 @@ import {
   NET_COLOR,
   teamColor,
 } from '../render/scenery.js';
-import { dockParts, dockTruckFrame, rigParts, TRAILER_LEN, TRAILER_TOP, type RigBox } from '../render/trucks.js';
+import {
+  dockDoorParts,
+  dockParts,
+  dockTruckFrame,
+  evalDockDoorState,
+  rigParts,
+  TRAILER_LEN,
+  TRAILER_TOP,
+  type RigBox,
+} from '../render/trucks.js';
 import {
   DEFAULT_VISUAL_SETTINGS,
   type MaterialFinish,
@@ -110,6 +121,7 @@ import {
   REST_PITCH,
 } from '../fpv/cabMath.js';
 import { resolveLiftTarget, type LiftTarget } from '../fpv/liftTarget.js';
+import { createBeveledBoxGeometry } from './bevelGeo.js';
 import {
   CabBackdrop,
   computeShiftLighting,
@@ -120,16 +132,22 @@ import {
 import { computeHeadlightOpacity, Fx3DLayer } from './fx3d.js';
 import {
   CameraMorph,
+  CHASE_FOV,
+  ChaseCameraRig,
+  computeBoostFov,
+  computeBoostIsoZoom,
   computeIsoShadowWindow,
-  evalMorphCamera,
+  evalCameraPairMorph,
   projectWorld3D,
   syncOrthoIsoCamera,
   type CabEyePose,
   type CameraMorphMode,
 } from './isoCameraMath.js';
 import { MaterialSuite } from './materials.js';
+import { PostFxPipeline } from './postfx.js';
+import { PuddleBatch3D } from './puddleShader.js';
 
-export type ViewMode = 'iso' | 'cab';
+export type ViewMode = 'iso' | 'chase' | 'cab';
 
 export interface UnifiedRenderOptions extends RenderOptions {
   /**
@@ -162,6 +180,7 @@ export interface UnifiedWebGLRendererInit {
 const M_PER_PX = 1 / ISO_PX_PER_M;
 const SHADOW_MAP_SIZE = 2048;
 const CAB_SHADOW_HALF_M = 16;
+const CHASE_SHADOW_HALF_M = 20;
 const FOLLOW_GLIDE_MS = 700;
 const FOLLOW_GLIDE_TAU_MS = 200;
 const DRAG_THRESHOLD = 4;
@@ -171,6 +190,7 @@ const FINISHES: readonly MaterialFinish[] = ['matte', 'satin', 'metal', 'emissiv
 
 export const ISO_CANVAS_ARIA_LABEL =
   'Warehouse floor. Drag to pan, scroll to zoom, click a vehicle to inspect it.';
+export const CHASE_CANVAS_ARIA_LABEL = 'Chase view: over-the-shoulder forklift camera.';
 export const CAB_CANVAS_ARIA_LABEL = 'Cab view: first-person forklift camera.';
 
 /**
@@ -191,18 +211,24 @@ export interface GlCanvasDomState {
 /** Pure helper computing the required DOM classes, `data-view`, and `aria-label` for `glCanvas`. */
 export function describeGlCanvasDom(viewMode: ViewMode, coneMode = false): GlCanvasDomState {
   const isCab = viewMode === 'cab';
+  const isChase = viewMode === 'chase';
   const classes = ['world-gl'];
   if (isCab) classes.push('cab-canvas');
+  else if (isChase) classes.push('chase-canvas');
   else if (coneMode) classes.push('cone-mode');
   return {
     classes,
     datasetView: viewMode,
-    ariaLabel: isCab ? CAB_CANVAS_ARIA_LABEL : ISO_CANVAS_ARIA_LABEL,
+    ariaLabel: isCab
+      ? CAB_CANVAS_ARIA_LABEL
+      : isChase
+        ? CHASE_CANVAS_ARIA_LABEL
+        : ISO_CANVAS_ARIA_LABEL,
     hasCabClass: isCab,
   };
 }
 
-/** Synchronize `glCanvas` DOM attributes (`world-gl`, `.cab-canvas`, `data-view`, `aria-label`). */
+/** Synchronize `glCanvas` DOM attributes (`world-gl`, `.cab-canvas`, `.chase-canvas`, `data-view`, `aria-label`). */
 export function syncGlCanvasDom(
   el: Pick<HTMLCanvasElement, 'classList' | 'dataset' | 'setAttribute'> &
     Partial<Pick<HTMLCanvasElement, 'getAttribute'>>,
@@ -214,7 +240,11 @@ export function syncGlCanvasDom(
   if (el.classList.contains('cab-canvas') !== desc.hasCabClass) {
     el.classList.toggle('cab-canvas', desc.hasCabClass);
   }
-  const wantCone = !desc.hasCabClass && coneMode;
+  const wantChase = viewMode === 'chase';
+  if (el.classList.contains('chase-canvas') !== wantChase) {
+    el.classList.toggle('chase-canvas', wantChase);
+  }
+  const wantCone = viewMode === 'iso' && coneMode;
   if (el.classList.contains('cone-mode') !== wantCone) {
     el.classList.toggle('cone-mode', wantCone);
   }
@@ -241,13 +271,24 @@ export function computeSmoothShiftTime(
   return base + frac;
 }
 
-/** Effective nightFactor combining shift lighting with optional dark Floor Trials visibility. */
-export function effectiveNightFactor(shiftNightFactor: number, darkVisibility?: number): number {
-  const base = Number.isFinite(shiftNightFactor) ? Math.max(0, Math.min(1, shiftNightFactor)) : 0;
-  if (typeof darkVisibility === 'number' && Number.isFinite(darkVisibility) && darkVisibility > 0) {
-    return Math.max(base, 0.92);
+/**
+ * Effective nightFactor combining shift lighting, Act 2 `'brownout'` floor crises (bumping to
+ * >= 0.68 so headlights, pooled SpotLights, and selective AgX bloom shine while preserving
+ * readability), and optional dark Floor Trials visibility.
+ */
+export function effectiveNightFactor(
+  shiftNightFactor: number,
+  darkVisibility?: number,
+  crisisKind?: string | null,
+): number {
+  let eff = Number.isFinite(shiftNightFactor) ? Math.max(0, Math.min(1, shiftNightFactor)) : 0;
+  if (crisisKind === 'brownout') {
+    eff = Math.max(eff, 0.68);
   }
-  return base;
+  if (typeof darkVisibility === 'number' && Number.isFinite(darkVisibility) && darkVisibility > 0) {
+    eff = Math.max(eff, 0.92);
+  }
+  return eff;
 }
 
 export interface FinishBucketedPrims {
@@ -621,11 +662,14 @@ class FlatBatch {
 /** Record one vehicle part into a prim recorder (wheels as true-scale axle cylinders). */
 function recordPart(rec: PrimRecorder, q: Part, a: number): void {
   const prevMat = rec.material;
+  const prevAlpha = rec.alphaMul;
   rec.material = roleToMaterial(q.role);
+  if (q.alpha !== undefined && q.alpha < 1) rec.alphaMul = prevAlpha * q.alpha;
   const ya = a + (q.yaw ?? 0);
   if (q.shape === 'wheel' && q.axleM !== undefined) rec.axleWheel(q.cx, q.cy, q.len, q.wid, ya, q.axleM, q.hex);
   else if (q.shape === 'cyl') rec.cyl(q.cx, q.cy, q.len / 2, q.z0, q.h, q.hex);
   else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0);
+  rec.alphaMul = prevAlpha;
   rec.material = prevMat;
 }
 
@@ -655,6 +699,8 @@ export class UnifiedWebGLRenderer {
   private readonly forkCam: THREE.PerspectiveCamera;
   private activeCamera: THREE.Camera;
   private readonly morph: CameraMorph;
+  private readonly chaseRig = new ChaseCameraRig();
+  private readonly postfx: PostFxPipeline;
 
   private readonly cam: Camera = { x: 0, y: 0, zoom: 1, rot: 0 };
   private readonly painter: Painter;
@@ -676,7 +722,7 @@ export class UnifiedWebGLRenderer {
   private readonly cabFog: THREE.Fog;
   private readonly bgColor = new THREE.Color(0xcbd5e1);
 
-  private readonly boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  private readonly boxGeo = createBeveledBoxGeometry();
   private readonly cylGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 14);
   private readonly wheelGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 22).rotateX(Math.PI / 2);
 
@@ -692,7 +738,7 @@ export class UnifiedWebGLRenderer {
 
   private readonly shadows: ShadowBatch;
   private readonly rings: FlatBatch;
-  private readonly discs: FlatBatch;
+  private readonly puddles: PuddleBatch3D;
 
   private readonly rec = new PrimRecorder();
   private readonly meRec = new PrimRecorder();
@@ -701,6 +747,7 @@ export class UnifiedWebGLRenderer {
   private floorMat: THREE.MeshStandardMaterial | null = null;
   private floorColorTex: THREE.CanvasTexture | null = null;
   private floorRoughTex: THREE.CanvasTexture | null = null;
+  private floorBumpTex: THREE.CanvasTexture | null = null;
   private readonly ground: THREE.Mesh;
   private readonly guideBeam: THREE.Mesh;
   private readonly laser: THREE.Mesh;
@@ -737,6 +784,10 @@ export class UnifiedWebGLRenderer {
   private pitch = REST_PITCH;
   private lookYaw = 0;
   private lookPitch = 0;
+  private boostVisual = 0;
+  private externalTransform = '';
+  private appliedTransform = '';
+  private readonly dockDoorOpenness = new Map<string, number>();
   private nowMs = 0;
   private lastRenderMs = 0;
   private lastShadowHalfM = -1;
@@ -827,7 +878,11 @@ export class UnifiedWebGLRenderer {
     this.perspCam.layers.enable(1);
     this.forkCam = new THREE.PerspectiveCamera(55, 4 / 3, 0.05, 30);
     this.forkCam.rotation.order = 'YXZ';
-    this.activeCamera = this.viewMode === 'cab' ? this.perspCam : this.orthoCam;
+    this.activeCamera = this.viewMode === 'iso' ? this.orthoCam : this.perspCam;
+
+    this.postfx = new PostFxPipeline(this.gl, this.scene, this.activeCamera, {
+      postFxEnabled: this.visualSettings.postFx !== false,
+    });
 
     // Environment & Lighting.
     // Keep Fog permanently attached from init so switching Iso <-> Cab never triggers full shader
@@ -882,10 +937,10 @@ export class UnifiedWebGLRenderer {
 
     this.shadows = new ShadowBatch(this.scene, 1024);
     this.rings = new FlatBatch(this.scene, new THREE.RingGeometry(0.82, 1, 40), 0.9);
-    this.discs = new FlatBatch(this.scene, new THREE.CircleGeometry(1, 32), 0.55);
+    this.puddles = new PuddleBatch3D(this.scene, 64);
 
     this.backdrop = new CabBackdrop(this.scene);
-    this.backdrop.setVisible(this.viewMode === 'cab');
+    this.backdrop.setVisible(this.viewMode === 'cab' || this.viewMode === 'chase');
     this.fx3d = new Fx3DLayer(this.scene);
 
     // Surrounding yard plane & Cab-mode guidance/lift primitives.
@@ -968,6 +1023,8 @@ export class UnifiedWebGLRenderer {
 
   /** Apply an optional CSS transform (e.g. Floor Trials impact screen shake) to both canvases. */
   setCanvasTransform(transform: string): void {
+    this.externalTransform = transform;
+    this.appliedTransform = transform;
     this.glCanvas.style.transform = transform;
     this.overlay.style.transform = transform;
   }
@@ -998,7 +1055,9 @@ export class UnifiedWebGLRenderer {
     this.visualSettings = {
       shiftLighting: s.shiftLighting ?? this.visualSettings.shiftLighting,
       visualFx: s.visualFx ?? this.visualSettings.visualFx,
+      postFx: s.postFx ?? this.visualSettings.postFx ?? true,
     };
+    this.postfx.setEnabled(this.visualSettings.postFx !== false);
     this.presentation.setVisualSettings(this.visualSettings);
   }
 
@@ -1048,6 +1107,8 @@ export class UnifiedWebGLRenderer {
     this.followId = null;
     this.followZoomTarget = null;
     this.followGlideUntil = 0;
+    this.chaseRig?.reset();
+    this.dockDoorOpenness?.clear();
   }
 
   pushCallout(c: Callout, nowMs: number): void {
@@ -1095,6 +1156,7 @@ export class UnifiedWebGLRenderer {
 
     this.perspCam.aspect = w / h;
     this.perspCam.updateProjectionMatrix();
+    this.postfx.resize(w, h, glDpr);
   }
 
   destroy(): void {
@@ -1113,9 +1175,10 @@ export class UnifiedWebGLRenderer {
 
     this.shadows.dispose();
     this.rings.dispose();
-    this.discs.dispose();
+    this.puddles.dispose();
     this.backdrop.dispose();
     this.fx3d.dispose();
+    this.postfx.dispose();
 
     this.disposeFloor();
     this.envMap?.dispose();
@@ -1178,6 +1241,7 @@ export class UnifiedWebGLRenderer {
     const bcMat = this.fx3d.beacons.mesh.material as THREE.MeshBasicMaterial;
     if (bcMat.map) bcMat.map.needsUpdate = true;
     this.gl.shadowMap.needsUpdate = true;
+    this.postfx.rebuild(this.scene, this.activeCamera);
     this.resize();
   }
 
@@ -1190,10 +1254,12 @@ export class UnifiedWebGLRenderer {
     if (!skipGlDispose) {
       this.floorColorTex?.dispose();
       this.floorRoughTex?.dispose();
+      this.floorBumpTex?.dispose();
       this.floorMat?.dispose();
     }
     this.floorColorTex = null;
     this.floorRoughTex = null;
+    this.floorBumpTex = null;
     this.floorMat = null;
   }
 
@@ -1224,7 +1290,7 @@ export class UnifiedWebGLRenderer {
 
   private updateCursor(): void {
     let c: string;
-    if (this.viewMode === 'cab') {
+    if (this.viewMode === 'cab' || this.viewMode === 'chase') {
       c = this.looking ? 'grabbing' : 'default';
     } else {
       c = this.coneMode ? 'crosshair' : this.drag?.moved ? 'grabbing' : 'grab';
@@ -1238,7 +1304,7 @@ export class UnifiedWebGLRenderer {
   private attachPointer(): void {
     this.on('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (this.viewMode === 'cab') {
+      if (this.viewMode === 'cab' || this.viewMode === 'chase') {
         if (this.looking) return;
         this.looking = { id: e.pointerId, x: e.clientX, y: e.clientY };
         try {
@@ -1280,11 +1346,13 @@ export class UnifiedWebGLRenderer {
     });
 
     this.on('pointermove', (e) => {
-      if (this.viewMode === 'cab') {
+      if (this.viewMode === 'cab' || this.viewMode === 'chase') {
         if (!this.looking || e.pointerId !== this.looking.id) return;
-        const k = (Math.PI / 180) * (CAB_FOV / Math.max(1, this.VH)) * 1.2;
+        const baseFov = this.viewMode === 'chase' ? CHASE_FOV : CAB_FOV;
+        const k = (Math.PI / 180) * (baseFov / Math.max(1, this.VH)) * 1.2;
+        const maxPitch = this.viewMode === 'chase' ? 0.45 : 0.7;
         this.lookYaw = Math.max(-1.9, Math.min(1.9, this.lookYaw - (e.clientX - this.looking.x) * k));
-        this.lookPitch = Math.max(-0.7, Math.min(0.7, this.lookPitch - (e.clientY - this.looking.y) * k));
+        this.lookPitch = Math.max(-maxPitch, Math.min(maxPitch, this.lookPitch - (e.clientY - this.looking.y) * k));
         this.looking.x = e.clientX;
         this.looking.y = e.clientY;
         return;
@@ -1438,10 +1506,10 @@ export class UnifiedWebGLRenderer {
 
     this.staticBatches.fill(bucketPrimsByFinish(rec.prims));
 
-    // Paired procedural color + PBR roughness floor canvases.
+    // Paired procedural color + PBR roughness + grayscale bump floor canvases.
     this.disposeFloor();
     const maxTex = Math.min(4096, this.gl.capabilities.maxTextureSize || 4096);
-    const { colorCanvas, roughnessCanvas } = paintWarehouseFloor(map, world.siteId, {
+    const { colorCanvas, roughnessCanvas, bumpCanvas } = paintWarehouseFloor(map, world.siteId, {
       maxTextureSize: maxTex,
     });
     const maxAniso = Math.min(8, this.gl.capabilities.getMaxAnisotropy());
@@ -1456,7 +1524,16 @@ export class UnifiedWebGLRenderer {
     this.floorRoughTex.anisotropy = maxAniso;
     this.floorRoughTex.needsUpdate = true;
 
-    this.floorMat = this.materials.createFloorMaterial(this.floorColorTex, this.floorRoughTex);
+    this.floorBumpTex = new THREE.CanvasTexture(bumpCanvas);
+    this.floorBumpTex.colorSpace = THREE.NoColorSpace;
+    this.floorBumpTex.anisotropy = maxAniso;
+    this.floorBumpTex.needsUpdate = true;
+
+    this.floorMat = this.materials.createFloorMaterial(
+      this.floorColorTex,
+      this.floorRoughTex,
+      this.floorBumpTex,
+    );
     this.floor = new THREE.Mesh(
       new THREE.PlaneGeometry(map.w * TILE_M, map.h * TILE_M),
       this.floorMat,
@@ -1552,103 +1629,188 @@ export class UnifiedWebGLRenderer {
     const liftTarget = me && liftOn ? resolveLiftTarget(world, me, g, opts.rackLift) : null;
     const showLift = Boolean(liftTarget && (liftTarget.active || g?.inRange));
 
-    // Read-only shift lighting evaluation.
+    // Read-only shift lighting evaluation (incorporating Act 2 brownout & dark trials).
     const shiftEnabled = frame.visualSettings.shiftLighting;
     const smoothShift = computeSmoothShiftTime(world, frame.smoothT);
     const lighting = computeShiftLighting(smoothShift, world.siteId, shiftEnabled);
-    const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility);
-    this.applyLighting(map, world.siteId, lighting, effNight, activeMode, morphT);
+    const crisisKind = world.activeCrisis?.kind ?? null;
+    const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind);
+    this.applyLighting(map, world.siteId, lighting, effNight, activeMode, morphT, crisisKind === 'brownout');
 
-    // Sync orthographic Iso camera & evaluate Cab / Morph perspective camera.
-    syncOrthoIsoCamera(this.orthoCam, this.cam, this.VW, this.VH);
-
-    let cabPose: CabEyePose | null = null;
-    if (me && myPose) {
-      cabPose = this.evaluateCabPose(me, myPose, liftTarget, dtMs, reducedMotion);
-    }
-
-    if (activeMode === 'iso' || !cabPose) {
-      this.activeCamera = this.orthoCam;
-      this.placeIsoSun(map, lighting);
-    } else if (activeMode === 'cab') {
-      this.perspCam.fov = CAB_FOV;
-      this.perspCam.aspect = Math.max(1, this.VW) / Math.max(1, this.VH);
-      this.perspCam.near = 0.05;
-      this.perspCam.far = 140;
-      this.perspCam.position.set(cabPose.x, cabPose.y, cabPose.z);
-      this.perspCam.rotation.set(cabPose.pitch, cabPose.yaw, 0);
-      this.perspCam.updateProjectionMatrix();
-      this.perspCam.updateMatrixWorld();
-      this.activeCamera = this.perspCam;
-      this.placeCabSun(cabPose, lighting);
-    } else {
-      evalMorphCamera(this.perspCam, this.cam, cabPose, morphT, this.VW, this.VH);
-      this.activeCamera = this.perspCam;
-      if (morphT >= 0.5) this.placeCabSun(cabPose, lighting);
-      else this.placeIsoSun(map, lighting);
-    }
-
-    // Dynamic 3D scene batches + Cab-style own-truck rendering (in Cab or late morph).
-    const useCabSelfModel = Boolean(me && myPose && (activeMode === 'cab' || (activeMode === 'morph' && morphT > 0.55)));
-    this.buildDynamic(world, opts, useCabSelfModel ? me! : null, frame, nowMs);
-    if (useCabSelfModel && me && myPose) {
-      this.buildMe(me, myPose, world.siteId, opts, frame, nowMs);
-    } else {
-      this.clearMeBatches();
-    }
-
-    this.buildFloorMarks(world, opts, g, frame, nowMs);
-    if (activeMode === 'cab' && me) {
-      this.placeGuideBeam(g, world, me, frame);
-      this.placeLiftVisuals(me, myPose!, liftTarget, showLift);
-    } else {
-      this.guideBeam.visible = false;
-      this.laser.visible = false;
-      this.laserFace.visible = false;
-      this.slabClean.visible = false;
-      this.slabPerfect.visible = false;
-    }
-
-    // GPU-instanced 3D effects (particles, skids, headlight wedges, beacon & charger halos).
-    const headlightOpacityOverride =
-      opts.darkVisibility && opts.darkVisibility > 0 ? computeHeadlightOpacity(1.0) : undefined;
-    this.fx3d.update(
-      frame.particles,
-      frame.skids,
-      world.vehicles,
-      poses,
-      effNight,
-      reducedMotion || !frame.visualSettings.visualFx,
-      {
-        chargers: map.chargers,
-        nowMs,
-        worldT: world.t,
-        ...(headlightOpacityOverride !== undefined ? { headlightOpacityOverride } : {}),
-      },
+    // Velocity-linked boost intensity (0..1) driving PostFx radial speed-vignette & FOV/zoom kick.
+    const meStunned = me ? world.t < (me.stunnedUntil ?? 0) : false;
+    const boostingNow = Boolean(
+      me &&
+        !meStunned &&
+        (me.input?.boost || (me.human && Math.abs(me.speedNow ?? 0) > BOOST_COLLISION_SPEED)),
     );
+    this.boostVisual = reducedMotion ? 0 : damp(this.boostVisual, boostingNow ? 1 : 0, dtMs, 110);
+    if (this.boostVisual < 0.002) this.boostVisual = 0;
 
-    // Main 3D render pass.
-    this.gl.setViewport(0, 0, this.VW, this.VH);
-    this.gl.setScissorTest(false);
-    this.gl.clear();
-    this.gl.render(this.scene, this.activeCamera);
-
-    // Cab View Fork-Cam Picture-in-Picture pass.
-    const pip =
-      activeMode === 'cab' && me && myPose && showLift && liftTarget && !reducedMotion
-        ? this.pipRect()
-        : null;
-    if (pip && me && myPose) {
-      this.renderForkCam(me, myPose, pip);
+    // Live multiplayer impact shake transform (defers to Floor Trials external transform when set).
+    if (!this.externalTransform) {
+      const off = frame.shakeOffset;
+      const sx = off ? Math.round(off.x * 10) / 10 : 0;
+      const sy = off ? Math.round(off.y * 10) / 10 : 0;
+      const nextTf = sx !== 0 || sy !== 0 ? `translate3d(${sx}px, ${sy}px, 0)` : '';
+      if (nextTf !== this.appliedTransform) {
+        this.appliedTransform = nextTf;
+        this.glCanvas.style.transform = nextTf;
+        this.overlay.style.transform = nextTf;
+      }
     }
 
-    // Transparent 2D overlay pass (strictly uses injected `nowMs`).
-    if (activeMode === 'cab' && me) {
-      this.drawCabOverlay(world, opts, me, g, liftTarget, showLift, pip, frame, nowMs);
-    } else if (activeMode === 'iso') {
-      this.drawIsoOverlay(world, opts, followTarget, g, frame, nowMs);
-    } else {
-      this.drawMorphOverlay(world, opts, me ?? null, frame, nowMs);
+    // Temporarily apply velocity-linked -6% Iso zoom kick during render so `this.cam` stays unmutated.
+    const savedCamX = this.cam.x;
+    const savedCamY = this.cam.y;
+    const savedCamZoom = this.cam.zoom;
+    const isoBoostActive =
+      this.boostVisual > 0.002 &&
+      !reducedMotion &&
+      (activeMode === 'iso' ||
+        (activeMode === 'morph' &&
+          (this.morph.fromMode() === 'iso' || this.morph.targetMode() === 'iso')));
+    if (isoBoostActive) {
+      const kickedZoom = computeBoostIsoZoom(this.cam.zoom, this.boostVisual, reducedMotion);
+      const factor = kickedZoom / Math.max(1e-4, this.cam.zoom);
+      Object.assign(this.cam, zoomAt(this.cam, this.VW / 2, this.VH / 2, factor));
+    }
+
+    try {
+      // Sync orthographic Iso camera & evaluate Cab / Chase / Morph perspective camera.
+      syncOrthoIsoCamera(this.orthoCam, this.cam, this.VW, this.VH);
+
+      let cabPose: CabEyePose | null = null;
+      let chasePose: CabEyePose | null = null;
+      if (me && myPose) {
+        cabPose = this.evaluateCabPose(me, myPose, liftTarget, dtMs, reducedMotion);
+        chasePose = this.chaseRig.step(myPose, dtMs, {
+          reducedMotion,
+          speed: me.speedNow ?? 0,
+          orbitYaw: this.viewMode === 'chase' ? this.lookYaw : 0,
+          orbitPitch: this.viewMode === 'chase' ? this.lookPitch : 0,
+        });
+      }
+
+      if (activeMode === 'iso' || !cabPose || !chasePose) {
+        this.activeCamera = this.orthoCam;
+        this.placeIsoSun(map, lighting);
+      } else if (activeMode === 'chase') {
+        this.perspCam.fov = computeBoostFov(CHASE_FOV, this.boostVisual, reducedMotion);
+        this.perspCam.aspect = Math.max(1, this.VW) / Math.max(1, this.VH);
+        this.perspCam.near = 0.1;
+        this.perspCam.far = 160;
+        this.perspCam.position.set(chasePose.x, chasePose.y, chasePose.z);
+        this.perspCam.rotation.set(chasePose.pitch, chasePose.yaw, 0);
+        this.perspCam.updateProjectionMatrix();
+        this.perspCam.updateMatrixWorld();
+        this.activeCamera = this.perspCam;
+        this.placeChaseSun(myPose!, chasePose, lighting);
+      } else if (activeMode === 'cab') {
+        this.perspCam.fov = computeBoostFov(CAB_FOV, this.boostVisual, reducedMotion);
+        this.perspCam.aspect = Math.max(1, this.VW) / Math.max(1, this.VH);
+        this.perspCam.near = 0.05;
+        this.perspCam.far = 140;
+        this.perspCam.position.set(cabPose.x, cabPose.y, cabPose.z);
+        this.perspCam.rotation.set(cabPose.pitch, cabPose.yaw, 0);
+        this.perspCam.updateProjectionMatrix();
+        this.perspCam.updateMatrixWorld();
+        this.activeCamera = this.perspCam;
+        this.placeCabSun(cabPose, lighting);
+      } else {
+        const boostFovDeg = computeBoostFov(0, this.boostVisual, reducedMotion);
+        evalCameraPairMorph(
+          this.perspCam,
+          this.morph.fromMode(),
+          this.morph.targetMode(),
+          this.morph.transitionAlpha(nowMs),
+          { isoCam: this.cam, chasePose, cabPose, boostFovDeg },
+          this.VW,
+          this.VH,
+        );
+        this.activeCamera = this.perspCam;
+        if (morphT >= 0.72) this.placeCabSun(cabPose, lighting);
+        else if (morphT >= 0.28) this.placeChaseSun(myPose!, chasePose, lighting);
+        else this.placeIsoSun(map, lighting);
+      }
+
+      // Dynamic 3D scene batches + Cab-style own-truck ghosting ONLY in Cab or late Cab morph.
+      // In Chase view (`morphT = 0.5`), own forklift & seated operator remain 100% solid.
+      const useCabSelfModel = Boolean(
+        me && myPose && (activeMode === 'cab' || (activeMode === 'morph' && morphT > 0.72)),
+      );
+      this.buildDynamic(world, opts, useCabSelfModel ? me! : null, frame, dtMs, nowMs);
+      if (useCabSelfModel && me && myPose) {
+        this.buildMe(me, myPose, world.siteId, opts, frame, nowMs);
+      } else {
+        this.clearMeBatches();
+      }
+
+      this.buildFloorMarks(world, opts, g, frame, nowMs);
+      if ((activeMode === 'cab' || activeMode === 'chase') && me && myPose) {
+        this.placeGuideBeam(g, world, me, frame);
+        this.placeLiftVisuals(me, myPose, liftTarget, showLift);
+      } else {
+        this.guideBeam.visible = false;
+        this.laser.visible = false;
+        this.laserFace.visible = false;
+        this.slabClean.visible = false;
+        this.slabPerfect.visible = false;
+      }
+
+      // GPU-instanced 3D effects (particles, skids, headlight wedges, rotating beacons, pooled SpotLights).
+      const headlightOpacityOverride =
+        opts.darkVisibility && opts.darkVisibility > 0 ? computeHeadlightOpacity(1.0) : undefined;
+      this.fx3d.update(
+        frame.particles,
+        frame.skids,
+        world.vehicles,
+        poses,
+        effNight,
+        reducedMotion || !frame.visualSettings.visualFx,
+        {
+          chargers: map.chargers,
+          nowMs,
+          worldT: world.t,
+          myVid: opts.myVid ?? null,
+          spotLightsEnabled: frame.visualSettings.visualFx,
+          ...(headlightOpacityOverride !== undefined ? { headlightOpacityOverride } : {}),
+        },
+      );
+
+      // Main 3D render pass (AgX tone mapping + optional half-res bloom & boost speed-vignette).
+      this.gl.setViewport(0, 0, this.VW, this.VH);
+      this.gl.setScissorTest(false);
+      this.postfx.render(this.scene, this.activeCamera, {
+        postFxEnabled: frame.visualSettings.postFx !== false,
+        reducedMotion,
+        nightFactor: effNight,
+        boost: this.boostVisual,
+      });
+
+      // Cab View Fork-Cam Picture-in-Picture pass (rendered directly onto default framebuffer after PostFx).
+      const pip =
+        activeMode === 'cab' && me && myPose && showLift && liftTarget && !reducedMotion
+          ? this.pipRect()
+          : null;
+      if (pip && me && myPose) {
+        this.renderForkCam(me, myPose, pip);
+      }
+
+      // Transparent 2D overlay pass (strictly uses injected `nowMs`).
+      if ((activeMode === 'cab' || activeMode === 'chase') && me) {
+        this.drawCabOverlay(world, opts, me, g, liftTarget, showLift, pip, frame, nowMs);
+      } else if (activeMode === 'iso') {
+        this.drawIsoOverlay(world, opts, followTarget, g, frame, nowMs);
+      } else {
+        this.drawMorphOverlay(world, opts, me ?? null, frame, nowMs);
+      }
+    } finally {
+      if (isoBoostActive) {
+        this.cam.x = savedCamX;
+        this.cam.y = savedCamY;
+        this.cam.zoom = savedCamZoom;
+      }
     }
   }
 
@@ -1779,38 +1941,51 @@ export class UnifiedWebGLRenderer {
     effNight: number,
     activeMode: CameraMorphMode,
     morphT: number,
+    isBrownout = false,
   ): void {
+    // During an Act 2 brownout, gently trim overhead ambient light while maintaining readability
+    // so forklift headlights, pooled SpotLights, dock-lock lamps, and selective bloom shine.
+    const brownoutSunMul = isBrownout ? 0.80 : 1.0;
+    const brownoutHemiMul = isBrownout ? 0.86 : 1.0;
     this.sun.color.setHex(lighting.sunColor);
-    this.sun.intensity = lighting.sunIntensity;
+    this.sun.intensity = lighting.sunIntensity * brownoutSunMul;
     this.hemi.color.setHex(lighting.hemiSky);
     this.hemi.groundColor.setHex(lighting.hemiGround);
-    this.hemi.intensity = lighting.hemiIntensity;
+    this.hemi.intensity = lighting.hemiIntensity * brownoutHemiMul;
 
     this.bgColor.setHex(lighting.bgColor);
     (this.ground.material as THREE.MeshBasicMaterial).color.setHex(lighting.bgColor);
 
     this.materials.setNightFactor(effNight);
     this.materials.setEnvIntensity(lighting.envIntensity);
+    this.puddles.setEnvIntensity(lighting.envIntensity);
     if (this.floorMat) {
       this.floorMat.envMapIntensity = lighting.envIntensity * 0.28;
     }
     this.shadows.setOpacity(0.32 + lighting.shadowOpacity * 0.55);
 
-    // CabBackdrop is visible ONLY in Cab View or late morph so Iso stays 100% unobstructed.
-    const showBackdrop = activeMode === 'cab' || (activeMode === 'morph' && morphT > 0.45);
+    // CabBackdrop (walls, roof trusses, luminaires, bay signs) is visible in BOTH Cab AND Chase
+    // views (plus mid/late morphs), and strictly hidden in Iso so top-down stays 100% unobstructed.
+    const showBackdrop =
+      activeMode === 'cab' ||
+      activeMode === 'chase' ||
+      (activeMode === 'morph' && morphT > 0.25);
     this.backdrop.setVisible(showBackdrop);
     if (showBackdrop) {
       this.backdrop.update(map, siteId, lighting);
     }
 
-    // Keep Fog permanently attached to prevent shader recompilation on Iso <-> Cab switches;
+    // Keep Fog permanently attached to prevent shader recompilation on mode switches;
     // push near/far far past the ortho frustum in Iso so Iso stays 100% crisp.
     this.cabFog.color.setHex(lighting.fogColor);
     if (activeMode === 'cab') {
       this.cabFog.near = 28;
       this.cabFog.far = 95;
-    } else if (activeMode === 'morph' && morphT > 0.65) {
-      const k = Math.max(0, Math.min(1, (morphT - 0.65) / 0.35));
+    } else if (activeMode === 'chase') {
+      this.cabFog.near = 36;
+      this.cabFog.far = 118;
+    } else if (activeMode === 'morph' && morphT > 0.25) {
+      const k = Math.max(0, Math.min(1, (morphT - 0.25) / 0.75));
       this.cabFog.near = 28 + (1 - k) * 140;
       this.cabFog.far = 95 + (1 - k) * 260;
     } else {
@@ -1869,6 +2044,33 @@ export class UnifiedWebGLRenderer {
     this.sun.target.updateMatrixWorld();
   }
 
+  private placeChaseSun(myPose: Pose, chasePose: CabEyePose, lighting: ShiftLightingState): void {
+    const sc = this.sun.shadow.camera;
+    if (this.lastShadowHalfM !== CHASE_SHADOW_HALF_M) {
+      this.lastShadowHalfM = CHASE_SHADOW_HALF_M;
+      sc.left = -CHASE_SHADOW_HALF_M;
+      sc.right = CHASE_SHADOW_HALF_M;
+      sc.top = CHASE_SHADOW_HALF_M;
+      sc.bottom = -CHASE_SHADOW_HALF_M;
+      sc.near = 1;
+      sc.far = 95;
+      sc.updateProjectionMatrix();
+    }
+    const ahead = 5.5;
+    let tx = myPose.x * TILE_M - Math.sin(chasePose.yaw) * ahead;
+    let tz = myPose.y * TILE_M - Math.cos(chasePose.yaw) * ahead;
+    const texel = (CHASE_SHADOW_HALF_M * 2) / SHADOW_MAP_SIZE;
+    tx = Math.round(tx / texel) * texel;
+    tz = Math.round(tz / texel) * texel;
+    this.sun.target.position.set(tx, 0, tz);
+    this.sun.position.set(
+      tx + lighting.sunDir[0] * 42,
+      lighting.sunDir[1] * 42,
+      tz + lighting.sunDir[2] * 42,
+    );
+    this.sun.target.updateMatrixWorld();
+  }
+
   // -------------------------------------------------------------------------
   // Dynamic 3D Scene (Pallets, Totes, Rigs, Chargers, Cones, Vehicles)
   // -------------------------------------------------------------------------
@@ -1878,6 +2080,7 @@ export class UnifiedWebGLRenderer {
     opts: RenderOptions,
     cabSelfVehicle: Vehicle | null,
     frame: PresentationFrame,
+    dtMs: number,
     nowMs: number,
   ): void {
     const rec = this.rec;
@@ -1886,15 +2089,19 @@ export class UnifiedWebGLRenderer {
     this.shadows.begin();
     const map = world.map;
 
-    // Order pallets (respecting `hiddenOrders` for Floor Trials tumbling pallets).
+    // Order pallets (respecting `hiddenOrders` for Floor Trials & `hiddenTumbleOrderIds` for live tumbles).
+    const hiddenTumbles = frame.hiddenTumbleOrderIds;
+    const floorPops = frame.floorPalletPops;
     rec.material = 'matte';
     for (const o of world.orders) {
       if (o.state === 'picked' || o.state === 'done') continue;
-      if (opts.hiddenOrders?.has(o.id)) continue;
+      if (opts.hiddenOrders?.has(o.id) || hiddenTumbles?.has(o.id)) continue;
       const s = o.slot;
       const elevated = Boolean(opts.rackLiftEnabled && isRackSlot(s));
       const level = (s.level ?? 0) as 0 | 1 | 2;
-      const z0 = elevated ? isoZ(beamTopM(level)) : 0;
+      const pop = floorPops?.get(o.id);
+      const popLift = pop !== undefined && pop < 1 ? (1 - pop) * 3.5 : 0;
+      const z0 = (elevated ? isoZ(beamTopM(level)) : 0) + popLift;
       const px = elevated ? s.rx * 0.65 + s.ax * 0.35 : s.ax;
       const py = elevated ? s.ry * 0.65 + s.ay * 0.35 : s.ay;
       const isGuidedTarget =
@@ -1907,7 +2114,7 @@ export class UnifiedWebGLRenderer {
         rec.material = 'matte';
       }
       drawCargoItem(rec.asPainter(), px, py, z0, o, world.siteId);
-      if (z0 === 0) this.shadows.add(px + 0.5, py + 0.5, 0.64, 0.64, 0);
+      if (z0 <= popLift + 0.01) this.shadows.add(px + 0.5, py + 0.5, 0.64, 0.64, 0);
     }
 
     // Conveyor totes.
@@ -1919,8 +2126,18 @@ export class UnifiedWebGLRenderer {
     }
     rec.alphaMul = 1;
 
-    // Dock rigs (west receiving + east shipping).
+    // Dock rigs & animated striped industrial roll-up bay doors (west receiving + east shipping).
     const blink = frame.reducedMotion ? true : Math.floor(nowMs / 380) % 2 === 0;
+    const smoothDoor = (id: string, target: number): number => {
+      if (frame.reducedMotion) {
+        this.dockDoorOpenness.set(id, target);
+        return target;
+      }
+      const prev = this.dockDoorOpenness.get(id);
+      const next = prev === undefined ? target : damp(prev, target, dtMs, 180);
+      this.dockDoorOpenness.set(id, next);
+      return next;
+    };
     const rigs: Array<{
       dockX: number;
       cy: number;
@@ -1934,6 +2151,17 @@ export class UnifiedWebGLRenderer {
       const waiting = world.orders.filter(
         (o) => o.slot.rackId === dk.id && o.state !== 'picked' && o.state !== 'done',
       ).length;
+      const doorEval = evalDockDoorState({
+        t: dockT,
+        bayWindow: world.bayWindows?.[dk.id],
+        isWestDock: true,
+        waitingPallets: waiting,
+      });
+      const openness = smoothDoor(`W:${dk.id}`, doorEval.openness);
+      for (const box of dockDoorParts(0.95, dk.y + 0.5, -1, { ...doorEval, openness })) {
+        rec.material = box.material ?? 'satin';
+        rec.aaBox(box.x, box.y, box.w, box.d, box.z0, box.h, box.hex);
+      }
       rigs.push({
         dockX: 0.95,
         cy: dk.y + 0.5,
@@ -1949,6 +2177,17 @@ export class UnifiedWebGLRenderer {
       const b = world.bays.find((s) => s.id === bay.id);
       const net = bay.isTransferBay || !!b?.isTransferBay;
       const fill = b && b.cap > 0 ? Math.max(0, Math.min(1, b.load / b.cap)) : 0;
+      const doorEval = evalDockDoorState({
+        t: dockT,
+        departUntil: b?.departUntil,
+        bayWindow: world.bayWindows?.[bay.id],
+        isWestDock: false,
+      });
+      const openness = smoothDoor(`E:${bay.id}`, doorEval.openness);
+      for (const box of dockDoorParts(map.w - 0.95, bay.y + 0.5, 1, { ...doorEval, openness })) {
+        rec.material = box.material ?? 'satin';
+        rec.aaBox(box.x, box.y, box.w, box.d, box.z0, box.h, box.hex);
+      }
       rigs.push({
         dockX: map.w - 0.95,
         cy: bay.y + 0.5,
@@ -2000,14 +2239,15 @@ export class UnifiedWebGLRenderer {
       this.shadows.add(x + 0.5, y + 0.5, 0.5, 0.5, 0);
     }
 
-    // Vehicles (in Iso mode ALL vehicles including `me`; in Cab / late morph rivals only since `me` uses layer-1 cab model).
+    // Vehicles (in Iso & Chase ALL vehicles including `me`; in Cab / late Cab morph rivals only).
     const hl = opts.highlightStrategy;
+    const palletTweens = frame.palletTweens;
     for (const v of world.vehicles) {
       const p = frame.poses.get(v.id);
       if (!p) continue;
       if (cabSelfVehicle && v.id === cabSelfVehicle.id) continue;
 
-      const fp = footprintOf(modelOf(v.type));
+      const fp = footprintOf(modelOf(v.type, v.chassis));
       this.shadows.add(p.x + Math.cos(p.a) * fp.ox, p.y + Math.sin(p.a) * fp.ox, fp.len, fp.wid, p.a);
 
       const dim = Boolean(hl && hl !== stratOf(v));
@@ -2019,14 +2259,69 @@ export class UnifiedWebGLRenderer {
           : frame.visualSettings.visualFx && !frame.reducedMotion
             ? frame.cargoLean.get(v.id)
             : undefined;
+      const tween = palletTweens?.get(v.id);
+      const cargoPop = tween?.kind === 'pick' ? tween.t : 1;
       for (const q of vehicleParts(this.presentation.withFork(v), p, nowMs, world.siteId, true, world.t, {
         motion,
         lugs: Boolean(motion),
         lean,
+        cargoPop,
       })) {
         recordPart(rec, q, p.a);
       }
       rec.alphaMul = 1;
+    }
+
+    // Active 160 ms drop-slide pallet tweens (brief eased glide forward on delivery / stow).
+    if (palletTweens && palletTweens.size > 0) {
+      rec.material = 'matte';
+      for (const tw of palletTweens.values()) {
+        if (
+          tw.kind !== 'drop' ||
+          !tw.order ||
+          tw.fromX === undefined ||
+          tw.fromY === undefined ||
+          tw.fromZ === undefined ||
+          tw.toX === undefined ||
+          tw.toY === undefined ||
+          tw.toZ === undefined
+        ) {
+          continue;
+        }
+        const gx = tw.fromX + (tw.toX - tw.fromX) * tw.t;
+        const gy = tw.fromY + (tw.toY - tw.fromY) * tw.t;
+        const gz = tw.fromZ + (tw.toZ - tw.fromZ) * tw.t;
+        const fade = tw.t > 0.72 ? Math.max(0.05, (1 - tw.t) / 0.28) : 1;
+        rec.alphaMul = fade;
+        drawCargoItem(rec.asPainter(), gx - 0.5, gy - 0.5, Math.max(0, gz), tw.order, world.siteId);
+        rec.alphaMul = 1;
+      }
+    }
+
+    // Active 3D tumbling / bouncing dropped pallets on crashes in regular play.
+    const tumbles = frame.tumbles;
+    if (tumbles && tumbles.length > 0) {
+      rec.material = 'matte';
+      for (let i = 0; i < tumbles.length; i++) {
+        const tb = tumbles[i]!;
+        const ca = Math.cos(tb.angle);
+        const sa = Math.sin(tb.angle);
+        const { prims } = cargoPrims(tb.order, world.siteId);
+        const sh = 0.64 * tb.shadowScale;
+        this.shadows.add(tb.x, tb.y, sh, sh, tb.angle);
+        for (const q of prims) {
+          const prevAlpha = rec.alphaMul;
+          if (q.alpha !== undefined && q.alpha < 1) rec.alphaMul = prevAlpha * q.alpha;
+          const cx = tb.x + ca * q.x - sa * q.y;
+          const cy = tb.y + sa * q.x + ca * q.y;
+          if (q.kind === 'cyl') {
+            rec.cyl(cx, cy, q.w / 2, tb.z + q.z0, q.h, q.hex);
+          } else {
+            rec.oBox(cx, cy, q.w, q.d, tb.angle, tb.z + q.z0, q.h, q.hex, tb.pitch);
+          }
+          rec.alphaMul = prevAlpha;
+        }
+      }
     }
 
     rec.material = undefined;
@@ -2060,10 +2355,13 @@ export class UnifiedWebGLRenderer {
     const lean =
       opts.cargoLean ??
       (frame.visualSettings.visualFx && !frame.reducedMotion ? frame.cargoLean.get(me.id) : undefined);
+    const tween = frame.palletTweens?.get(me.id);
+    const cargoPop = tween?.kind === 'pick' ? tween.t : 1;
     const parts = vehicleParts(me, p, nowMs, siteId, true, frame.smoothT, {
       motion,
       lugs: Boolean(motion),
       lean,
+      cargoPop,
     });
     const mastTop = Math.max(0, ...parts.filter((q) => q.role === 'mast').map((q) => q.z0 + q.h));
     for (const q of parts) {
@@ -2071,6 +2369,7 @@ export class UnifiedWebGLRenderer {
         case 'guardPost':
         case 'guardRoof':
         case 'liftCylinder':
+        case 'operator':
           continue;
         case 'mastTie':
           if (q.z0 + q.h < mastTop - 1e-6) continue;
@@ -2111,11 +2410,11 @@ export class UnifiedWebGLRenderer {
     nowMs: number,
   ): void {
     this.rings.begin();
-    this.discs.begin();
+    const hiddenTumbles = frame.hiddenTumbleOrderIds;
 
     for (const o of world.orders) {
       if (o.state === 'picked' || o.state === 'done') continue;
-      if (opts.hiddenOrders?.has(o.id)) continue;
+      if (opts.hiddenOrders?.has(o.id) || hiddenTumbles?.has(o.id)) continue;
       const s = o.slot;
       const claimer = o.claimant ? world.vehicles.find((v) => v.id === o.claimant) : undefined;
       const col = claimer
@@ -2131,10 +2430,14 @@ export class UnifiedWebGLRenderer {
       this.rings.add(s.ax + 0.5, s.ay + 0.5, 0.36 + (claimer ? 0 : 0.06 * p), col);
     }
 
-    for (const h of world.hazards ?? world.spills ?? []) {
-      const left = Math.max(0, Math.min(1, (h.until - world.t) / 30));
-      this.discs.add(h.x + 0.5, h.y + 0.5, 0.42 + 0.08 * left, '#FACC15');
-    }
+    // GPU-instanced reflective animated spill puddles (replaces flat yellow discs).
+    this.puddles.update(
+      world.hazards ?? world.spills ?? [],
+      world.t,
+      world.siteId,
+      nowMs,
+      frame.reducedMotion,
+    );
 
     const mp = frame.reducedMotion ? 0.5 : (Math.sin(nowMs / 150) + 1) / 2;
     const smoothT = frame.smoothT;
@@ -2170,7 +2473,6 @@ export class UnifiedWebGLRenderer {
     }
 
     this.rings.end();
-    this.discs.end();
   }
 
   private guideColor(g: GuideInfo, world: World, me: Vehicle): string {
@@ -2271,6 +2573,7 @@ export class UnifiedWebGLRenderer {
     this.forkCam.updateMatrixWorld();
 
     const yGl = this.VH - r.y - r.h;
+    this.gl.setRenderTarget(null);
     this.gl.setViewport(r.x, yGl, r.w, r.h);
     this.gl.setScissor(r.x, yGl, r.w, r.h);
     this.gl.setScissorTest(true);

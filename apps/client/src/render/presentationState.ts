@@ -7,7 +7,7 @@
  * `visualSettings`). Strictly clock-safe: NEVER mutates `world`, `world.t`, or any sim /
  * prediction clock, and NEVER calls `performance.now()` directly.
  */
-import { BOOST_COLLISION_SPEED, type SimEvent, type World } from '@warehouse/sim';
+import { BOOST_COLLISION_SPEED, type Order, type SimEvent, type World } from '@warehouse/sim';
 import {
   BUBBLE_MS,
   CALLOUT_MS,
@@ -16,7 +16,7 @@ import {
   type Callout,
   type RivalBubble,
 } from './fx.js';
-import { forkHeightM } from './liftGeometry.js';
+import { forkHeightM, isoZ } from './liftGeometry.js';
 import { LiveStackWhip } from './liveWhip.js';
 import { INTERP_DELAY_MS, VehiclePoseResolver, wrapAngle, type Pose } from './motion.js';
 import { ParticleSystem } from './particles.js';
@@ -25,11 +25,17 @@ import {
   DEFAULT_VISUAL_SETTINGS,
   type ActiveBubble,
   type ActiveCallout,
+  type CargoVisualMeta,
+  type LiveTumblePose,
+  type PalletTween,
+  type Particle,
   type PresentationFrame,
+  type ShakeOffset,
   type VisualSettings,
 } from './types.js';
-import type { CargoLean } from './vehicles.js';
+import { cargoOffset, CARGO_TIER_Z, type CargoLean } from './vehicles.js';
 import { WheelOdometer, type WheelMotion } from './wheels.js';
+import { emitSiteAmbientParticles } from '../webgl/fx3d.js';
 
 /** Minimum interval (ms) between boost-dust puffs per vehicle. */
 const BOOST_DUST_INTERVAL_MS = 55;
@@ -37,6 +43,101 @@ const BOOST_DUST_INTERVAL_MS = 55;
 const DOCK_EXHAUST_INTERVAL_MS = 165;
 /** Ignore pose jumps larger than this when deriving skid / speed FX (tiles). */
 const TELEPORT_TILES = 1.5;
+
+/** Duration (ms) of the eased pallet pickup/drop slide and floor pop-in micro-tween. */
+export const PALLET_TWEEN_MS = 160;
+/** Flight and single floor-bounce durations (ms) for 3D tumbling dropped pallets. */
+export const LIVE_TUMBLE_MS = 560;
+export const LIVE_BOUNCE_MS = 200;
+/** Exponential decay constant (ms) for live impact camera shake. */
+export const SHAKE_DECAY_MS = 135;
+/** Visual-only micro-hitstop durations (ms) on heavy impacts and Trailer Closers. */
+export const HITSTOP_CRASH_MS = 45;
+export const HITSTOP_CLOSER_MS = 35;
+
+/** Internal spec for an active 3D tumbling dropped pallet. */
+export interface LiveTumbleSpec {
+  orderId: number;
+  order: CargoVisualMeta;
+  from: { x: number; y: number; z: number };
+  to: { x: number; y: number };
+  angle: number;
+  side: 1 | -1;
+  startMs: number;
+}
+
+interface ActivePalletTween {
+  kind: 'pick' | 'drop';
+  bornMs: number;
+  order?: CargoVisualMeta;
+  fromX?: number;
+  fromY?: number;
+  fromZ?: number;
+  toX?: number;
+  toY?: number;
+  toZ?: number;
+}
+
+function easeOutCubic(u: number): number {
+  const k = Math.max(0, Math.min(1, Number.isFinite(u) ? u : 0));
+  const inv = 1 - k;
+  return 1 - inv * inv * inv;
+}
+
+function cargoMetaOf(o: Pick<Order, 'id' | 'p0' | 'isTransfer' | 'trait' | 'freshness'>): CargoVisualMeta {
+  return {
+    id: o.id,
+    p0: Boolean(o.p0),
+    isTransfer: o.isTransfer,
+    trait: o.trait,
+    freshness: o.freshness,
+  };
+}
+
+/**
+ * Pure pose evaluator for a 3D tumbling / bouncing dropped pallet at `nowMs`.
+ * Returns current world grid coordinates, iso-px height, spin/pitch angles, and `done` flag.
+ */
+export function evalLiveTumble(
+  t: LiveTumbleSpec,
+  nowMs: number,
+): LiveTumblePose & { done: boolean } {
+  const ms = Math.max(0, nowMs - t.startMs);
+  const u = ms / LIVE_TUMBLE_MS;
+  const quarter = Math.PI / 2;
+  const endAngle = Math.round((t.angle + t.side * Math.PI * 0.75) / quarter) * quarter;
+  if (u < 1) {
+    const e = u * u * (3 - 2 * u);
+    const z = Math.max(0, t.from.z * (1 - u * u) + 10.5 * u * (1 - u));
+    const tilt = t.side * Math.sin(u * Math.PI);
+    return {
+      orderId: t.orderId,
+      order: t.order,
+      x: t.from.x + (t.to.x - t.from.x) * e,
+      y: t.from.y + (t.to.y - t.from.y) * e,
+      z,
+      angle: t.angle + (endAngle - t.angle) * u,
+      pitch: tilt * 0.65,
+      tilt,
+      shadowScale: Math.max(0.55, 1 - Math.min(0.45, z / 38)),
+      done: false,
+    };
+  }
+  const b = (ms - LIVE_TUMBLE_MS) / LIVE_BOUNCE_MS;
+  const z = b < 1 ? 3.5 * Math.sin(b * Math.PI) : 0;
+  return {
+    orderId: t.orderId,
+    order: t.order,
+    x: t.to.x,
+    y: t.to.y,
+    z,
+    angle: endAngle,
+    pitch: 0,
+    tilt: 0,
+    shadowScale: Math.max(0.8, 1 - z / 38),
+    done: b >= 1,
+  };
+}
 
 export interface PresentationStateInit {
   /** Override `PoseTracker` playout delay (ms); defaults to `INTERP_DELAY_MS`. */
@@ -95,6 +196,19 @@ export class PresentationState {
   private lastStepMs = Number.NaN;
   private readonly prevMotion = new Map<string, PrevMotion>();
   private readonly dockExhaustAt = new Map<string, number>();
+  private readonly prevCargo = new Map<string, CargoVisualMeta[]>();
+  private readonly recentIncidentAt = new Map<string, number>();
+  private readonly activeTweens = new Map<string, ActivePalletTween>();
+  private readonly knownFloorOrders = new Set<number>();
+  private readonly floorPopBornMs = new Map<number, number>();
+  private readonly ambientScratch: Particle[] = [];
+  private activeTumbles: LiveTumbleSpec[] = [];
+  private seededFloorOrders = false;
+  private shakeMag = 0;
+  private shakeAtMs = 0;
+  private shakeDirX = 0;
+  private shakeDirY = 0;
+  private hitstopUntilMs = 0;
   private readonly cleanup: Array<() => void> = [];
 
   constructor(init: PresentationStateInit = {}) {
@@ -140,8 +254,64 @@ export class PresentationState {
     this._visualSettings = {
       shiftLighting: patch.shiftLighting ?? this._visualSettings.shiftLighting,
       visualFx: patch.visualFx ?? this._visualSettings.visualFx,
+      postFx: patch.postFx ?? this._visualSettings.postFx ?? true,
     };
     this.particles.setPolicy(this._reducedMotion, this._visualSettings.visualFx);
+    if (this._reducedMotion || !this._visualSettings.visualFx) {
+      this.clearJuiceState();
+    }
+  }
+
+  /** Trigger a subtle directional impact camera shake (skipped under reduced motion or visualFx=false). */
+  kickShake(magnitudePx: number, nowMs: number, dirX = 0, dirY = 0): void {
+    if (this._reducedMotion || !this._visualSettings.visualFx) return;
+    if (!Number.isFinite(magnitudePx) || magnitudePx <= 0 || !Number.isFinite(nowMs)) return;
+    const mag = Math.min(9, magnitudePx);
+    const cur = this.currentShakeMagnitude(nowMs);
+    if (mag >= cur) {
+      const len = Math.hypot(dirX, dirY);
+      this.shakeMag = mag;
+      this.shakeAtMs = nowMs;
+      this.shakeDirX = len > 1e-4 ? dirX / len : 0;
+      this.shakeDirY = len > 1e-4 ? dirY / len : 0;
+    }
+  }
+
+  /** Trigger a brief visual-only micro-hitstop freeze frame (never mutates sim clocks). */
+  triggerHitstop(durationMs: number, nowMs: number): void {
+    if (this._reducedMotion || !this._visualSettings.visualFx) return;
+    if (!Number.isFinite(durationMs) || durationMs <= 0 || !Number.isFinite(nowMs)) return;
+    const clamped = Math.min(60, durationMs);
+    this.hitstopUntilMs = Math.max(this.hitstopUntilMs, nowMs + clamped);
+  }
+
+  /** Current live impact camera shake offset in CSS px (`{ x: 0, y: 0 }` under reduced motion). */
+  shakeOffset(nowMs: number, reducedMotion = this._reducedMotion, visualFx = this._visualSettings.visualFx): ShakeOffset {
+    if (reducedMotion || !visualFx) return { x: 0, y: 0 };
+    const mag = this.currentShakeMagnitude(nowMs);
+    if (mag < 0.18) return { x: 0, y: 0 };
+    const dt = Math.max(0, nowMs - this.shakeAtMs);
+    const jolt = mag * 0.6 * Math.exp(-dt / 45);
+    return {
+      x: this.shakeDirX * jolt + mag * Math.sin(dt * 0.085),
+      y: this.shakeDirY * jolt + mag * 0.7 * Math.cos(dt * 0.118),
+    };
+  }
+
+  private currentShakeMagnitude(nowMs: number): number {
+    if (this.shakeMag <= 0 || !Number.isFinite(nowMs)) return 0;
+    const dt = Math.max(0, nowMs - this.shakeAtMs);
+    return this.shakeMag * Math.exp(-dt / SHAKE_DECAY_MS);
+  }
+
+  private clearJuiceState(): void {
+    this.activeTweens.clear();
+    this.floorPopBornMs.clear();
+    this.activeTumbles = [];
+    this.shakeMag = 0;
+    this.shakeDirX = 0;
+    this.shakeDirY = 0;
+    this.hitstopUntilMs = 0;
   }
 
   get poses(): ReadonlyMap<string, Pose> {
@@ -229,8 +399,53 @@ export class PresentationState {
     if (this._reducedMotion || !this._visualSettings.visualFx) return;
 
     const vid = typeof ev.vid === 'string' ? ev.vid : null;
+    const victim = typeof ev.victim === 'string' ? ev.victim : null;
     const veh = vid ? world.vehicles.find((v) => v.id === vid) : undefined;
     const pose = vid ? this._poses.get(vid) : undefined;
+    const heading = pose?.a ?? veh?.angle ?? 0;
+    const dirX = Math.cos(heading);
+    const dirY = Math.sin(heading);
+    const isMyEvent = Boolean(myVid && vid === myVid);
+    const isMyVictim = Boolean(myVid && victim === myVid);
+
+    if (ev.type === 'incident') {
+      if (vid) this.recentIncidentAt.set(vid, nowMs);
+      if (victim) this.recentIncidentAt.set(victim, nowMs);
+      if (isMyEvent || isMyVictim) {
+        const heavy = isMyEvent || ev.victimAtFault === true;
+        this.kickShake(heavy ? 7.5 : 4.8, nowMs, -dirX, -dirY);
+        if (heavy) this.triggerHitstop(HITSTOP_CRASH_MS, nowMs);
+      }
+    } else if (isMyEvent) {
+      switch (ev.type) {
+        case 'trailer_closer':
+          this.kickShake(4.2, nowMs, dirX, dirY);
+          this.triggerHitstop(HITSTOP_CLOSER_MS, nowMs);
+          break;
+        case 'precision_stop':
+          this.kickShake(3.6, nowMs, dirX, dirY);
+          break;
+        case 'near_miss_boost':
+          this.kickShake(2.8, nowMs, dirX, dirY);
+          break;
+        case 'scrape':
+          this.kickShake(3.2, nowMs, -dirY, dirX);
+          break;
+        case 'hazard':
+        case 'spill':
+          this.kickShake(3.0, nowMs, -dirY, dirX);
+          break;
+        case 'rack_lift':
+        case 'lift': {
+          const grade = typeof ev.grade === 'string' ? ev.grade.toLowerCase() : '';
+          if (grade === 'scrape') this.kickShake(3.2, nowMs, -dirY, dirX);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
     const gx = typeof ev.x === 'number' && Number.isFinite(ev.x) ? ev.x : (pose?.x ?? veh?.px);
     const gy = typeof ev.y === 'number' && Number.isFinite(ev.y) ? ev.y : (pose?.y ?? veh?.py);
     if (gx === undefined || gy === undefined) return;
@@ -246,6 +461,9 @@ export class PresentationState {
       case 'precision_stop':
         this.particles.emitBurst('combo', gx, gy, 1.0);
         break;
+      case 'near_miss_boost':
+        this.particles.emitBurst('delivery', gx, gy, 0.75, { color: '#38BDF8', scale: 0.9 });
+        break;
       case 'rack_lift':
       case 'lift': {
         const grade = typeof ev.grade === 'string' ? ev.grade.toLowerCase() : '';
@@ -255,6 +473,9 @@ export class PresentationState {
         }
         break;
       }
+      case 'scrape':
+        this.particles.emitBurst('spill', gx, gy, 0.55, { color: '#F59E0B', scale: 0.75 });
+        break;
       case 'hazard':
       case 'spill':
       case 'incident':
@@ -281,9 +502,13 @@ export class PresentationState {
       ? {
           shiftLighting: opts.visualSettings.shiftLighting ?? this._visualSettings.shiftLighting,
           visualFx: opts.visualSettings.visualFx ?? this._visualSettings.visualFx,
+          postFx: opts.visualSettings.postFx ?? this._visualSettings.postFx ?? true,
         }
       : this._visualSettings;
     const fxEnabled = !reducedMotion && visualSettings.visualFx;
+    if (!fxEnabled) this.clearJuiceState();
+    const hitstopActive = fxEnabled && nowMs < this.hitstopUntilMs;
+    const visualDtMs = hitstopActive ? 0 : dtMs;
 
     const snapFork =
       opts.rackLiftActive ??
@@ -315,6 +540,12 @@ export class PresentationState {
       if (!reducedMotion) wheelMotion.set(v.id, wm);
 
       const cargoCount = v.cargo?.length ?? 0;
+      const serverSway =
+        v.human && typeof v.sway === 'number' && Number.isFinite(v.sway) ? v.sway : undefined;
+      const serverSwayWarn =
+        v.human && typeof v.swayWarn === 'number' && Number.isFinite(v.swayWarn)
+          ? v.swayWarn
+          : undefined;
       if (opts.cargoLean && opts.myVid && v.id === opts.myVid) {
         // Floor Trials supplies its own physics-backed CargoLean; preserve verbatim.
         cargoLean.set(v.id, opts.cargoLean);
@@ -324,6 +555,8 @@ export class PresentationState {
           reducedMotion,
           enabled: visualSettings.visualFx,
           braking: Boolean(v.braking),
+          serverSway,
+          serverSwayWarn,
         });
         if (fxEnabled) cargoLean.set(v.id, lean);
       } else {
@@ -331,7 +564,8 @@ export class PresentationState {
       }
 
       if (advancing) {
-        this.emitVehicleMotionFx(world, v, p, dtMs, nowMs, fxEnabled);
+        this.trackCargoTransitions(world, v, p, forks.get(v.id) ?? v.fork ?? 0, nowMs, fxEnabled);
+        this.emitVehicleMotionFx(world, v, p, visualDtMs, nowMs, fxEnabled);
       }
     }
 
@@ -340,13 +574,90 @@ export class PresentationState {
     for (const id of this.prevMotion.keys()) {
       if (!activeIds.has(id)) this.prevMotion.delete(id);
     }
+    for (const id of this.prevCargo.keys()) {
+      if (!activeIds.has(id)) this.prevCargo.delete(id);
+    }
+    for (const id of this.activeTweens.keys()) {
+      if (!activeIds.has(id)) this.activeTweens.delete(id);
+    }
 
     if (advancing) {
-      if (fxEnabled) this.emitDockRigExhaust(world, smoothT, nowMs);
-      this.particles.update(dtMs, reducedMotion, visualSettings.visualFx);
+      if (fxEnabled) {
+        this.emitDockRigExhaust(world, smoothT, nowMs);
+        this.ambientScratch.length = 0;
+        emitSiteAmbientParticles(
+          this.ambientScratch,
+          world.map,
+          world.siteId,
+          nowMs,
+          visualDtMs,
+          reducedMotion,
+        );
+        for (let i = 0; i < this.ambientScratch.length; i++) {
+          this.particles.emitParticle(this.ambientScratch[i]!);
+        }
+      }
+      this.particles.update(visualDtMs, reducedMotion, visualSettings.visualFx);
     } else {
       this.particles.setPolicy(reducedMotion, visualSettings.visualFx);
     }
+
+    // Evaluate active 3D tumbling dropped pallets, 160 ms cargo micro-tweens, and floor pallet pop-ins.
+    const tumbles: LiveTumblePose[] = [];
+    const hiddenTumbleOrderIds = new Set<number>();
+    if (fxEnabled && this.activeTumbles.length > 0) {
+      const kept: LiveTumbleSpec[] = [];
+      for (let i = 0; i < this.activeTumbles.length; i++) {
+        const spec = this.activeTumbles[i]!;
+        const evaluated = evalLiveTumble(spec, nowMs);
+        if (evaluated.done) continue;
+        kept.push(spec);
+        hiddenTumbleOrderIds.add(spec.orderId);
+        tumbles.push(evaluated);
+      }
+      this.activeTumbles = kept;
+    }
+
+    if (advancing) {
+      this.trackFloorPalletPops(world, nowMs, fxEnabled, hiddenTumbleOrderIds);
+    }
+
+    const palletTweens = new Map<string, PalletTween>();
+    if (fxEnabled) {
+      for (const [id, tw] of this.activeTweens) {
+        const elapsed = nowMs - tw.bornMs;
+        if (elapsed >= PALLET_TWEEN_MS) {
+          this.activeTweens.delete(id);
+          continue;
+        }
+        const t = easeOutCubic(elapsed / PALLET_TWEEN_MS);
+        palletTweens.set(id, {
+          kind: tw.kind,
+          t,
+          order: tw.order,
+          fromX: tw.fromX,
+          fromY: tw.fromY,
+          fromZ: tw.fromZ,
+          toX: tw.toX,
+          toY: tw.toY,
+          toZ: tw.toZ,
+        });
+      }
+    }
+
+    const floorPalletPops = new Map<number, number>();
+    if (fxEnabled) {
+      for (const [orderId, bornMs] of this.floorPopBornMs) {
+        const elapsed = nowMs - bornMs;
+        if (elapsed >= PALLET_TWEEN_MS) {
+          this.floorPopBornMs.delete(orderId);
+          continue;
+        }
+        floorPalletPops.set(orderId, easeOutCubic(elapsed / PALLET_TWEEN_MS));
+      }
+    }
+
+    const shakeOffset = this.shakeOffset(nowMs, reducedMotion, visualSettings.visualFx);
 
     // Prune and ease floating callouts + rival speech bubbles using `nowMs`.
     this._callouts = this._callouts.filter((c) => nowMs - c.born < CALLOUT_MS);
@@ -384,9 +695,120 @@ export class PresentationState {
       bubbles: this._bubbles,
       reducedMotion,
       visualSettings: { ...visualSettings },
+      shakeOffset,
+      hitstopActive,
+      palletTweens,
+      floorPalletPops,
+      tumbles,
+      hiddenTumbleOrderIds,
     };
     this._frame = frame;
     return frame;
+  }
+
+  private trackCargoTransitions(
+    world: World,
+    v: World['vehicles'][number],
+    p: Pose,
+    fork: number,
+    nowMs: number,
+    fxEnabled: boolean,
+  ): void {
+    const currCargo = (v.cargo ?? []).map((o) => cargoMetaOf(o));
+    const prev = this.prevCargo.get(v.id);
+    this.prevCargo.set(v.id, currCargo);
+    if (!prev || !fxEnabled) return;
+
+    if (currCargo.length > prev.length) {
+      this.activeTweens.set(v.id, { kind: 'pick', bornMs: nowMs });
+      return;
+    }
+
+    if (currCargo.length < prev.length) {
+      const currIds = new Set(currCargo.map((o) => o.id));
+      const dropped = prev.filter((o) => !currIds.has(o.id));
+      if (dropped.length === 0) return;
+
+      const ca = Math.cos(p.a);
+      const sa = Math.sin(p.a);
+      const ox = cargoOffset(v.type);
+      const forkZ = isoZ(forkHeightM(fork));
+      const recentIncident = nowMs - (this.recentIncidentAt.get(v.id) ?? -Infinity) < 700;
+      const crashDrop = world.t < (v.stunnedUntil ?? 0) || recentIncident;
+      const anyFloorDrop = dropped.some((item) =>
+        world.orders.some((o) => o.id === item.id && o.state !== 'picked' && o.state !== 'done'),
+      );
+
+      if (crashDrop || anyFloorDrop) {
+        const baseZ = forkZ + 2;
+        for (let i = 0; i < dropped.length; i++) {
+          const item = dropped[i]!;
+          if (this.activeTumbles.some((t) => t.orderId === item.id)) continue;
+          const floorOrder = world.orders.find(
+            (o) => o.id === item.id && o.state !== 'picked' && o.state !== 'done',
+          );
+          const side: 1 | -1 = (item.id + i) % 2 === 0 ? 1 : -1;
+          const fromX = p.x + ca * ox;
+          const fromY = p.y + sa * ox;
+          const toX = floorOrder ? floorOrder.slot.ax + 0.5 : p.x + ca * 0.45 - sa * side * 0.95;
+          const toY = floorOrder ? floorOrder.slot.ay + 0.5 : p.y + sa * 0.45 + ca * side * 0.95;
+          this.activeTumbles.push({
+            orderId: item.id,
+            order: item,
+            from: { x: fromX, y: fromY, z: baseZ + i * CARGO_TIER_Z * 0.8 },
+            to: { x: toX, y: toY },
+            angle: p.a,
+            side,
+            startMs: nowMs,
+          });
+        }
+      } else {
+        const lastDropped = dropped[dropped.length - 1]!;
+        const fromX = p.x + ca * ox;
+        const fromY = p.y + sa * ox;
+        const fromZ = forkZ + 2;
+        this.activeTweens.set(v.id, {
+          kind: 'drop',
+          bornMs: nowMs,
+          order: lastDropped,
+          fromX,
+          fromY,
+          fromZ,
+          toX: p.x + ca * (ox + 0.48),
+          toY: p.y + sa * (ox + 0.48),
+          toZ: Math.max(0, fromZ - 2.2),
+        });
+      }
+    }
+  }
+
+  private trackFloorPalletPops(
+    world: World,
+    nowMs: number,
+    fxEnabled: boolean,
+    hiddenTumbles: ReadonlySet<number>,
+  ): void {
+    const activeFloorIds = new Set<number>();
+    for (const o of world.orders) {
+      if (o.state === 'picked' || o.state === 'done') continue;
+      activeFloorIds.add(o.id);
+      if (
+        this.seededFloorOrders &&
+        fxEnabled &&
+        !this.knownFloorOrders.has(o.id) &&
+        !hiddenTumbles.has(o.id)
+      ) {
+        this.floorPopBornMs.set(o.id, nowMs);
+      }
+      this.knownFloorOrders.add(o.id);
+    }
+    this.seededFloorOrders = true;
+    for (const id of this.knownFloorOrders) {
+      if (!activeFloorIds.has(id)) {
+        this.knownFloorOrders.delete(id);
+        this.floorPopBornMs.delete(id);
+      }
+    }
   }
 
   private emitVehicleMotionFx(
@@ -479,6 +901,11 @@ export class PresentationState {
     this.whip.clear();
     this.prevMotion.clear();
     this.dockExhaustAt.clear();
+    this.prevCargo.clear();
+    this.recentIncidentAt.clear();
+    this.knownFloorOrders.clear();
+    this.seededFloorOrders = false;
+    this.clearJuiceState();
     this._callouts = [];
     this._bubbles = [];
     this._poses = new Map();

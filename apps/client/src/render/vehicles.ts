@@ -1,4 +1,5 @@
-/** 3D vehicle models (AGV / counterbalance / reach) ported from the mock's vehicleParts/drawVehicle. */
+/** 3D vehicle models (AGV / counterbalance / reach / speedster) ported from the mock's vehicleParts/drawVehicle. */
+import { getCosmeticItem } from '@warehouse/protocol';
 import { BOOST_COLLISION_SPEED, type Vehicle } from '@warehouse/sim';
 import { isoDepth } from './iso.js';
 import type { Pose } from './motion.js';
@@ -36,6 +37,7 @@ export type PartRole =
   | 'light'
   | 'beacon'
   | 'brake'
+  | 'operator'
   | 'cargo';
 
 export interface Part {
@@ -49,6 +51,8 @@ export interface Part {
   z0: number;
   h: number;
   hex: string;
+  /** Optional per-part opacity (0..1), e.g. translucent fragile cargo glass panels. */
+  alpha?: number;
   role?: PartRole;
   /**
    * `wheel` = cylinder whose axle runs across the heading; `cyl` = upright cylinder of diameter
@@ -68,8 +72,10 @@ export interface VehiclePartsOptions {
   motion?: WheelMotion;
   /** Emit a rotating rim marker on each hub (3D only: sub-pixel in iso). */
   lugs?: boolean;
-  /** Optional per-tier stack lean (Floor Trials): bends the carried stack and tints a tipping top pallet. */
+  /** Optional per-tier stack lean (Floor Trials / live sway): bends the carried stack and tints a tipping top pallet. */
   lean?: CargoLean;
+  /** Optional 0..1 eased pickup slide-in progress for the top carried pallet (`1` = settled). */
+  cargoPop?: number;
 }
 
 /** Collapsed (fully lowered) mast height in iso-px for counterbalance trucks. */
@@ -96,10 +102,11 @@ export function mastTopZ(forkZ: number, collapsed: number): number {
 
 export type ModelKind = 'agv' | 'reach' | 'counterbalance';
 
-/** Map the sim's vehicle types onto the three mock models. */
-export function modelOf(type: string | undefined): ModelKind {
+/** Map the sim's vehicle types and optional chassis class onto the three base models. */
+export function modelOf(type: string | undefined, chassis?: string): ModelKind {
   if (type === 'agv') return 'agv';
-  if (type === 'reach' || type === 'turret') return 'reach';
+  if (chassis === 'speedster' || chassis === 'counterbalance') return 'counterbalance';
+  if (chassis === 'reach' || type === 'reach' || type === 'turret') return 'reach';
   return 'counterbalance';
 }
 
@@ -164,10 +171,22 @@ export function vehicleParts(
   const ca = Math.cos(p.a);
   const sa = Math.sin(p.a);
   const team = teamColor(v);
+  const liveryHex =
+    (v.cosmetics?.livery && getCosmeticItem('livery', v.cosmetics.livery)?.hex) || team;
+  const hatHex =
+    (v.cosmetics?.hat && getCosmeticItem('hat', v.cosmetics.hat)?.hex) || '#334155';
+  const beaconItem = v.cosmetics?.beacon ? getCosmeticItem('beacon', v.cosmetics.beacon) : undefined;
+  const beaconOnHex = beaconItem?.hex ?? '#FBBF24';
+  const beaconOffHex = beaconItem?.hex ? mixHex(beaconItem.hex, '#111827', 0.6) : '#92400E';
   const parts: Part[] = [];
-  const model = modelOf(v.type);
+  const model = modelOf(v.type, v.chassis);
+  const speedster = model === 'counterbalance' && v.chassis === 'speedster';
   const travel = opts.motion?.travel ?? 0;
   const steer = opts.motion?.steer ?? 0;
+  const cargoPop =
+    opts.cargoPop !== undefined && Number.isFinite(opts.cargoPop)
+      ? Math.max(0, Math.min(1, opts.cargoPop))
+      : 1;
   const add = (ox: number, oy: number, len: number, wid: number, z0: number, h: number, hex: string, role: PartRole) =>
     parts.push({ cx: p.x + ca * ox - sa * oy, cy: p.y + sa * ox + ca * oy, len, wid, z0, h, hex, role });
 
@@ -233,14 +252,15 @@ export function vehicleParts(
       const tierH = height * CARRIED_Z;
       const isTop = i === cargo.length - 1;
       const warn = isTop && lean ? lean.warn : 0;
+      const popRem = isTop && cargoPop < 1 ? 1 - cargoPop : 0;
       // Fixed flash rate: scaling the sine's period by `warn` made its phase (nowMs / period) leap
       // every frame as the lean changed, so the load strobed randomly instead of pulsing.
       const flash = warn > 0 ? warn * (0.7 + 0.3 * Math.sin(nowMs / 75)) : 0;
       for (const q of prims) {
-        const partZ0 = zz + q.z0 * CARRIED_Z;
+        const partZ0 = Math.max(0, zz + q.z0 * CARRIED_Z - popRem * 3.0);
         const partH = q.h * CARRIED_Z;
         const frac = tierH > 0 ? (q.z0 * CARRIED_Z + partH / 2) / tierH : 0;
-        const lx = ox + q.x * CARRIED_XY;
+        const lx = ox + q.x * CARRIED_XY + popRem * 0.30;
         const ly = q.y * CARRIED_XY + leanAt(lean, i, frac);
         const part: Part = {
           cx: p.x + ca * lx - sa * ly,
@@ -252,6 +272,7 @@ export function vehicleParts(
           hex: flash > 0 ? mixHex(q.hex, WARN_RED, flash) : q.hex,
           role: 'cargo',
         };
+        if (q.alpha !== undefined && q.alpha < 1) part.alpha = q.alpha;
         if (q.kind === 'cyl') part.shape = 'cyl';
         parts.push(part);
       }
@@ -287,7 +308,7 @@ export function vehicleParts(
     for (const sy of [-1, 1]) wheel(0, sy * 0.262, 0.2, 0.05, 0, '#64748B');
     add(0, 0, 0.9, 0.5, 0.6, 1.4, STEEL_DARK, 'skirt');
     add(0, 0, 0.9, 0.52, 1.8, 5.7, '#E2E8F0', 'body');
-    add(0, 0, 0.84, 0.46, 7.5, 1.6, team, 'trim');
+    add(0, 0, 0.84, 0.46, 7.5, 1.6, liveryHex, 'trim');
     for (const sy of [-1, 1]) add(0, sy * 0.262, 0.56, 0.008, 4.6, 0.8, '#38BDF8', 'light'); // status strip
     for (const sx of [-1, 1]) add(sx * 0.455, 0, 0.02, 0.5, 2.2, 1.5, HAZARD, 'bumper');
     add(0.38, 0, 0.1, 0.3, 7.5, 5, STEEL, 'sensor'); // LiDAR sensor bar
@@ -296,6 +317,8 @@ export function vehicleParts(
   } else {
     const reach = model === 'reach';
     const wid = reach ? 0.38 : 0.48;
+    // Subtle operator turn lean into corners (purely visual).
+    const opLeanY = Math.max(-0.045, Math.min(0.045, -steer * 0.08));
     if (reach) {
       // Narrow-aisle reach truck: straddle legs with load wheels, steered rear drive wheel + caster.
       for (const sy of [-1, 1]) {
@@ -306,11 +329,15 @@ export function vehicleParts(
       wheel(-0.28, -0.07, 0.26, 0.09, -steer);
       wheel(-0.28, 0.12, 0.15, 0.06);
       add(-0.12, 0, 0.5, wid - 0.012, 2.4, 7.6, '#94A3B8', 'body'); // inset: no coplanar faces with the counterweight
-      add(-0.12, 0, 0.5, wid + 0.01, 7.2, 0.9, team, 'trim');
-      add(-0.36, 0, 0.24, wid, 2.4, 9.6, team, 'counterweight');
+      add(-0.12, 0, 0.5, wid + 0.01, 7.2, 0.9, liveryHex, 'trim');
+      add(-0.36, 0, 0.24, wid, 2.4, 9.6, liveryHex, 'counterweight');
       add(-0.485, 0, 0.012, wid - 0.04, 3.4, 1.2, HAZARD, 'bumper');
       add(-0.1, 0, 0.3, 0.3, 10, 6, '#64748B', 'console');
       add(-0.1, 0, 0.2, 0.22, 10, 4.5, '#0F172A', 'seat');
+      // 3-box stylized seated operator (hi-vis vest torso, head, cosmetic hard hat)
+      add(-0.14, opLeanY * 0.6, 0.12, 0.16, 13.5, 5.0, '#84CC16', 'operator');
+      add(-0.13, opLeanY, 0.095, 0.095, 18.5, 2.6, '#E5B887', 'operator');
+      add(-0.125, opLeanY, 0.13, 0.12, 21.1, 2.0, hatHex, 'operator');
       for (const sy of [-1, 1]) add(-0.3, sy * 0.16, 0.04, 0.04, 12, 12, STEEL, 'guardPost');
       add(-0.16, 0, 0.34, 0.36, 24, 1.6, STEEL_MID, 'guardRoof');
     } else {
@@ -321,13 +348,24 @@ export function vehicleParts(
       }
       add(-0.04, 0, 0.72, wid - 0.08, 1.2, 2.4, STEEL_MID, 'chassis');
       add(-0.04, 0, 0.66, wid - 0.012, 3.4, 6.6, '#94A3B8', 'body'); // inset: no coplanar faces with the counterweight
-      add(-0.04, 0, 0.6, wid + 0.012, 8.2, 1.0, team, 'trim');
-      add(-0.36, 0, 0.26, wid, 3, 13, team, 'counterweight'); // counterweight carries the team colour
+      add(-0.04, 0, 0.6, wid + 0.012, 8.2, 1.0, liveryHex, 'trim');
+      add(-0.36, 0, 0.26, wid, 3, 13, liveryHex, 'counterweight'); // counterweight carries the livery/team colour
       add(-0.495, 0, 0.012, wid - 0.06, 4.2, 1.4, HAZARD, 'bumper');
+      if (speedster) {
+        // Sleek Speedster chassis: racing lower side stripes, front aero splitter, rear spoiler bar.
+        for (const sy of [-1, 1]) add(-0.02, sy * (wid / 2 + 0.008), 0.56, 0.014, 5.2, 1.1, '#F8FAFC', 'trim');
+        add(0.30, 0, 0.06, wid + 0.03, 3.0, 1.0, '#0F172A', 'trim');
+        for (const sy of [-1, 1]) add(-0.44, sy * 0.16, 0.04, 0.03, 16.0, 4.2, STEEL_DARK, 'trim');
+        add(-0.47, 0, 0.09, wid + 0.08, 20.2, 1.1, liveryHex, 'trim');
+      }
       // Operator seat (cushion + back) & steering console
       add(-0.12, 0, 0.18, 0.22, 10, 2.2, '#0F172A', 'seat');
       add(-0.21, 0, 0.05, 0.2, 10, 5, '#0F172A', 'seat');
       add(0.08, 0, 0.08, 0.14, 10, 4, STEEL, 'console');
+      // 3-box stylized seated operator (hi-vis vest torso, head, cosmetic hard hat)
+      add(-0.12, opLeanY * 0.6, 0.13, 0.18, 12.2, 5.4, '#84CC16', 'operator');
+      add(-0.11, opLeanY, 0.10, 0.10, 17.6, 2.8, '#E5B887', 'operator');
+      add(-0.105, opLeanY, 0.135, 0.13, 20.4, 2.1, hatHex, 'operator');
       for (const sx of [-0.22, 0.08]) for (const sy of [-1, 1]) add(sx, sy * 0.19, 0.04, 0.04, 10, 14, STEEL, 'guardPost');
       add(-0.07, 0, 0.4, 0.42, 24, 2, STEEL_MID, 'guardRoof'); // overhead guard
       for (const sy of [-1, 1]) add(0.27, sy * 0.17, 0.02, 0.06, 8.6, 1.2, '#FEF9C3', 'light'); // headlights
@@ -343,7 +381,7 @@ export function vehicleParts(
     0.08,
     model === 'agv' ? 9.5 : model === 'reach' ? 25.6 : 26,
     3,
-    blink ? '#FBBF24' : '#92400E',
+    blink ? beaconOnHex : beaconOffHex,
     'beacon',
   );
   if (v.braking) for (const sy of [-1, 1]) add(model === 'agv' ? -0.45 : -0.5, sy * 0.15, 0.04, 0.08, 6, 3, '#EF4444', 'brake');
@@ -457,7 +495,7 @@ export function drawVehicle(
   const team = teamColor(v);
   ctx.save();
   ctx.globalAlpha = s.dim ? 0.4 : 1;
-  const model = modelOf(v.type);
+  const model = modelOf(v.type, v.chassis);
   if (typeof (pt as Partial<Painter>).footprintShadow === 'function') {
     const fp = footprintOf(model);
     pt.footprintShadow(p.x + Math.cos(p.a) * fp.ox, p.y + Math.sin(p.a) * fp.ox, fp.len, fp.wid, p.a, 0.32);
@@ -509,9 +547,13 @@ export function drawVehicle(
   for (const q of vehicleParts(v, p, s.nowMs, siteId, true, camRot, { motion: s.motion, lean: s.lean })) {
     if (lowDetail && q.role === 'hub') continue;
     const a = p.a + (q.yaw ?? 0);
+    const hasAlpha = q.alpha !== undefined && q.alpha < 1;
+    const prevAlpha = ctx.globalAlpha;
+    if (hasAlpha) ctx.globalAlpha = prevAlpha * q.alpha!;
     if (q.shape === 'wheel' && canWheel) pt.wheel(q.cx, q.cy, q.len, q.wid, a, q.z0, q.h, q.hex, 'rgba(15,23,42,0.35)');
     else if (q.shape === 'cyl' && typeof (pt as Partial<Painter>).cyl === 'function') pt.cyl(q.cx, q.cy, q.len / 2, q.z0, q.h, q.hex);
     else pt.oBox(q.cx, q.cy, q.len, q.wid, a, q.z0, q.h, q.hex, 'rgba(15,23,42,0.28)');
+    if (hasAlpha) ctx.globalAlpha = prevAlpha;
   }
 
   if (cue.active) {
