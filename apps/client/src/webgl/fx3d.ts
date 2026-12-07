@@ -7,36 +7,59 @@
  * - `HeadlightBatch3D`: soft additive radial-gradient wedge beams projected ahead of moving
  *   forklifts, scaling cleanly from `0.08` in daylight up to `0.36` at late-shift twilight
  *   (and brighter in dark trials).
- * - `BeaconGlowBatch3D`: soft additive floor halos under pulsing amber forklift beacons and
- *   active / busy chargers.
+ * - `BeaconGlowBatch3D`: rotating dual-cone amber sweep floor halos under active forklift
+ *   beacons (smoothly rotating with `nowMs`; falls back to calm radial halo under `reducedMotion`)
+ *   plus calm radial halos on active / busy chargers.
+ * - `SpotLightPool3D`: max 3 pooled real 3D `THREE.SpotLight`s + targets illuminating rack faces
+ *   and cones ahead of the hero forklift + up to 2 nearest active trucks (0 cost in bright midday).
+ * - `emitSiteAmbientParticles`: pure deterministic micro-particle emitter for regional character
+ *   (Cold-zone frost mist, SLC-2 pollen motes, PHX-3 cleanroom air shimmer, ABQ-4 warm kiln embers).
  *
  * Zero external assets (all soft textures are generated once on tiny offscreen canvases) and
  * zero per-frame object allocations.
  */
 import * as THREE from 'three';
-import type { Vehicle } from '@warehouse/sim';
+import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
+import { getSiteTheme, type Vehicle, type WorldMap } from '@warehouse/sim';
 import { objectYaw } from '../fpv/cabMath.js';
 import { parseColor } from '../fpv/boxSink.js';
 import { TILE_M } from '../render/liftGeometry.js';
 import type { Pose } from '../render/motion.js';
-import { MAX_PARTICLES, MAX_SKIDS } from '../render/particles.js';
+import { MAX_PARTICLES, MAX_SKIDS, type ParticleSystem } from '../render/particles.js';
 import type { Particle, SkidMark } from '../render/types.js';
 import { modelOf } from '../render/vehicles.js';
 
 export const SKID_Y_M = 0.008;
 export const HEADLIGHT_Y_M = 0.015;
 export const BEACON_GLOW_Y_M = 0.016;
+export const MAX_POOL_SPOTLIGHTS = 3;
+export const SPOTLIGHT_MIN_NIGHT_FACTOR = 0.05;
+export const SPOTLIGHT_MAX_INTENSITY = 28;
 
 export interface Fx3DUpdateOptions {
   /** Map charger pad coordinates (tiles) so busy chargers emit warm floor glow halos. */
   chargers?: readonly { x: number; y: number }[];
-  /** Frame timestamp (ms) used for gentle beacon pulse (steady when `reducedMotion` is true). */
+  /** Frame timestamp (ms) used for beacon sweep rotation & pulse (steady under `reducedMotion`). */
   nowMs?: number;
-  /** Optional world time (game-min) for stun gating on moving headlights. */
+  /** Optional world time (game-min) for stun gating on moving headlights & spotlights. */
   worldT?: number;
   /** Optional explicit headlight opacity override (e.g. crisp beams in dark trials). */
   headlightOpacityOverride?: number;
+  /** Hero forklift vehicle id prioritized for slot 0 of `SpotLightPool3D`. */
+  myVid?: string | null;
+  /** Optional explicit toggle for `SpotLightPool3D` (defaults to `true`). */
+  spotLightsEnabled?: boolean;
 }
+
+export interface SpotLightPoolUpdateOptions {
+  /** Optional world time (game-min) for stun gating. */
+  worldT?: number;
+  /** Explicit toggle (when `false`, all pooled lights stay off at 0 GPU cost). */
+  enabled?: boolean;
+}
+
+export type AmbientParticleTarget = Particle[] | Pick<ParticleSystem, 'emitBoostDust'>;
+export type AmbientMapLike = Pick<WorldMap, 'w' | 'h'> & Partial<Pick<WorldMap, 'areas'>>;
 
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0;
@@ -53,6 +76,19 @@ export function computeHeadlightOpacity(nightFactor: number): number {
   const nf = clamp01(nightFactor);
   if (nf <= 0.72) return 0.08 + (nf / 0.72) * 0.28;
   return 0.36 + ((nf - 0.72) / 0.28) * 0.14;
+}
+
+/**
+ * Compute physical `THREE.SpotLight` intensity from `nightFactor`:
+ * - `<= 0.05` (bright midday): strictly `0` (lights hidden for 0 GPU cost)
+ * - `0.72` (twilight shift): ~`16.5` (washes rack faces and cones softly ahead of trucks)
+ * - `1.00` (dark trials): `28` (crisp high-beam cone ahead of hero & nearby trucks)
+ */
+export function computeSpotLightIntensity(nightFactor: number): number {
+  const nf = clamp01(nightFactor);
+  if (nf <= SPOTLIGHT_MIN_NIGHT_FACTOR) return 0;
+  const u = (nf - SPOTLIGHT_MIN_NIGHT_FACTOR) / (1 - SPOTLIGHT_MIN_NIGHT_FACTOR);
+  return u * (0.45 + 0.55 * u) * SPOTLIGHT_MAX_INTENSITY;
 }
 
 /** Patch a `MeshBasicMaterial` to read per-instance float `instanceAlpha`. */
@@ -132,7 +168,7 @@ function createHeadlightTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
-/** Procedural 64×64 smooth radial floor glow disc for amber beacons and charger halos. */
+/** Procedural 64×64 smooth radial floor glow disc for calm beacons and charger halos. */
 function createRadialGlowTexture(): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
   const N = 64;
@@ -148,6 +184,67 @@ function createRadialGlowTexture(): THREE.CanvasTexture | null {
     grad.addColorStop(0.68, 'rgba(255,255,255,0.12)');
     grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
     g.fillStyle = grad;
+    g.fillRect(0, 0, N, N);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural 128×128 rotating dual-cone amber-beacon sweep texture:
+ * two opposing feathered 54° sweep beams radiating from a luminous central dome halo,
+ * radially masked to 0 alpha before quad edges so rotation never reveals a square border.
+ */
+function createDualConeBeaconTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const N = 128;
+  const cv = document.createElement('canvas');
+  cv.width = N;
+  cv.height = N;
+  const g = cv.getContext('2d');
+  if (g) {
+    const cx = N / 2;
+    const cy = N / 2;
+    const rMax = cx - 2;
+    g.clearRect(0, 0, N, N);
+
+    // Soft glowing beacon hub at center
+    const core = g.createRadialGradient(cx, cy, 0, cx, cy, rMax * 0.42);
+    core.addColorStop(0.0, 'rgba(255,255,255,0.92)');
+    core.addColorStop(0.45, 'rgba(255,255,255,0.42)');
+    core.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = core;
+    g.fillRect(0, 0, N, N);
+
+    // Two opposing feathered sweep cones along +X and -X (rotated per instance via yawRad).
+    const halfSpread = 0.46; // ~26° half-angle -> ~52° per cone
+    for (const baseAng of [0, Math.PI]) {
+      g.save();
+      g.beginPath();
+      g.moveTo(cx, cy);
+      g.arc(cx, cy, rMax, baseAng - halfSpread, baseAng + halfSpread);
+      g.closePath();
+      g.clip();
+
+      const beam = g.createRadialGradient(cx, cy, rMax * 0.05, cx, cy, rMax);
+      beam.addColorStop(0.0, 'rgba(255,255,255,0.95)');
+      beam.addColorStop(0.38, 'rgba(255,255,255,0.58)');
+      beam.addColorStop(0.75, 'rgba(255,255,255,0.18)');
+      beam.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+      g.fillStyle = beam;
+      g.fillRect(0, 0, N, N);
+      g.restore();
+    }
+
+    // Soft radial vignette mask so outer boundary stays completely seamless during rotation.
+    g.globalCompositeOperation = 'destination-in';
+    const mask = g.createRadialGradient(cx, cy, rMax * 0.2, cx, cy, rMax);
+    mask.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    mask.addColorStop(0.78, 'rgba(255,255,255,0.85)');
+    mask.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = mask;
     g.fillRect(0, 0, N, N);
   }
   const tex = new THREE.CanvasTexture(cv);
@@ -467,22 +564,31 @@ export class HeadlightBatch3D {
 }
 
 /**
- * GPU-instanced additive radial floor glow halos under pulsing amber forklift beacons
- * and busy / active charging pads.
+ * GPU-instanced additive floor glow halos under rotating amber forklift beacons and
+ * calm radial charger pads.
+ *
+ * When active (`reducedMotion === false`), forklift beacons project a rotating dual-cone
+ * amber sweep texture driven by `nowMs`; under `reducedMotion`, every instance falls back
+ * cleanly to a calm non-rotating radial halo.
  */
 export class BeaconGlowBatch3D {
   readonly mesh: THREE.InstancedMesh;
+  readonly material: THREE.MeshBasicMaterial;
+  readonly sweepTex: THREE.CanvasTexture | null;
+  readonly radialTex: THREE.CanvasTexture | null;
+
   private readonly geo: THREE.BufferGeometry;
-  private readonly mat: THREE.MeshBasicMaterial;
-  private readonly tex: THREE.CanvasTexture | null;
   private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private readonly sweepAttr: THREE.InstancedBufferAttribute;
   private readonly cap: number;
 
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
   private readonly p = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
+  private readonly up = new THREE.Vector3(0, 1, 0);
   private readonly c = new THREE.Color();
+  private reducedMotion = false;
   private n = 0;
 
   constructor(parent: THREE.Object3D, cap = 256) {
@@ -492,10 +598,15 @@ export class BeaconGlowBatch3D {
     this.alphaAttr.setUsage(THREE.DynamicDrawUsage);
     this.geo.setAttribute('instanceAlpha', this.alphaAttr);
 
-    this.tex = createRadialGlowTexture();
-    this.mat = new THREE.MeshBasicMaterial({
+    this.sweepAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.sweepAttr.setUsage(THREE.DynamicDrawUsage);
+    this.geo.setAttribute('instanceSweep', this.sweepAttr);
+
+    this.radialTex = createRadialGlowTexture();
+    this.sweepTex = createDualConeBeaconTexture();
+    this.material = new THREE.MeshBasicMaterial({
       color: 0xffffff,
-      map: this.tex,
+      map: this.sweepTex ?? this.radialTex,
       transparent: true,
       opacity: 1,
       blending: THREE.AdditiveBlending,
@@ -504,9 +615,57 @@ export class BeaconGlowBatch3D {
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    patchInstanceAlphaMaterial(this.mat, 'ff-fx-beacon-alpha');
 
-    this.mesh = new THREE.InstancedMesh(this.geo, this.mat, this.cap);
+    const radialUniform = { value: this.radialTex };
+    this.material.customProgramCacheKey = () => 'ff-fx-beacon-sweep-alpha-v2';
+    this.material.onBeforeCompile = (shader) => {
+      shader.uniforms['uRadialMap'] = radialUniform;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          [
+            '#include <common>',
+            'attribute float instanceAlpha;',
+            'attribute float instanceSweep;',
+            'varying float vInstanceAlpha;',
+            'varying float vInstanceSweep;',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <begin_vertex>',
+          [
+            '#include <begin_vertex>',
+            'vInstanceAlpha = instanceAlpha;',
+            'vInstanceSweep = instanceSweep;',
+          ].join('\n'),
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          [
+            '#include <common>',
+            'uniform sampler2D uRadialMap;',
+            'varying float vInstanceAlpha;',
+            'varying float vInstanceSweep;',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <map_fragment>',
+          [
+            '#ifdef USE_MAP',
+            'vec4 sweepSample = texture2D( map, vMapUv );',
+            'vec4 radialSample = texture2D( uRadialMap, vMapUv );',
+            'diffuseColor *= mix( radialSample, sweepSample, clamp(vInstanceSweep, 0.0, 1.0) );',
+            '#endif',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <color_fragment>',
+          '#include <color_fragment>\ndiffuseColor.a *= vInstanceAlpha;',
+        );
+    };
+
+    this.mesh = new THREE.InstancedMesh(this.geo, this.material, this.cap);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 2;
@@ -516,14 +675,41 @@ export class BeaconGlowBatch3D {
     parent.add(this.mesh);
   }
 
+  /** Switch between rotating dual-cone sweep (`false`) and calm radial halo (`true`). */
+  setReducedMotion(reducedMotion: boolean): void {
+    const next = Boolean(reducedMotion);
+    if (next === this.reducedMotion) return;
+    this.reducedMotion = next;
+    const nextMap = next ? this.radialTex : (this.sweepTex ?? this.radialTex);
+    if (this.material.map !== nextMap) {
+      this.material.map = nextMap;
+      this.material.needsUpdate = true;
+    }
+  }
+
+  /** True when dual-cone sweep mode is active (i.e. `reducedMotion === false`). */
+  isSweepActive(): boolean {
+    return !this.reducedMotion;
+  }
+
   begin(): void {
     this.n = 0;
   }
 
-  add(gx: number, gy: number, diameterTiles: number, hex: string, alpha: number): void {
+  add(
+    gx: number,
+    gy: number,
+    diameterTiles: number,
+    hex: string,
+    alpha: number,
+    yawRad = 0,
+    sweep = !this.reducedMotion,
+  ): void {
     if (this.n >= this.cap || alpha <= 0.005) return;
     const dM = diameterTiles * TILE_M;
+    const effectiveYaw = this.reducedMotion || !sweep ? 0 : yawRad;
     this.p.set(gx * TILE_M, BEACON_GLOW_Y_M, gy * TILE_M);
+    this.q.setFromAxisAngle(this.up, effectiveYaw);
     this.s.set(dM, 1, dM);
     this.m.compose(this.p, this.q, this.s);
     this.mesh.setMatrixAt(this.n, this.m);
@@ -531,6 +717,7 @@ export class BeaconGlowBatch3D {
     const [r, g, b] = parseColor(hex);
     this.mesh.setColorAt(this.n, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
     this.alphaAttr.setX(this.n, clamp01(alpha));
+    this.sweepAttr.setX(this.n, !this.reducedMotion && sweep ? 1 : 0);
     this.n++;
   }
 
@@ -541,21 +728,351 @@ export class BeaconGlowBatch3D {
       this.mesh.instanceMatrix.needsUpdate = true;
       if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
       this.alphaAttr.needsUpdate = true;
+      this.sweepAttr.needsUpdate = true;
     }
   }
 
   dispose(): void {
     this.mesh.parent?.remove(this.mesh);
     this.geo.dispose();
-    this.tex?.dispose();
-    this.mat.dispose();
+    this.sweepTex?.dispose();
+    this.radialTex?.dispose();
+    this.material.dispose();
     this.mesh.dispose();
   }
 }
 
+interface SpotCandidate {
+  v: Vehicle;
+  pose: Pose;
+  distSq: number;
+  isHero: boolean;
+}
+
+/**
+ * Pooled real 3D `THREE.SpotLight`s (hard-capped at 3) illuminating 3D rack faces and floor
+ * cones ahead of the hero forklift + up to 2 nearest active trucks.
+ *
+ * Zero shadow maps (`castShadow = false`) and strictly disabled (`visible = false`, `intensity = 0`)
+ * during bright midday (`nightFactor <= 0.05`) for zero daytime GPU overhead.
+ */
+export class SpotLightPool3D {
+  readonly group = new THREE.Group();
+  readonly lights: readonly THREE.SpotLight[];
+  readonly maxLights: number;
+
+  private readonly candidates: SpotCandidate[] = [];
+  private active = 0;
+
+  constructor(parent: THREE.Object3D, maxLights = MAX_POOL_SPOTLIGHTS) {
+    this.group.name = 'spotlight-pool-3d';
+    this.maxLights = Math.max(1, Math.min(MAX_POOL_SPOTLIGHTS, Math.floor(maxLights)));
+
+    const list: THREE.SpotLight[] = [];
+    for (let i = 0; i < this.maxLights; i++) {
+      const light = new THREE.SpotLight(0xfff3d1, 0, 14, Math.PI / 5.2, 0.58, 2);
+      light.castShadow = false;
+      light.visible = false;
+      light.name = `forklift-spot-${i}`;
+      this.group.add(light);
+      this.group.add(light.target);
+      list.push(light);
+    }
+    this.lights = list;
+    parent.add(this.group);
+  }
+
+  /** Number of pooled spotlights currently illuminating the scene (`0..maxLights`). */
+  activeCount(): number {
+    return this.active;
+  }
+
+  /**
+   * Position and intensity-scale up to 3 pooled spotlights ahead of `myVid` + up to 2 nearest
+   * active trucks. Returns the number of active lights (`0` in bright midday).
+   */
+  update(
+    vehicles: readonly Vehicle[],
+    poses: ReadonlyMap<string, Pose>,
+    nightFactor: number,
+    myVid?: string | null,
+    opts?: SpotLightPoolUpdateOptions,
+  ): number {
+    const baseIntensity =
+      opts?.enabled === false ? 0 : computeSpotLightIntensity(nightFactor);
+    if (baseIntensity <= 0.001) {
+      this.clear();
+      return 0;
+    }
+
+    const worldT = opts?.worldT;
+    const heroPose = myVid ? poses.get(myVid) : undefined;
+    this.candidates.length = 0;
+
+    for (let i = 0; i < vehicles.length; i++) {
+      const v = vehicles[i]!;
+      if (v.wheelPaused) continue;
+      const pose = poses.get(v.id);
+      if (!pose) continue;
+      const stunned = worldT !== undefined && worldT < (v.stunnedUntil ?? 0);
+      if (stunned) continue;
+
+      const isHero = Boolean(myVid && v.id === myVid);
+      const absSpeed = Math.abs(v.speedNow ?? 0);
+      const activeTruck = isHero || absSpeed > 0.2 || (v.state !== 'parked' && nightFactor >= 0.35);
+      if (!activeTruck) continue;
+
+      const dx = heroPose ? pose.x - heroPose.x : pose.x;
+      const dy = heroPose ? pose.y - heroPose.y : pose.y;
+      this.candidates.push({
+        v,
+        pose,
+        distSq: isHero ? -1 : heroPose ? dx * dx + dy * dy : -absSpeed,
+        isHero,
+      });
+    }
+
+    this.candidates.sort((a, b) => a.distSq - b.distSq);
+
+    const count = Math.min(this.maxLights, this.candidates.length);
+    for (let i = 0; i < this.maxLights; i++) {
+      const light = this.lights[i]!;
+      if (i < count) {
+        const { v, pose, isHero } = this.candidates[i]!;
+        const speed = v.speedNow ?? 0;
+        const dir = speed < -0.25 ? -1 : 1;
+        const heading = dir > 0 ? pose.a : pose.a + Math.PI;
+        const ca = Math.cos(heading);
+        const sa = Math.sin(heading);
+
+        light.position.set(
+          (pose.x + ca * 0.48) * TILE_M,
+          0.78,
+          (pose.y + sa * 0.48) * TILE_M,
+        );
+        light.target.position.set(
+          (pose.x + ca * 5.2) * TILE_M,
+          0.42,
+          (pose.y + sa * 5.2) * TILE_M,
+        );
+        light.target.updateMatrixWorld();
+        light.color.setHex(dir > 0 ? 0xfff3d1 : 0xe2e8f0);
+        light.intensity = baseIntensity * (isHero ? 1.0 : 0.72);
+        light.visible = true;
+      } else {
+        light.intensity = 0;
+        light.visible = false;
+      }
+    }
+
+    this.active = count;
+    return count;
+  }
+
+  clear(): void {
+    this.active = 0;
+    for (let i = 0; i < this.lights.length; i++) {
+      const light = this.lights[i]!;
+      light.intensity = 0;
+      light.visible = false;
+    }
+  }
+
+  dispose(): void {
+    this.clear();
+    for (let i = 0; i < this.lights.length; i++) {
+      this.lights[i]!.dispose();
+    }
+    this.group.parent?.remove(this.group);
+  }
+}
+
+function ambientHash(a: number, b: number, salt: number): number {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263) + Math.imul(salt | 0, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+const SITE_AMBIENT_INTERVAL_MS: Readonly<Record<BaseSiteId, number>> = {
+  'den-1': 280,
+  'slc-2': 240,
+  'phx-3': 260,
+  'abq-4': 230,
+};
+
+const SITE_AMBIENT_SALT: Readonly<Record<BaseSiteId, number>> = {
+  'den-1': 11,
+  'slc-2': 29,
+  'phx-3': 47,
+  'abq-4': 73,
+};
+
+/**
+ * Pure, deterministic site-character ambient micro-particle emitter:
+ * - **Cold-zone frost mist** (`#E0F2FE` / `#BAE6FD`) drifting low across `cold` areas (and DEN-1)
+ * - **SLC-2 greenhouse pollen motes** (`#BEF264` / `#FEF08A`) floating softly through aisles
+ * - **PHX-3 cleanroom laminar air shimmer** (`#7DD3FC` / `#E0F2FE`) descending smoothly overhead
+ * - **ABQ-4 warm kiln embers** (`#FB923C` / `#FDE68A`) rising gently in warm desert drafts
+ *
+ * Accepts either a mutable `Particle[]` array or a `ParticleSystem` sink. Emits strictly `0`
+ * particles whenever `reducedMotion === true` or `dtMs <= 0`. Returns count emitted.
+ */
+export function emitSiteAmbientParticles(
+  particles: AmbientParticleTarget,
+  map: AmbientMapLike,
+  siteId: string | undefined,
+  nowMs: number,
+  dtMs: number,
+  reducedMotion: boolean,
+): number {
+  if (
+    reducedMotion ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(dtMs) ||
+    dtMs <= 0 ||
+    map.w <= 2 ||
+    map.h <= 2
+  ) {
+    return 0;
+  }
+
+  const baseSite = getCanonicalBaseSiteId(getSiteTheme(siteId).id);
+  const intervalMs = SITE_AMBIENT_INTERVAL_MS[baseSite];
+  const salt = SITE_AMBIENT_SALT[baseSite];
+  const stepDt = Math.min(100, dtMs);
+
+  const prevBucket = Math.floor((nowMs - stepDt) / intervalMs);
+  const currBucket = Math.floor(nowMs / intervalMs);
+  const toEmit = Math.min(4, Math.max(0, currBucket - prevBucket));
+  if (toEmit <= 0) return 0;
+
+  const coldAreas = map.areas ? map.areas.filter((a) => a.kind === 'cold' && a.w > 0 && a.h > 0) : [];
+  let emitted = 0;
+
+  for (let k = 1; k <= toEmit; k++) {
+    const bucket = prevBucket + k;
+    const u1 = ambientHash(bucket, salt, 1);
+    const u2 = ambientHash(bucket, salt, 2);
+    const u3 = ambientHash(bucket, salt, 3);
+    const u4 = ambientHash(bucket, salt, 4);
+
+    let px = 1.5 + u1 * Math.max(0.5, map.w - 3);
+    let py = 1.5 + u2 * Math.max(0.5, map.h - 3);
+    let particle: Particle;
+
+    const emitColdFrost =
+      coldAreas.length > 0 && (baseSite === 'den-1' || u4 < 0.32);
+
+    if (emitColdFrost) {
+      const area = coldAreas[Math.floor(u3 * coldAreas.length) % coldAreas.length]!;
+      px = area.x + 0.25 + u1 * Math.max(0.2, area.w - 0.5);
+      py = area.y + 0.25 + u2 * Math.max(0.2, area.h - 0.5);
+      particle = {
+        kind: 'puff',
+        x: px,
+        y: py,
+        z: 0.16 + u3 * 0.72,
+        vx: (u1 - 0.5) * 0.32,
+        vy: (u2 - 0.5) * 0.32,
+        vz: 0.10 + u4 * 0.16,
+        gravity: -0.04,
+        size: 0.068 + u3 * 0.055,
+        ageMs: 0,
+        lifeMs: 1350 + u4 * 850,
+        color: u4 < 0.5 ? '#E0F2FE' : '#BAE6FD',
+        alpha: 0.28,
+      };
+    } else if (baseSite === 'slc-2') {
+      // Greenhouse golden-green pollen motes drifting softly in warm sunlight.
+      particle = {
+        kind: 'puff',
+        x: px,
+        y: py,
+        z: 0.65 + u3 * 1.75,
+        vx: (u1 - 0.5) * 0.40,
+        vy: (u2 - 0.5) * 0.40,
+        vz: 0.05 + (u4 - 0.35) * 0.16,
+        gravity: 0.02,
+        size: 0.036 + u3 * 0.024,
+        ageMs: 0,
+        lifeMs: 1800 + u4 * 1100,
+        color: u4 < 0.55 ? '#BEF264' : '#FEF08A',
+        alpha: 0.34,
+      };
+    } else if (baseSite === 'phx-3') {
+      // Cleanroom laminar air shimmer motes drifting smoothly downward & across aisles.
+      particle = {
+        kind: 'spark',
+        x: px,
+        y: py,
+        z: 1.25 + u3 * 1.85,
+        vx: 0.22 + u1 * 0.32,
+        vy: (u2 - 0.5) * 0.18,
+        vz: -0.18 - u4 * 0.14,
+        gravity: -0.02,
+        size: 0.032 + u3 * 0.020,
+        ageMs: 0,
+        lifeMs: 1200 + u4 * 750,
+        color: u4 < 0.5 ? '#7DD3FC' : '#E0F2FE',
+        alpha: 0.26,
+      };
+    } else if (baseSite === 'abq-4') {
+      // Warm desert kiln embers rising gently in terracotta updrafts.
+      particle = {
+        kind: 'spark',
+        x: px,
+        y: py,
+        z: 0.35 + u3 * 1.35,
+        vx: (u1 - 0.5) * 0.34,
+        vy: (u2 - 0.5) * 0.34,
+        vz: 0.32 + u4 * 0.34,
+        gravity: 0.08,
+        size: 0.034 + u3 * 0.024,
+        ageMs: 0,
+        lifeMs: 1300 + u4 * 850,
+        color: u4 < 0.55 ? '#FB923C' : '#FDE68A',
+        alpha: 0.40,
+      };
+    } else {
+      // DEN-1 fallback when map has no cold zone: subtle high-bay concrete dust mote.
+      particle = {
+        kind: 'dust',
+        x: px,
+        y: py,
+        z: 0.55 + u3 * 1.4,
+        vx: (u1 - 0.5) * 0.28,
+        vy: (u2 - 0.5) * 0.28,
+        vz: 0.04 + (u4 - 0.5) * 0.1,
+        gravity: -0.02,
+        size: 0.042 + u3 * 0.028,
+        ageMs: 0,
+        lifeMs: 1500 + u4 * 900,
+        color: '#E2E8F0',
+        alpha: 0.22,
+      };
+    }
+
+    if (Array.isArray(particles)) {
+      if (particles.length >= MAX_PARTICLES) break;
+      particles.push(particle);
+      emitted++;
+    } else {
+      const heading = Math.atan2(particle.vy, particle.vx);
+      particles.emitBoostDust(particle.x, particle.y, heading, {
+        count: 1,
+        color: particle.color,
+        intensity: 0.28,
+      });
+      emitted++;
+    }
+  }
+
+  return emitted;
+}
+
 /**
  * Unified GPU-instanced 3D effects layer combining particles, tyre skids, floor headlight beams,
- * and amber beacon / charger floor glow halos.
+ * rotating amber beacon / charger floor glow halos, and pooled 3D rack-illuminating spotlights.
  */
 export class Fx3DLayer {
   readonly group = new THREE.Group();
@@ -563,6 +1080,7 @@ export class Fx3DLayer {
   readonly skids: SkidDecalBatch3D;
   readonly headlights: HeadlightBatch3D;
   readonly beacons: BeaconGlowBatch3D;
+  readonly spotlights: SpotLightPool3D;
 
   constructor(scene?: THREE.Scene) {
     this.group.name = 'fx-3d-layer';
@@ -570,6 +1088,7 @@ export class Fx3DLayer {
     this.skids = new SkidDecalBatch3D(this.group, MAX_SKIDS);
     this.headlights = new HeadlightBatch3D(this.group, 128);
     this.beacons = new BeaconGlowBatch3D(this.group, 256);
+    this.spotlights = new SpotLightPool3D(this.group, MAX_POOL_SPOTLIGHTS);
     scene?.add(this.group);
   }
 
@@ -600,6 +1119,7 @@ export class Fx3DLayer {
     const nowMs = opts?.nowMs ?? 0;
 
     this.headlights.begin();
+    this.beacons.setReducedMotion(reducedMotion);
     this.beacons.begin();
 
     for (let i = 0; i < vehicles.length; i++) {
@@ -627,7 +1147,7 @@ export class Fx3DLayer {
         }
       }
 
-      // Beacon floor glow halo under active / moving / picking forklifts.
+      // Beacon floor glow halo under active / moving / picking forklifts (rotating dual-cone sweep when active).
       const beaconActive =
         absSpeed > 0.2 ||
         v.state === 'picking' ||
@@ -635,7 +1155,7 @@ export class Fx3DLayer {
         Boolean(v.input?.boost) ||
         (nf >= 0.3 && v.state !== 'parked');
       if (beaconActive) {
-        // Gentle phase-offset pulse per vehicle (constant intensity under reducedMotion).
+        // Gentle phase-offset pulse + rotating dual-cone sweep per vehicle (calm radial halo under reducedMotion).
         const pulse = reducedMotion ? 0.72 : 0.56 + 0.44 * Math.sin(nowMs / 240 + i * 1.37);
         const beaconAlpha = (0.08 + nf * 0.28) * pulse;
         const model = modelOf(v.type);
@@ -643,18 +1163,19 @@ export class Fx3DLayer {
         const bx = pose.x + Math.cos(pose.a) * bxOff;
         const by = pose.y + Math.sin(pose.a) * bxOff;
         const col = stunned ? '#F97316' : '#F59E0B';
-        this.beacons.add(bx, by, 1.25 + nf * 0.25, col, beaconAlpha);
+        const sweepYaw = reducedMotion ? 0 : nowMs * 0.0048 + i * 1.37;
+        this.beacons.add(bx, by, 1.25 + nf * 0.25, col, beaconAlpha, sweepYaw, true);
       }
 
-      // Charging forklift halo right around the active charging bay.
+      // Charging forklift halo right around the active charging bay (calm radial disc).
       if (charging) {
         const pulse = reducedMotion ? 0.78 : 0.68 + 0.32 * Math.sin(nowMs / 320 + i);
         const chargeAlpha = (0.14 + nf * 0.3) * pulse;
-        this.beacons.add(pose.x, pose.y, 1.55, '#4ADE80', chargeAlpha);
+        this.beacons.add(pose.x, pose.y, 1.55, '#4ADE80', chargeAlpha, 0, false);
       }
     }
 
-    // Optional map charger pads: warm amber/emerald glow on busy pads, subtle green standby glow in twilight.
+    // Optional map charger pads: warm amber/emerald calm radial glow on busy pads, subtle green standby glow in twilight.
     const chargers = opts?.chargers;
     if (chargers) {
       for (let i = 0; i < chargers.length; i++) {
@@ -666,15 +1187,19 @@ export class Fx3DLayer {
         );
         if (busy) {
           const pulse = reducedMotion ? 0.8 : 0.7 + 0.3 * Math.sin(nowMs / 280 + i * 0.9);
-          this.beacons.add(ch.x + 0.5, ch.y + 0.84, 1.35, '#FACC15', (0.16 + nf * 0.32) * pulse);
+          this.beacons.add(ch.x + 0.5, ch.y + 0.84, 1.35, '#FACC15', (0.16 + nf * 0.32) * pulse, 0, false);
         } else if (nf > 0.2) {
-          this.beacons.add(ch.x + 0.5, ch.y + 0.84, 0.95, '#34D399', (nf - 0.2) * 0.22);
+          this.beacons.add(ch.x + 0.5, ch.y + 0.84, 0.95, '#34D399', (nf - 0.2) * 0.22, 0, false);
         }
       }
     }
 
     this.headlights.end();
     this.beacons.end();
+    this.spotlights.update(vehicles, poses, nf, opts?.myVid, {
+      worldT,
+      enabled: opts?.spotLightsEnabled,
+    });
   }
 
   dispose(): void {
@@ -682,6 +1207,7 @@ export class Fx3DLayer {
     this.skids.dispose();
     this.headlights.dispose();
     this.beacons.dispose();
+    this.spotlights.dispose();
     this.group.parent?.remove(this.group);
   }
 }
