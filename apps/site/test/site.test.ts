@@ -1128,8 +1128,10 @@ describe('M2 & M3: @warehouse/site server, brain scheduler, governance, and armo
       { choice: 'clean', bonusPts: 5 },
     ];
     const rendered = renderDecisionPrompt(world, hazardReq);
-    expect(rendered.prompt).not.toContain('choice="reroute"');
-    expect(rendered.prompt).toContain('Output JSON format: {"choice":"wait"|"clean"');
+    expect(rendered.prompt).not.toContain('reroute|');
+    expect(rendered.prompt).toContain('pick choice|detour|clearMin|skid');
+    expect(rendered.prompt).toContain('\nwait|');
+    expect(rendered.prompt).toContain('\nclean|');
   });
 
   it('persists world snapshot and closes sockets with 4001 on gracefulShutdown (SIGTERM)', async () => {
