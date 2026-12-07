@@ -66,6 +66,19 @@ export class PilotLoop {
     private readonly opts: PilotLoopOptions,
   ) {}
 
+  get isRunning(): boolean {
+    return this.steerTimer !== null || this.decideTimer !== null;
+  }
+
+  getCurrentDecision(): AgentDecision | null {
+    return this.currentDecision;
+  }
+
+  /** Immediately update the active steering decision without waiting for the next decide tick. */
+  setDecision(decision: AgentDecision | null): void {
+    this.currentDecision = decision;
+  }
+
   start(): void {
     if (this.steerTimer || this.decideTimer) return;
     const steerMs = Math.max(50, this.opts.steeringIntervalMs ?? 100);

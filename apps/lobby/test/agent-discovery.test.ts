@@ -99,6 +99,8 @@ describe('@warehouse/lobby: agent discovery', () => {
     expect(md.statusCode).toBe(200);
     expect(md.headers['content-type']).toContain('text/markdown');
     expect(md.body).toContain('`den-1`');
+    expect(md.body).toContain('freightfloor-mcp');
+    expect(md.body).toContain('@warehouse/mcp-server');
     expect(md.body).not.toContain('site-den-1');
     expect(skill.digest).toBe(`sha256:${createHash('sha256').update(md.body, 'utf8').digest('hex')}`);
   });

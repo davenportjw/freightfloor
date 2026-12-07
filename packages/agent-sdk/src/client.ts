@@ -1,21 +1,53 @@
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import {
+  ActiveCrisisSchema,
+  AgentDirectiveSchema,
   AgentLeaderboardResponseSchema,
   AgentRegisterResponseSchema,
+  BayWindowSchema,
+  CARGO_TRAITS,
+  CommanderOrderMessageSchema,
+  CommanderSquadStateSchema,
+  CoopMutatorIdSchema,
+  CoopWaveStateSchema,
+  ForkliftClassSchema,
+  HeatRoomCodeSchema,
+  HeatRoomStateSchema,
   JoinResponseSchema,
+  ManagerMessageSchema,
   ServerMessageSchema,
+  StartCommanderRunMessageSchema,
   dequantiseCoord,
+  type ActiveCrisis,
+  type AgentDirective,
   type AgentJoinRequest,
   type AgentLeaderboardResponse,
   type AgentRegisterRequest,
   type AgentRegisterResponse,
+  type BayWindow,
+  type CargoTrait,
+  type CommandEchoMessage,
+  type CommanderSquadState,
+  type CommanderTruckSpec,
+  type CoopMutatorId,
+  type CoopWaveState,
+  type DispatchParams,
   type EvictionReason,
+  type FloorOrdersStatus,
+  type ForkliftClass,
+  type HeatRoomState,
+  type JoinRequest,
   type JoinResponse,
+  type ManagerOp,
   type Phase,
   type RunMode,
   type ServerMessage,
   type SiteId,
+  type VehicleTactics,
 } from '@warehouse/protocol';
+
+const CARGO_TRAIT_SET = new Set<string>(CARGO_TRAITS);
 
 export interface VehicleObservation {
   id: string;
@@ -38,6 +70,20 @@ export interface VehicleObservation {
   stunnedUntil?: number;
   streak?: number;
   bestStreak?: number;
+  combo?: number;
+  comboBest?: number;
+  runTimeLeft?: number;
+  onTimePct?: number | null;
+  ppm?: number;
+  chassis?: ForkliftClass;
+  sway?: number;
+  swayWarn?: number;
+  nearMissStreak?: number;
+  buzzerGraceUntil?: number | null;
+  honkAt?: number;
+  heatRoomCode?: string | null;
+  commanderId?: string | null;
+  isCommanderSquad?: boolean;
   /** Order IDs currently offered in a fareOffer choice (only these may be passed to `chooseOrder`). */
   fareOfferOrderIds?: number[];
   guide?: {
@@ -58,18 +104,44 @@ export interface OrderObservation {
   dropY: number;
   value: number;
   p0: boolean;
+  sku?: string;
+  due?: number;
   zone?: string;
   bay?: string;
   putawayX?: number;
   putawayY?: number;
   xdockBay?: string;
   xdockDue?: number;
+  trait?: CargoTrait;
+  freshness?: number;
+  claimant?: string | null;
 }
 
 export interface NearbyVehicleObservation {
   id: string;
   x: number;
   y: number;
+  angle?: number;
+  speedNow?: number;
+  state?: string;
+  battery?: number;
+  cargoCount?: number;
+  strategy?: string;
+  chassis?: ForkliftClass;
+  driver?: string | null;
+  human?: boolean;
+  points?: number;
+  shipped?: number;
+  deliveries?: number;
+  incidents?: number;
+  msg?: string;
+  tactics?: VehicleTactics;
+  directive?: AgentDirective | null;
+  commanderId?: string | null;
+  isCommanderSquad?: boolean;
+  heatRoomCode?: string | null;
+  sway?: number;
+  swayWarn?: number;
 }
 
 export interface HazardObservation {
@@ -126,10 +198,31 @@ export interface FloorObservation {
   activeCards: CardObservation[];
   /** Populated once the server emits `runEvicted` (e.g. `run_complete` at Blitz end). */
   evicted: RunEvictedSummary | null;
+  /** Active floor-wide crisis event (null when calm). */
+  activeCrisis?: ActiveCrisis | null;
+  /** Timed dock bay windows keyed by bay id (null when none). */
+  bayWindows?: Record<string, BayWindow> | null;
+  /** Active Co-Op Shift Quota Wave state (null when inactive). */
+  coopWave?: CoopWaveState | null;
+  /** Active Synced Blitz Heat room state for this driver (null when not in a heat). */
+  heatRoom?: HeatRoomState | null;
+  /** Active Shift Commander squad state for this player (null when inactive). */
+  commanderSquad?: CommanderSquadState | null;
+  /** Per-recipient Floor-order cooldown and ownership status. */
+  floorOrders?: FloorOrdersStatus | null;
   stats: {
     shipped: number;
     backlog: number;
   };
+}
+
+/** Alias for `FloorObservation` including full Wave 2 mode & crisis state. */
+export type WorldObservation = FloorObservation;
+
+export interface FloorActionParams {
+  x?: number;
+  y?: number;
+  dispatch?: DispatchParams;
 }
 
 export interface InputCommand {
@@ -144,11 +237,23 @@ export interface InputCommand {
 export interface AgentClientOptions {
   /** Public lobby origin, e.g. `https://freightfloor.com` or `http://127.0.0.1:8080`. */
   lobbyUrl: string;
-  /** Personal bearer key (`ffa_...`) minted via `registerAgent()`. */
-  apiKey: string;
+  /**
+   * Personal bearer key (`ffa_...`) minted via `registerAgent()`.
+   * When provided, connects via `POST /api/agents/join` (BYO Agent League).
+   * When omitted, connects via standard lobby guest join (`POST /api/join`, enabling Shift Commander, Co-Op Waves, Blitz Heats, and local testing).
+   */
+  apiKey?: string;
+  /** Optional guest client ID for `POST /api/join` (random UUID generated when omitted). */
+  clientId?: string;
+  /** Optional driver callsign for guest `POST /api/join`. */
+  name?: string;
+  /** Optional Synced Blitz Heat room code for guest `POST /api/join`. */
+  roomCode?: string;
+  /** Optional spectator-only flag for guest `POST /api/join`. */
+  spectateOnly?: boolean;
   /** Optional preferred site shard. */
   prefer?: SiteId;
-  /** Optional run mode (`blitz` default or `freerange`). */
+  /** Optional run mode (`blitz`, `freerange`, `daily`, `coop`, `heat`, `commander`). */
   mode?: RunMode;
   /** Optional self-declared model/runtime label (e.g. `gemini-3.5-flash`, `rust-astar`). */
   model?: string;
@@ -160,6 +265,8 @@ export interface AgentClientOptions {
   onMessage?: (msg: ServerMessage) => void;
   /** Optional hook for server error frames (`type: 'error'`). */
   onErrorFrame?: (err: { code: string; message: string }) => void;
+  /** Optional hook for server commandEcho frames (`type: 'commandEcho'`). */
+  onCommandEcho?: (echo: CommandEchoMessage) => void;
   /** Optional hook when the current run ends / is evicted (`type: 'runEvicted'`). */
   onRunEvicted?: (evicted: RunEvictedSummary) => void;
   /** Optional hook when socket closes. */
@@ -284,8 +391,22 @@ export function extractOrdersFromWire(
             : bayCoords?.y ?? putawayY ?? 24;
     const value = typeof o.value === 'number' ? o.value : 50;
     const p0 = o.priority === 'P0' || o.p0 === true;
+    const sku = typeof o.sku === 'string' ? o.sku : undefined;
+    const due = typeof o.due === 'number' ? o.due : undefined;
     const xdockBay = typeof o.xdockBay === 'string' ? o.xdockBay : undefined;
     const xdockDue = typeof o.xdockDue === 'number' ? o.xdockDue : undefined;
+    const trait =
+      typeof o.trait === 'string' && CARGO_TRAIT_SET.has(o.trait)
+        ? (o.trait as CargoTrait)
+        : undefined;
+    const freshness =
+      typeof o.freshness === 'number' && Number.isFinite(o.freshness)
+        ? o.freshness
+        : undefined;
+    const claimant =
+      typeof o.claimant === 'string' || o.claimant === null
+        ? (o.claimant as string | null)
+        : undefined;
     out.push({
       id,
       pickupX,
@@ -294,12 +415,17 @@ export function extractOrdersFromWire(
       dropY,
       value,
       p0,
+      ...(sku ? { sku } : {}),
+      ...(due !== undefined ? { due } : {}),
       ...(typeof slot?.zone === 'string' ? { zone: slot.zone } : {}),
       ...(bayId ? { bay: bayId } : {}),
       ...(putawayX !== undefined ? { putawayX } : {}),
       ...(putawayY !== undefined ? { putawayY } : {}),
       ...(xdockBay ? { xdockBay } : {}),
       ...(xdockDue !== undefined ? { xdockDue } : {}),
+      ...(trait ? { trait } : {}),
+      ...(freshness !== undefined ? { freshness } : {}),
+      ...(claimant !== undefined ? { claimant } : {}),
     });
   }
   return out;
@@ -345,6 +471,31 @@ export async function joinAgent(
   return JoinResponseSchema.parse(await res.json());
 }
 
+/** Request a short-lived signed WebSocket ticket via standard lobby guest join (`POST /api/join`). */
+export async function joinGuest(
+  lobbyUrl: string,
+  req: Omit<JoinRequest, 'clientId'> & { clientId?: string } = {},
+): Promise<JoinResponse> {
+  const base = lobbyUrl.replace(/\/$/, '');
+  const body: JoinRequest = {
+    ...req,
+    clientId: req.clientId && req.clientId.trim() ? req.clientId.trim() : `ff-mcp-${randomUUID()}`,
+  };
+  const res = await fetch(`${base}/api/join`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': 'FreightFloor-AgentSDK/0.1.0',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`POST /api/join failed (${res.status}): ${text}`);
+  }
+  return JoinResponseSchema.parse(await res.json());
+}
+
 /** Fetch the public Agent League leaderboard (BYO external agents only). */
 export async function getAgentLeaderboard(lobbyUrl: string): Promise<AgentLeaderboardResponse> {
   const base = lobbyUrl.replace(/\/$/, '');
@@ -376,6 +527,12 @@ export class FreightFloorAgentClient {
   private offerCards: CardObservation[] = [];
   private activeCards: CardObservation[] = [];
   private evicted: RunEvictedSummary | null = null;
+  private activeCrisis: ActiveCrisis | null = null;
+  private bayWindows: Record<string, BayWindow> | null = null;
+  private coopWave: CoopWaveState | null = null;
+  private heatRoom: HeatRoomState | null = null;
+  private commanderSquad: CommanderSquadState | null = null;
+  private floorOrders: FloorOrdersStatus | null = null;
   private phase: Phase = 'running';
   private tier = 0;
   private tick = 0;
@@ -392,6 +549,18 @@ export class FreightFloorAgentClient {
     return this.joinInfo;
   }
 
+  get currentPublicId(): string | null {
+    return this.publicId;
+  }
+
+  get currentVehicleId(): string | null {
+    return this.vehicleId;
+  }
+
+  observe(): WorldObservation | null {
+    return this.getObservation();
+  }
+
   getObservation(): FloorObservation | null {
     if (!this.joinInfo) return null;
     return {
@@ -400,7 +569,11 @@ export class FreightFloorAgentClient {
       phase: this.phase,
       tier: this.tier,
       self: this.self ? { ...this.self, guide: this.self.guide ? { ...this.self.guide } : undefined } : null,
-      otherVehicles: Array.from(this.otherVehicles.values()).map((v) => ({ ...v })),
+      otherVehicles: Array.from(this.otherVehicles.values()).map((v) => ({
+        ...v,
+        ...(v.tactics ? { tactics: { ...v.tactics } } : {}),
+        ...(v.directive ? { directive: { ...v.directive } } : {}),
+      })),
       orders: this.orders.map((o) => ({ ...o })),
       hazards: this.hazards.map((h) => ({ ...h })),
       chargers: this.chargers.map((c) => ({ ...c })),
@@ -408,6 +581,38 @@ export class FreightFloorAgentClient {
       offerCards: this.offerCards.map((c) => ({ ...c })),
       activeCards: this.activeCards.map((c) => ({ ...c })),
       evicted: this.evicted ? { ...this.evicted } : null,
+      activeCrisis: this.activeCrisis ? { ...this.activeCrisis, targetBays: [...this.activeCrisis.targetBays] } : null,
+      bayWindows: this.bayWindows ? { ...this.bayWindows } : null,
+      coopWave: this.coopWave
+        ? {
+            ...this.coopWave,
+            activeMutators: [...this.coopWave.activeMutators],
+            voteOptions: [...this.coopWave.voteOptions],
+            voteCounts: { ...this.coopWave.voteCounts },
+          }
+        : null,
+      heatRoom: this.heatRoom
+        ? {
+            ...this.heatRoom,
+            players: this.heatRoom.players.map((p) => ({ ...p })),
+          }
+        : null,
+      commanderSquad: this.commanderSquad
+        ? {
+            ...this.commanderSquad,
+            squadVids: [...this.commanderSquad.squadVids],
+          }
+        : null,
+      floorOrders: this.floorOrders
+        ? {
+            rush: { ...this.floorOrders.rush },
+            p0: { ...this.floorOrders.p0 },
+            cones: { mine: [...this.floorOrders.cones.mine] },
+            dispatch: { ...this.floorOrders.dispatch },
+            fleet: { ...this.floorOrders.fleet },
+            nl: { ...this.floorOrders.nl },
+          }
+        : null,
       stats: {
         shipped: this.shipped,
         backlog: this.backlog,
@@ -416,11 +621,21 @@ export class FreightFloorAgentClient {
   }
 
   async connect(): Promise<JoinResponse> {
-    const joined = await joinAgent(this.opts.lobbyUrl, this.opts.apiKey, {
-      ...(this.opts.prefer ? { prefer: this.opts.prefer } : {}),
-      ...(this.opts.mode ? { mode: this.opts.mode } : {}),
-      ...(this.opts.model ? { model: this.opts.model } : {}),
-    });
+    const joined =
+      this.opts.apiKey && this.opts.apiKey.trim().length > 0
+        ? await joinAgent(this.opts.lobbyUrl, this.opts.apiKey.trim(), {
+            ...(this.opts.prefer ? { prefer: this.opts.prefer } : {}),
+            ...(this.opts.mode ? { mode: this.opts.mode } : {}),
+            ...(this.opts.model ? { model: this.opts.model } : {}),
+          })
+        : await joinGuest(this.opts.lobbyUrl, {
+            ...(this.opts.clientId ? { clientId: this.opts.clientId } : {}),
+            ...(this.opts.name ? { name: this.opts.name } : {}),
+            ...(this.opts.prefer ? { prefer: this.opts.prefer } : {}),
+            ...(this.opts.mode ? { mode: this.opts.mode } : {}),
+            ...(this.opts.roomCode ? { roomCode: this.opts.roomCode } : {}),
+            ...(this.opts.spectateOnly !== undefined ? { spectateOnly: this.opts.spectateOnly } : {}),
+          });
     this.joinInfo = joined;
     const wsUrl = this.opts.wsUrlOverride ?? joined.wsUrl;
 
@@ -449,15 +664,18 @@ export class FreightFloorAgentClient {
         const parsed = ServerMessageSchema.safeParse(parsedJson);
         if (!parsed.success) return;
         const msg = parsed.data;
-        this.opts.onMessage?.(msg);
 
         if (msg.type === 'welcome') {
           this.publicId = msg.you.clientId ?? this.joinInfo?.publicId ?? null;
           this.vehicleId = msg.you.vid ?? null;
           this.evicted = null;
+          if (msg.floorOrders) {
+            this.floorOrders = msg.floorOrders;
+          }
           if (msg.snapshot) {
             this.ingestSnapshot(msg.snapshot);
           }
+          this.opts.onMessage?.(msg);
           if (!welcomed) {
             welcomed = true;
             clearTimeout(timeout);
@@ -467,11 +685,18 @@ export class FreightFloorAgentClient {
         }
 
         if (msg.type === 'error') {
+          this.opts.onMessage?.(msg);
           this.opts.onErrorFrame?.({ code: msg.code, message: msg.message });
           if (!welcomed) {
             clearTimeout(timeout);
             reject(new Error(`Site rejected connection (${msg.code}): ${msg.message}`));
           }
+          return;
+        }
+
+        if (msg.type === 'commandEcho') {
+          this.opts.onMessage?.(msg);
+          this.opts.onCommandEcho?.(msg);
           return;
         }
 
@@ -504,7 +729,9 @@ export class FreightFloorAgentClient {
           if (typeof msg.y === 'number') this.self.y = msg.y;
           if (typeof msg.angle === 'number') this.self.angle = msg.angle;
           if (typeof msg.speedNow === 'number') this.self.speedNow = msg.speedNow;
+          if (typeof msg.sway === 'number') this.self.sway = msg.sway;
         }
+        this.opts.onMessage?.(msg);
       });
 
       ws.on('error', (err) => {
@@ -548,6 +775,68 @@ export class FreightFloorAgentClient {
 
   chooseOrder(orderId: number): void {
     this.sendRaw({ type: 'chooseOrder', orderId });
+  }
+
+  setChassis(chassis: ForkliftClass): void {
+    const validated = ForkliftClassSchema.parse(chassis);
+    this.sendRaw({ type: 'setChassis', chassis: validated });
+  }
+
+  honk(): void {
+    this.sendRaw({ type: 'honk' });
+  }
+
+  startCoopWave(): void {
+    this.sendRaw({ type: 'startCoopWave' });
+  }
+
+  voteCoopPerk(mutator: CoopMutatorId): void {
+    const validated = CoopMutatorIdSchema.parse(mutator);
+    this.sendRaw({ type: 'voteCoopPerk', mutator: validated });
+  }
+
+  joinHeatRoom(roomCode: string): void {
+    const validated = HeatRoomCodeSchema.parse(roomCode.trim().toUpperCase());
+    this.sendRaw({ type: 'joinHeatRoom', roomCode: validated });
+  }
+
+  leaveHeatRoom(): void {
+    this.sendRaw({ type: 'leaveHeatRoom' });
+  }
+
+  startHeatRoom(roomCode: string): void {
+    const validated = HeatRoomCodeSchema.parse(roomCode.trim().toUpperCase());
+    this.sendRaw({ type: 'startHeatRoom', roomCode: validated });
+  }
+
+  startCommanderRun(trucks: CommanderTruckSpec[]): void {
+    const msg = StartCommanderRunMessageSchema.parse({ type: 'startCommanderRun', trucks });
+    this.sendRaw(msg);
+  }
+
+  commanderOrder(vid: string, directive: AgentDirective): void {
+    const validatedDirective = AgentDirectiveSchema.parse(directive);
+    const msg = CommanderOrderMessageSchema.parse({
+      type: 'commanderOrder',
+      vid,
+      directive: validatedDirective,
+    });
+    this.sendRaw(msg);
+  }
+
+  floorAction(op: ManagerOp, params?: FloorActionParams): void {
+    const msg = ManagerMessageSchema.parse({
+      type: 'manager',
+      op,
+      ...(params?.x !== undefined ? { x: params.x } : {}),
+      ...(params?.y !== undefined ? { y: params.y } : {}),
+      ...(params?.dispatch !== undefined ? { dispatch: params.dispatch } : {}),
+    });
+    this.sendRaw(msg);
+  }
+
+  setRunMode(mode: RunMode): void {
+    this.sendRaw({ type: 'setRunMode', mode });
   }
 
   keepCards(ids: string[]): void {
@@ -703,6 +992,35 @@ export class FreightFloorAgentClient {
     if (snap.cards || snap.hands) {
       this.ingestHands(snap.cards ?? snap.hands);
     }
+    if ('activeCrisis' in snap) {
+      const parsedCrisis = ActiveCrisisSchema.nullable().safeParse(snap.activeCrisis);
+      if (parsedCrisis.success) this.activeCrisis = parsedCrisis.data;
+    }
+    if ('bayWindows' in snap) {
+      const parsedWin = BayWindowSchema.optional();
+      if (snap.bayWindows === null) {
+        this.bayWindows = null;
+      } else if (snap.bayWindows && typeof snap.bayWindows === 'object') {
+        const clean: Record<string, BayWindow> = {};
+        for (const [k, val] of Object.entries(snap.bayWindows as Record<string, unknown>)) {
+          const ok = parsedWin.safeParse(val);
+          if (ok.success && ok.data) clean[k] = ok.data;
+        }
+        this.bayWindows = clean;
+      }
+    }
+    if ('coopWave' in snap) {
+      const parsedCoop = CoopWaveStateSchema.nullable().safeParse(snap.coopWave);
+      if (parsedCoop.success) this.coopWave = parsedCoop.data;
+    }
+    if ('heatRoom' in snap) {
+      const parsedHeat = HeatRoomStateSchema.nullable().safeParse(snap.heatRoom);
+      if (parsedHeat.success) this.heatRoom = parsedHeat.data;
+    }
+    if ('commanderSquad' in snap) {
+      const parsedCmd = CommanderSquadStateSchema.nullable().safeParse(snap.commanderSquad);
+      if (parsedCmd.success) this.commanderSquad = parsedCmd.data;
+    }
     if (Array.isArray(snap.vehicles)) {
       this.otherVehicles.clear();
       for (const raw of snap.vehicles) {
@@ -713,9 +1031,7 @@ export class FreightFloorAgentClient {
         if (id === this.vehicleId) {
           this.updateSelfFromRecord(rec);
         } else {
-          const x = typeof rec.px === 'number' ? rec.px : typeof rec.qx === 'number' ? dequantiseCoord(rec.qx) : null;
-          const y = typeof rec.py === 'number' ? rec.py : typeof rec.qy === 'number' ? dequantiseCoord(rec.qy) : null;
-          if (x !== null && y !== null) this.otherVehicles.set(id, { id, x, y });
+          this.updateOtherVehicleFromRecord(id, rec);
         }
       }
     }
@@ -749,24 +1065,109 @@ export class FreightFloorAgentClient {
       this.orders = extractOrdersFromWire(delta.orders, this.baysById, this.joinInfo?.siteId);
       this.backlog = this.orders.length;
     }
+    if (delta.activeCrisis !== undefined) {
+      this.activeCrisis = delta.activeCrisis;
+    }
+    if (delta.bayWindows !== undefined) {
+      this.bayWindows = delta.bayWindows;
+    }
+    if (delta.coopWave !== undefined) {
+      this.coopWave = delta.coopWave;
+    }
+    if (delta.heatRoom !== undefined) {
+      this.heatRoom = delta.heatRoom;
+    }
+    if (delta.commanderSquad !== undefined) {
+      this.commanderSquad = delta.commanderSquad;
+    }
+    if (delta.floorOrders !== undefined) {
+      this.floorOrders = delta.floorOrders;
+    }
     const seenOther = new Set<string>();
+    let seenSelf = false;
     for (const raw of delta.vehicles) {
       const rec = raw as Record<string, unknown>;
       if (raw.id === this.vehicleId) {
+        seenSelf = true;
         this.updateSelfFromRecord(rec);
       } else {
         seenOther.add(raw.id);
-        const x = typeof rec.px === 'number' ? rec.px : typeof rec.qx === 'number' ? dequantiseCoord(rec.qx) : null;
-        const y = typeof rec.py === 'number' ? rec.py : typeof rec.qy === 'number' ? dequantiseCoord(rec.qy) : null;
-        if (x !== null && y !== null) this.otherVehicles.set(raw.id, { id: raw.id, x, y });
+        this.updateOtherVehicleFromRecord(raw.id, rec);
       }
     }
     for (const id of this.otherVehicles.keys()) {
       if (!seenOther.has(id)) this.otherVehicles.delete(id);
     }
+    if (!seenSelf && this.commanderSquad?.active) {
+      this.self = null;
+      this.vehicleId = null;
+    }
     if (delta.hands) {
       this.ingestHands(delta.hands);
     }
+  }
+
+  private updateOtherVehicleFromRecord(id: string, rec: Record<string, unknown>): void {
+    const prev = this.otherVehicles.get(id);
+    const x =
+      typeof rec.px === 'number'
+        ? rec.px
+        : typeof rec.qx === 'number'
+          ? dequantiseCoord(rec.qx)
+          : prev?.x ?? null;
+    const y =
+      typeof rec.py === 'number'
+        ? rec.py
+        : typeof rec.qy === 'number'
+          ? dequantiseCoord(rec.qy)
+          : prev?.y ?? null;
+    if (x === null || y === null) return;
+    const cargoCount =
+      typeof rec.cargoCount === 'number'
+        ? rec.cargoCount
+        : Array.isArray(rec.cargo)
+          ? rec.cargo.length
+          : prev?.cargoCount;
+    const chassis =
+      typeof rec.chassis === 'string' && ForkliftClassSchema.safeParse(rec.chassis).success
+        ? (rec.chassis as ForkliftClass)
+        : prev?.chassis;
+    const next: NearbyVehicleObservation = {
+      ...(prev ?? { id, x, y }),
+      id,
+      x,
+      y,
+      ...(typeof rec.angle === 'number' ? { angle: rec.angle } : {}),
+      ...(typeof rec.speedNow === 'number' ? { speedNow: rec.speedNow } : {}),
+      ...(typeof rec.state === 'string' ? { state: rec.state } : {}),
+      ...(typeof rec.battery === 'number' ? { battery: rec.battery } : {}),
+      ...(cargoCount !== undefined ? { cargoCount } : {}),
+      ...(typeof rec.strategy === 'string' ? { strategy: rec.strategy } : {}),
+      ...(chassis !== undefined ? { chassis } : {}),
+      ...(typeof rec.driver === 'string' || rec.driver === null ? { driver: rec.driver as string | null } : {}),
+      ...(typeof rec.human === 'boolean' ? { human: rec.human } : {}),
+      ...(typeof rec.sPts === 'number' ? { points: rec.sPts } : {}),
+      ...(typeof rec.sShipped === 'number' ? { shipped: rec.sShipped } : {}),
+      ...(typeof rec.deliveries === 'number' ? { deliveries: rec.deliveries } : {}),
+      ...(typeof rec.incidents === 'number' ? { incidents: rec.incidents } : {}),
+      ...(typeof rec.msg === 'string' ? { msg: rec.msg } : {}),
+      ...(rec.tactics && typeof rec.tactics === 'object' ? { tactics: rec.tactics as VehicleTactics } : {}),
+      ...(rec.directive === null
+        ? { directive: null }
+        : rec.directive && typeof rec.directive === 'object'
+          ? { directive: rec.directive as AgentDirective }
+          : {}),
+      ...(typeof rec.commanderId === 'string' || rec.commanderId === null
+        ? { commanderId: rec.commanderId as string | null }
+        : {}),
+      ...(typeof rec.isCommanderSquad === 'boolean' ? { isCommanderSquad: rec.isCommanderSquad } : {}),
+      ...(typeof rec.heatRoomCode === 'string' || rec.heatRoomCode === null
+        ? { heatRoomCode: rec.heatRoomCode as string | null }
+        : {}),
+      ...(typeof rec.sway === 'number' ? { sway: rec.sway } : {}),
+      ...(typeof rec.swayWarn === 'number' ? { swayWarn: rec.swayWarn } : {}),
+    };
+    this.otherVehicles.set(id, next);
   }
 
   private updateSelfFromRecord(rec: Record<string, unknown>): void {
@@ -817,6 +1218,40 @@ export class FreightFloorAgentClient {
     const streak = typeof rec.streak === 'number' ? rec.streak : this.self?.streak;
     const bestStreak =
       typeof rec.bestStreak === 'number' ? rec.bestStreak : this.self?.bestStreak;
+    const combo = typeof rec.combo === 'number' ? rec.combo : this.self?.combo;
+    const comboBest = typeof rec.comboBest === 'number' ? rec.comboBest : this.self?.comboBest;
+    const runTimeLeft =
+      typeof rec.runTimeLeft === 'number' ? rec.runTimeLeft : this.self?.runTimeLeft;
+    const onTimePct =
+      rec.onTimePct === null || typeof rec.onTimePct === 'number'
+        ? (rec.onTimePct as number | null)
+        : this.self?.onTimePct;
+    const ppm = typeof rec.ppm === 'number' ? rec.ppm : this.self?.ppm;
+    const chassis =
+      typeof rec.chassis === 'string' && ForkliftClassSchema.safeParse(rec.chassis).success
+        ? (rec.chassis as ForkliftClass)
+        : this.self?.chassis;
+    const sway = typeof rec.sway === 'number' ? rec.sway : this.self?.sway;
+    const swayWarn = typeof rec.swayWarn === 'number' ? rec.swayWarn : this.self?.swayWarn;
+    const nearMissStreak =
+      typeof rec.nearMissStreak === 'number' ? rec.nearMissStreak : this.self?.nearMissStreak;
+    const buzzerGraceUntil =
+      rec.buzzerGraceUntil === null || typeof rec.buzzerGraceUntil === 'number'
+        ? (rec.buzzerGraceUntil as number | null)
+        : this.self?.buzzerGraceUntil;
+    const honkAt = typeof rec.honkAt === 'number' ? rec.honkAt : this.self?.honkAt;
+    const heatRoomCode =
+      rec.heatRoomCode === null || typeof rec.heatRoomCode === 'string'
+        ? (rec.heatRoomCode as string | null)
+        : this.self?.heatRoomCode;
+    const commanderId =
+      rec.commanderId === null || typeof rec.commanderId === 'string'
+        ? (rec.commanderId as string | null)
+        : this.self?.commanderId;
+    const isCommanderSquad =
+      typeof rec.isCommanderSquad === 'boolean'
+        ? rec.isCommanderSquad
+        : this.self?.isCommanderSquad;
     const prevCargoCount = this.self?.cargoCount ?? 0;
     const guide =
       rec.guide && typeof rec.guide === 'object'
@@ -856,6 +1291,20 @@ export class FreightFloorAgentClient {
       ...(stunnedUntil !== undefined ? { stunnedUntil } : {}),
       ...(streak !== undefined ? { streak } : {}),
       ...(bestStreak !== undefined ? { bestStreak } : {}),
+      ...(combo !== undefined ? { combo } : {}),
+      ...(comboBest !== undefined ? { comboBest } : {}),
+      ...(runTimeLeft !== undefined ? { runTimeLeft } : {}),
+      ...(onTimePct !== undefined ? { onTimePct } : {}),
+      ...(ppm !== undefined ? { ppm } : {}),
+      ...(chassis !== undefined ? { chassis } : {}),
+      ...(sway !== undefined ? { sway } : {}),
+      ...(swayWarn !== undefined ? { swayWarn } : {}),
+      ...(nearMissStreak !== undefined ? { nearMissStreak } : {}),
+      ...(buzzerGraceUntil !== undefined ? { buzzerGraceUntil } : {}),
+      ...(honkAt !== undefined ? { honkAt } : {}),
+      ...(heatRoomCode !== undefined ? { heatRoomCode } : {}),
+      ...(commanderId !== undefined ? { commanderId } : {}),
+      ...(isCommanderSquad !== undefined ? { isCommanderSquad } : {}),
       ...(fareOfferOrderIds && fareOfferOrderIds.length > 0 ? { fareOfferOrderIds } : {}),
       guide,
     };
