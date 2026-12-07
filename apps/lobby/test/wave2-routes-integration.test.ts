@@ -13,12 +13,14 @@ import {
 import { encodeGhost, trialRev, weeklyFeaturedTrialFor } from '@warehouse/sim';
 import {
   buildLobbyServer,
+  FirestoreHeatRoomRegistry,
   InMemoryLobbyStore,
   publicIdFor,
   trialBoardKey,
   type CommanderBoardStore,
   type CoopHallReadStore,
   type DailyGhostStore,
+  type HeatRoomStore,
 } from '../src/index.js';
 
 const SECRET = 'test-wave2-lobby-secret-32-chars!!';
@@ -371,5 +373,230 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
     apps.push(brokenApp);
     expect((await brokenApp.inject({ method: 'GET', url: '/api/commander/leaderboard' })).statusCode).toBe(503);
     expect((await brokenApp.inject({ method: 'GET', url: '/api/coop/hall' })).statusCode).toBe(503);
+  });
+
+  it('skips driver-lease and FIFO queue allocation when an active Shift Commander joins on a 2nd tab and never leaks commanderClientIds on /api/network', async () => {
+    const nowMs = Date.UTC(2026, 11, 7, 17, 0, 0);
+    const commanderId = 'secret-active-commander-001';
+    const store = new InMemoryLobbyStore([
+      {
+        id: 'den-1',
+        state: 'live',
+        phase: 'running',
+        drivers: 5,
+        spectators: 0,
+        tier: 0,
+        shipped: 20,
+        updatedAt: nowMs,
+      },
+      {
+        id: 'slc-2',
+        state: 'live',
+        phase: 'running',
+        drivers: 32,
+        maxDrivers: 32,
+        spectators: 1,
+        tier: 0,
+        shipped: 40,
+        commanderClientIds: [commanderId],
+        updatedAt: nowMs,
+      },
+    ]);
+    const app = await buildLobbyServer({
+      store,
+      ticketSecret: SECRET,
+      now: () => nowMs,
+      rateLimitPerMin: 120,
+    });
+    apps.push(app);
+
+    // 2nd tab joins normally (even preferring open den-1 or passing a roomCode) -> pinned to slc-2
+    // as spectator with runMode='commander' and ZERO driver seat hold or FIFO queue entry allocated!
+    const join2 = await app.inject({
+      method: 'POST',
+      url: '/api/join',
+      payload: { clientId: commanderId, prefer: 'den-1', roomCode: 'K7M4P2' },
+    });
+    expect(join2.statusCode).toBe(200);
+    const body2 = join2.json();
+    expect(body2.role).toBe('spectator');
+    expect(body2.siteId).toBe('slc-2');
+    expect(body2.queue).toBeUndefined();
+
+    const verified = verifyTicket(body2.ticket, SECRET, nowMs);
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.payload.role).toBe('spectator');
+      expect(verified.payload.siteId).toBe('slc-2');
+      expect(verified.payload.runMode).toBe('commander');
+      expect(verified.payload.roomCode).toBeUndefined();
+      expect(verified.payload.seatLeaseId).toBeUndefined();
+    }
+
+    // Zero driver seat hold or queue entry created for the commander's 2nd tab
+    expect(await store.getQueueEntries()).toEqual([]);
+
+    // Even if a stale ready seatLeaseId is submitted while already commanding, clear it without holding a driver seat
+    await store.setQueueEntry({
+      clientId: commanderId,
+      name: 'Commander',
+      isBot: false,
+      state: 'ready',
+      assignedSiteId: 'den-1',
+      seatLeaseId: 'stale-lease-1',
+      enqueuedAt: nowMs - 5_000,
+      lastPolledAt: nowMs - 1_000,
+      leaseExpiresAt: nowMs + 15_000,
+    });
+    const claimAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/join',
+      payload: { clientId: commanderId, seatLeaseId: 'stale-lease-1' },
+    });
+    expect(claimAttempt.statusCode).toBe(200);
+    expect(claimAttempt.json().role).toBe('spectator');
+    expect(claimAttempt.json().siteId).toBe('slc-2');
+    expect(await store.getQueueEntries()).toEqual([]);
+
+    // POST /api/queue/claim also refuses active commanders (409 commander_active) and frees any stale lease
+    await store.setQueueEntry({
+      clientId: commanderId,
+      name: 'Commander',
+      isBot: false,
+      state: 'ready',
+      assignedSiteId: 'den-1',
+      seatLeaseId: 'stale-lease-2',
+      enqueuedAt: nowMs - 5_000,
+      lastPolledAt: nowMs - 1_000,
+      leaseExpiresAt: nowMs + 15_000,
+    });
+    const queueClaimAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/queue/claim',
+      payload: { clientId: commanderId, seatLeaseId: 'stale-lease-2' },
+    });
+    expect(queueClaimAttempt.statusCode).toBe(409);
+    expect(queueClaimAttempt.json().error).toBe('commander_active');
+    expect(await store.getQueueEntries()).toEqual([]);
+
+    // GET /api/network never leaks raw commanderClientIds
+    const netRes = await app.inject({ method: 'GET', url: '/api/network' });
+    expect(netRes.statusCode).toBe(200);
+    expect(netRes.body).not.toContain(commanderId);
+  });
+
+  it('shares Blitz Heat room mappings across two lobby instances via FirestoreHeatRoomRegistry and returns 503 on store failure', async () => {
+    const nowMs = Date.UTC(2026, 11, 7, 18, 0, 0);
+    const docs = new Map<string, Record<string, unknown>>();
+    const makeDoc = (id: string) => ({
+      id,
+      async get() {
+        const d = docs.get(id);
+        return { id, exists: d !== undefined, data: () => (d ? { ...d } : undefined) };
+      },
+      async set(data: Record<string, unknown>, opts?: { merge?: boolean }) {
+        docs.set(id, opts?.merge ? { ...(docs.get(id) ?? {}), ...data } : { ...data });
+      },
+      async delete() {
+        docs.delete(id);
+      },
+    });
+    const sharedDb = {
+      collection: () => ({
+        doc: (id: string) => makeDoc(id),
+        where: (field: string, op: '>' | '<=', val: number) => ({
+          limit: () => ({
+            async get() {
+              const matched = [...docs.entries()]
+                .filter(([, d]) => (op === '>' ? Number(d[field] ?? 0) > val : Number(d[field] ?? 0) <= val))
+                .map(([id, d]) => ({ id, ref: makeDoc(id), data: () => ({ ...d }) }));
+              return { empty: matched.length === 0, docs: matched };
+            },
+          }),
+        }),
+      }),
+      runTransaction: async <T>(fn: (tx: {
+        get: (r: ReturnType<typeof makeDoc>) => ReturnType<ReturnType<typeof makeDoc>['get']>;
+        set: (r: ReturnType<typeof makeDoc>, d: Record<string, unknown>, o?: { merge?: boolean }) => void;
+        delete: (r: ReturnType<typeof makeDoc>) => void;
+      }) => Promise<T>) => {
+        const ops: Array<() => void> = [];
+        const res = await fn({
+          get: (r) => r.get(),
+          set: (r, d, o) => ops.push(() => void r.set(d, o)),
+          delete: (r) => ops.push(() => void r.delete()),
+        });
+        for (const op of ops) op();
+        return res;
+      },
+    };
+
+    const sites = [
+      { id: 'den-1' as const, state: 'live' as const, phase: 'running' as const, drivers: 10, spectators: 0, tier: 0, shipped: 10, updatedAt: nowMs },
+      { id: 'phx-3' as const, state: 'live' as const, phase: 'running' as const, drivers: 2, spectators: 0, tier: 0, shipped: 5, updatedAt: nowMs },
+    ];
+    const lobbyA = await buildLobbyServer({
+      store: new InMemoryLobbyStore(sites),
+      heatRooms: new FirestoreHeatRoomRegistry(sharedDb as never, { colName: (b) => b }),
+      ticketSecret: SECRET,
+      now: () => nowMs,
+      rateLimitPerMin: 120,
+    });
+    const lobbyB = await buildLobbyServer({
+      store: new InMemoryLobbyStore(sites),
+      heatRooms: new FirestoreHeatRoomRegistry(sharedDb as never, { colName: (b) => b }),
+      ticketSecret: SECRET,
+      now: () => nowMs,
+      rateLimitPerMin: 120,
+    });
+    apps.push(lobbyA, lobbyB);
+
+    // Lobby A creates a private Heat room hosted on phx-3
+    const createRes = await lobbyA.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { clientId: 'host-a', siteId: 'phx-3', isPublic: false },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = HeatRoomResponseSchema.parse(createRes.json());
+
+    // Lobby B serves GET /api/heats/:roomCode and pins POST /api/join to phx-3!
+    const getOnB = await lobbyB.inject({ method: 'GET', url: `/api/heats/${created.room.roomCode}` });
+    expect(getOnB.statusCode).toBe(200);
+    expect(HeatRoomResponseSchema.parse(getOnB.json()).room.siteId).toBe('phx-3');
+
+    const joinOnB = await lobbyB.inject({
+      method: 'POST',
+      url: '/api/join',
+      payload: { clientId: 'friend-b', prefer: 'den-1', roomCode: created.room.roomCode },
+    });
+    expect(joinOnB.statusCode).toBe(200);
+    expect(joinOnB.json().siteId).toBe('phx-3');
+
+    // Failing HeatRoomStore returns 503 on /api/heats and /api/join?roomCode
+    const brokenHeatStore: HeatRoomStore = {
+      async prune() { throw new Error('DOWN'); },
+      async getRoom() { throw new Error('DOWN'); },
+      async getRoomResponse() { throw new Error('DOWN'); },
+      async getOrCreatePublicHeat() { throw new Error('DOWN'); },
+      async createRoom() { throw new Error('DOWN'); },
+      async listRooms() { throw new Error('DOWN'); },
+      async touchRoom() { throw new Error('DOWN'); },
+      async deleteRoom() { throw new Error('DOWN'); },
+    };
+    const brokenApp = await buildLobbyServer({
+      store: new InMemoryLobbyStore(sites),
+      heatRooms: brokenHeatStore,
+      ticketSecret: SECRET,
+      now: () => nowMs,
+      rateLimitPerMin: 120,
+    });
+    apps.push(brokenApp);
+    expect((await brokenApp.inject({ method: 'GET', url: '/api/heats' })).statusCode).toBe(503);
+    expect((await brokenApp.inject({
+      method: 'POST',
+      url: '/api/join',
+      payload: { clientId: 'friend-c', roomCode: created.room.roomCode },
+    })).statusCode).toBe(503);
   });
 });

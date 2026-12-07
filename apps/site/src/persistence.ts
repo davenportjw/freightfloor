@@ -58,6 +58,8 @@ export interface SiteHeartbeatDoc {
   difficulty: number;
   tier?: number;
   driverClientIds?: string[];
+  /** Active Shift Commander clientIds currently commanding a squad on this shard. */
+  commanderClientIds?: string[];
   /** Connected BYO external agent clientIds currently holding driver seats on this shard. */
   externalAgentClientIds?: string[];
   /** Recent BYO external agent clean disconnects/evictions, pruned after 60s (stored as array so Firestore merge replaces it atomically). */
@@ -743,6 +745,7 @@ export class CloudPersistenceStore implements PersistenceStore {
           tier: doc.tier ?? 0,
           state: doc.phase === 'break' ? 'break' : 'live',
           driverClientIds: doc.driverClientIds ?? [],
+          commanderClientIds: doc.commanderClientIds ?? [],
           externalAgentClientIds: doc.externalAgentClientIds ?? [],
           recentExternalDisconnects: doc.recentExternalDisconnects ?? [],
         },

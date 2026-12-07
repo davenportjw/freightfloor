@@ -87,6 +87,8 @@ export interface StoredSiteDoc {
    * assignments). Used so shared seat holds are not double-counted once a driver is visible.
    */
   driverClientIds?: string[];
+  /** Active Shift Commander clientIds reported by the site heartbeat (internal-only; never exposed on `/api/network`). */
+  commanderClientIds?: string[];
   /** Connected BYO external agent clientIds reported by the site heartbeat. */
   externalAgentClientIds?: string[];
   /** Recent BYO external agent clean disconnects/evictions, pruned after 60s on the shard. */

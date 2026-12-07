@@ -1,12 +1,16 @@
+import { Timestamp, type Firestore } from '@google-cloud/firestore';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import { HeatListResponseSchema, HeatRoomResponseSchema } from '@warehouse/protocol';
 import {
+  FirestoreHeatRoomRegistry,
   generateHeatRoomCode,
   HEAT_PUBLIC_SLOT_INTERVAL_MS,
   HEAT_ROOM_CODE_ALPHABET,
   HEAT_ROOM_CODE_LEN,
+  HEAT_ROOMS_COLLECTION,
   HeatRoomRegistry,
+  HeatRoomStoreError,
   nextPublicHeatSlot,
   registerHeatRoomRoutes,
 } from '../src/lobby/heatRooms.js';
@@ -139,6 +143,199 @@ describe('Lobby HeatRoomRegistry & code generator', () => {
     expect(list.rooms).toHaveLength(1);
     expect(list.rooms[0].isPublic).toBe(true);
 
+    await app.close();
+  });
+});
+
+class FakeHeatFirestore {
+  readonly collections = new Map<string, Map<string, Record<string, unknown>>>();
+  readonly accessedCollections = new Set<string>();
+  txCount = 0;
+  failWith: Error | null = null;
+
+  private colMap(name: string): Map<string, Record<string, unknown>> {
+    this.accessedCollections.add(name);
+    let map = this.collections.get(name);
+    if (!map) {
+      map = new Map();
+      this.collections.set(name, map);
+    }
+    return map;
+  }
+
+  rawDoc(colName: string, id: string): Record<string, unknown> | undefined {
+    return this.collections.get(colName)?.get(id);
+  }
+
+  collection(name: string) {
+    const self = this;
+    const makeDocRef = (id: string) => ({
+      id,
+      _col: name,
+      async get() {
+        if (self.failWith) throw self.failWith;
+        const data = self.colMap(name).get(id);
+        return { id, exists: data !== undefined, data: () => (data ? { ...data } : undefined) };
+      },
+      async set(data: Record<string, unknown>, opts?: { merge?: boolean }) {
+        if (self.failWith) throw self.failWith;
+        const map = self.colMap(name);
+        map.set(id, opts?.merge ? { ...(map.get(id) ?? {}), ...data } : { ...data });
+      },
+      async delete() {
+        if (self.failWith) throw self.failWith;
+        self.colMap(name).delete(id);
+      },
+    });
+    return {
+      doc: (id: string) => makeDocRef(id),
+      where(field: string, op: '>' | '<=', value: number) {
+        let lim = Infinity;
+        const q = {
+          limit(n: number) {
+            lim = n;
+            return q;
+          },
+          async get() {
+            if (self.failWith) throw self.failWith;
+            const docs = [...self.colMap(name).entries()]
+              .filter(([, data]) => {
+                const v = Number(data[field] ?? 0);
+                return op === '>' ? v > value : v <= value;
+              })
+              .slice(0, lim)
+              .map(([id, data]) => ({
+                id,
+                ref: makeDocRef(id),
+                data: () => ({ ...data }),
+              }));
+            return { empty: docs.length === 0, docs };
+          },
+        };
+        return q;
+      },
+    };
+  }
+
+  async runTransaction<T>(fn: (tx: {
+    get: (ref: { id: string; _col: string }) => Promise<{ id: string; exists: boolean; data: () => Record<string, unknown> | undefined }>;
+    set: (ref: { id: string; _col: string }, data: Record<string, unknown>, opts?: { merge?: boolean }) => void;
+    delete: (ref: { id: string; _col: string }) => void;
+  }) => Promise<T>): Promise<T> {
+    if (this.failWith) throw this.failWith;
+    this.txCount += 1;
+    const ops: Array<() => void> = [];
+    const tx = {
+      get: async (ref: { id: string; _col: string }) => {
+        const data = this.colMap(ref._col).get(ref.id);
+        return {
+          id: ref.id,
+          exists: data !== undefined,
+          data: () => (data ? { ...data } : undefined),
+        };
+      },
+      set: (ref: { id: string; _col: string }, data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+        ops.push(() => {
+          const map = this.colMap(ref._col);
+          map.set(ref.id, opts?.merge ? { ...(map.get(ref.id) ?? {}), ...data } : { ...data });
+        });
+      },
+      delete: (ref: { id: string; _col: string }) => {
+        ops.push(() => {
+          this.colMap(ref._col).delete(ref.id);
+        });
+      },
+    };
+    const res = await fn(tx);
+    for (const op of ops) op();
+    return res;
+  }
+}
+
+describe('FirestoreHeatRoomRegistry (multi-instance lobby persistence & TTL)', () => {
+  it('shares private/public rooms, collision checks, TTL touch, and prune across two lobby instances', async () => {
+    const fakeDb = new FakeHeatFirestore();
+    const regA = new FirestoreHeatRoomRegistry(fakeDb as unknown as Firestore, {
+      ttlMs: 60_000,
+      defaultSiteId: 'den-1',
+      colName: (base) => base,
+    });
+    const regB = new FirestoreHeatRoomRegistry(fakeDb as unknown as Firestore, {
+      ttlMs: 60_000,
+      defaultSiteId: 'den-1',
+      colName: (base) => base,
+    });
+    const t0 = Date.UTC(2026, 11, 7, 16, 0, 0);
+
+    // Instance A creates a private room -> Instance B resolves it immediately
+    const created = await regA.createRoom(
+      { isPublic: false, siteId: 'slc-2', roomCode: 'crew88', maxPlayers: 6 },
+      { hostPublicId: 'p1_host', nowMs: t0, baseUrl: 'https://ff.example/' },
+    );
+    expect(created.ok).toBe(true);
+    expect([...fakeDb.accessedCollections]).toEqual([HEAT_ROOMS_COLLECTION]);
+
+    const seenByB = await regB.getRoom('crew88', t0 + 1_000);
+    expect(seenByB?.siteId).toBe('slc-2');
+    expect(seenByB?.hostPublicId).toBe('p1_host');
+
+    // Stored Firestore doc carries native Timestamp `expireAt` for Firestore TTL policy
+    const rawDoc = fakeDb.rawDoc(HEAT_ROOMS_COLLECTION, 'CREW88');
+    expect(rawDoc?.expireAt).toBeInstanceOf(Timestamp);
+    expect((rawDoc?.expireAt as Timestamp).toMillis()).toBe(t0 + 60_000);
+
+    // Instance B rejects colliding room code with 409
+    const dup = await regB.createRoom({ isPublic: false, roomCode: 'CREW88' }, { nowMs: t0 + 2_000 });
+    expect(dup.ok).toBe(false);
+    if (!dup.ok) {
+      expect(dup.status).toBe(409);
+      expect(dup.error).toBe('room_code_taken');
+    }
+
+    // Two instances converge on the same scheduled UTC 4-min public heat shard
+    const pubA = await regA.createRoom({ isPublic: true, siteId: 'phx-3' }, { nowMs: t0 + 5_000 });
+    const pubB = await regB.createRoom({ isPublic: true, siteId: 'abq-4' }, { nowMs: t0 + 10_000 });
+    expect(pubA.ok && pubB.ok).toBe(true);
+    if (pubA.ok && pubB.ok) {
+      expect(pubA.record.roomCode).toBe(pubB.record.roomCode);
+      expect(pubB.record.siteId).toBe('phx-3');
+    }
+
+    // Public list excludes private room unless includePrivate: true
+    expect((await regB.listRooms({ nowMs: t0 + 12_000 })).rooms).toHaveLength(1);
+    expect((await regB.listRooms({ includePrivate: true, nowMs: t0 + 12_000 })).rooms).toHaveLength(2);
+
+    // Instance B extends TTL -> updates both numeric `expiresAt` and Timestamp `expireAt`
+    expect(await regB.touchRoom('CREW88', 120_000, t0 + 30_000)).toBe(true);
+    const touchedDoc = fakeDb.rawDoc(HEAT_ROOMS_COLLECTION, 'CREW88');
+    expect(touchedDoc?.expiresAt).toBe(t0 + 150_000);
+    expect((touchedDoc?.expireAt as Timestamp).toMillis()).toBe(t0 + 150_000);
+
+    // Unsafe / traversal room codes are rejected without touching Firestore
+    expect(await regB.getRoom('../etc/passwd', t0 + 31_000)).toBeNull();
+    expect(await regB.touchRoom('a/b', 10_000, t0 + 31_000)).toBe(false);
+    expect(await regB.deleteRoom('..')).toBe(false);
+
+    // After TTL expires, prune deletes it and the code can be reused
+    expect(await regA.prune(t0 + 200_000)).toBeGreaterThanOrEqual(1);
+    expect(await regB.getRoom('CREW88', t0 + 200_000)).toBeNull();
+    const reused = await regB.createRoom({ isPublic: false, roomCode: 'CREW88', siteId: 'abq-4' }, { nowMs: t0 + 200_000 });
+    expect(reused.ok).toBe(true);
+    if (reused.ok) expect(reused.record.siteId).toBe('abq-4');
+  });
+
+  it('surfaces real 503 heat_rooms_unavailable errors when Firestore fails', async () => {
+    const fakeDb = new FakeHeatFirestore();
+    fakeDb.failWith = new Error('FIRESTORE_UNAVAILABLE');
+    const reg = new FirestoreHeatRoomRegistry(fakeDb as unknown as Firestore, { colName: (b) => b });
+
+    await expect(reg.getRoom('CREW88', 1000)).rejects.toBeInstanceOf(HeatRoomStoreError);
+
+    const app = Fastify();
+    registerHeatRoomRoutes(app, { registry: reg, nowFn: () => 1000 });
+    expect((await app.inject({ method: 'GET', url: '/api/heats' })).statusCode).toBe(503);
+    expect((await app.inject({ method: 'POST', url: '/api/heats', payload: { isPublic: false } })).statusCode).toBe(503);
+    expect((await app.inject({ method: 'GET', url: '/api/heats/CREW88' })).statusCode).toBe(503);
     await app.close();
   });
 });

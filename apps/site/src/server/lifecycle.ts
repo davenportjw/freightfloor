@@ -230,6 +230,13 @@ export function createLifecycle(
           .map((c) => c.clientId),
       ),
     );
+    const commanderClientIds = Array.from(
+      new Set(
+        Object.entries(world.commanderRuns ?? {})
+          .filter(([, r]) => r.active && !r.finished)
+          .map(([cid]) => cid),
+      ),
+    );
     const externalAgentClientIds = Array.from(
       new Set(
         Array.from(clients)
@@ -264,6 +271,7 @@ export function createLifecycle(
       difficulty: difficultyNumber(world.difficulty),
       tier: world.tier,
       driverClientIds,
+      commanderClientIds,
       externalAgentClientIds,
       recentExternalDisconnects: recentDisconnectsList,
       brainHealth: brainScheduler.getBrainHealth(nowMs),

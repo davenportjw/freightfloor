@@ -155,6 +155,7 @@ export function mountFloorView(kpis: HTMLElement, banner: HTMLElement, feed: HTM
                 attrs: {
                   type: 'button',
                   disabled: '',
+                  'aria-description': 'Finish your Shift Commander run before driving a forklift',
                   'data-role': 'drive-floor',
                   'data-commander-locked': 'true',
                 },

@@ -29,7 +29,7 @@ import {
   registerDailyBoardRoute,
   type DailyGhostStore,
 } from './lobby/dailyBoard.js';
-import { HeatRoomRegistry } from './lobby/heatRooms.js';
+import { HeatRoomRegistry, type HeatRoomRegistryLike } from './lobby/heatRooms.js';
 import type { CommanderBoardStore } from './lobby/commanderBoard.js';
 import {
   buildInternalBackendHeaders,
@@ -124,15 +124,21 @@ export {
 } from './lobby/queueStore.js';
 export {
   DEFAULT_HEAT_ROOM_TTL_MS,
+  FirestoreHeatRoomRegistry,
   generateHeatRoomCode,
   HEAT_PUBLIC_SLOT_INTERVAL_MS,
   HEAT_ROOM_CODE_ALPHABET,
   HEAT_ROOM_CODE_LEN,
+  HEAT_ROOMS_COLLECTION,
   HeatRoomRegistry,
+  HeatRoomStoreError,
   nextPublicHeatSlot,
   normalizeHeatRoomCode,
   registerHeatRoomRoutes,
+  type FirestoreHeatRoomRegistryOptions,
   type HeatRoomRecord,
+  type HeatRoomRegistryLike,
+  type HeatRoomStore,
 } from './lobby/heatRooms.js';
 export {
   DAILY_GHOST_MAX_BYTES,
@@ -186,8 +192,8 @@ export interface LobbyServerOptions {
   agentRegisterRatePerMin?: number;
   /** Per-IP rate limit for `POST /api/agents/join` (req/min). */
   agentJoinRatePerMin?: number;
-  /** Optional Synced Blitz Heat room registry (defaults to fresh in-memory `HeatRoomRegistry`). */
-  heatRooms?: HeatRoomRegistry;
+  /** Optional Synced Blitz Heat room registry (defaults to `store.heatRooms`, Firestore-backed in prod). */
+  heatRooms?: HeatRoomRegistryLike;
   /** Optional live-shard heat room state fetcher override for `GET /api/heats/:roomCode`. */
   fetchLiveHeatRoom?: (siteId: SiteId, roomCode: string) => Promise<Partial<HeatRoomState> | null>;
   /** Optional Daily Shift ghost store override (defaults to `store.dailyGhosts`). */
@@ -351,12 +357,16 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     );
   });
 
-  const heatRooms = opts.heatRooms ?? new HeatRoomRegistry();
   const storeWave2 = store as LobbyStore & {
+    heatRooms?: HeatRoomRegistryLike;
     dailyGhosts?: DailyGhostStore;
     commanderBoard?: CommanderBoardStore;
     coopHall?: CoopHallReadStore;
   };
+  const heatRooms: HeatRoomRegistryLike =
+    opts.heatRooms ??
+    storeWave2.heatRooms ??
+    (store instanceof InMemoryLobbyStore ? store.heatRooms : new HeatRoomRegistry());
   const dailyGhosts: DailyGhostStore | null =
     opts.dailyGhosts !== undefined
       ? opts.dailyGhosts
