@@ -11,6 +11,7 @@ import {
   policy,
 } from './helpers.js';
 import { DAILY_EFFECTS, dailyModOf } from './daily.js';
+import { siteDrainMul } from './siteRules.js';
 
 // ---------- Legs, planning, parking, charging ----------
 
@@ -70,7 +71,7 @@ export function nextLeg(w: World, v: Vehicle): void {
   }
 
   const unpicked = v.orders.filter((o) => o.state === 'claimed' && o.claimant === v.id);
-  if (unpicked.length && v.cargo.length < capacity(v)) {
+  if (unpicked.length && v.cargo.length < capacity(v, w)) {
     unpicked.sort(
       (a, b) => etaTo(w, v, a.slot.ax, a.slot.ay) - etaTo(w, v, b.slot.ax, b.slot.ay),
     );
@@ -186,7 +187,8 @@ export function goCharge(w: World, v: Vehicle): void {
 export function drain(w: World, v: Vehicle, pct: number): void {
   const mul =
     getCardModifiers(w, v).batteryDrainMul *
-    (dailyModOf(v) === 'eco_run' ? DAILY_EFFECTS.eco_run.drainMul : 1);
+    (dailyModOf(v) === 'eco_run' ? DAILY_EFFECTS.eco_run.drainMul : 1) *
+    siteDrainMul(w, v);
   const actual = pct * mul;
   v.battery = Math.max(0, v.battery - actual);
   if (v.battery < 0.05) v.battery = 0;

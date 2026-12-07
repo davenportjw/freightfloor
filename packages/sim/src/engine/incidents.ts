@@ -13,7 +13,7 @@ import { emit, rng } from './rng.js';
 import { addPts, hazardAt, isManualHuman, keyOf, manhattan, policy, stratOf } from './helpers.js';
 import { noteRunIncident } from './daily.js';
 import { nextLeg } from './navigation.js';
-import { cardsOnCrash } from './cards.js';
+import { cardsOnCrash, cardsOnStackDrop } from './cards.js';
 import { resetCombo } from './fare.js';
 import { emitHazardRequestIfNeeded } from './brainSeams.js';
 
@@ -68,6 +68,10 @@ export function dropPalletOnCollision(
   if (dropped.length > 0) {
     const sv = stratOf(v);
     v.forkTarget = 0.15;
+    v.sway = 0;
+    v.swayVel = 0;
+    v.swayWarn = 0;
+    v.nearMissStreak = 0;
     v.incidents++;
     noteRunIncident(v);
     v.streak = 0;
@@ -80,6 +84,9 @@ export function dropPalletOnCollision(
     cardsOnCrash(w, v);
     w.incidentLog.push({ t: w.t, strat: sv });
     w.markers.push({ x: v.tile.x, y: v.tile.y, until: w.t + 10, kind: 'incident' });
+    if (dropped.some((o) => o.trait === 'hazmat')) {
+      spawnHazmatSpillNear(w, v.tile);
+    }
     const skuLabels = dropped
       .map((o) => {
         const rawSku = (o as unknown as { sku?: { code?: string } | string }).sku;
@@ -97,6 +104,74 @@ export function dropPalletOnCollision(
     );
   }
   return dropped;
+}
+
+/** Spawn a hazmat spill at `origin` (or the nearest open adjacent tile if origin is a bay/charger). */
+function spawnHazmatSpillNear(w: World, origin: Point): Hazard | null {
+  const candidates: Point[] = [
+    origin,
+    { x: origin.x + 1, y: origin.y },
+    { x: origin.x - 1, y: origin.y },
+    { x: origin.x, y: origin.y + 1 },
+    { x: origin.x, y: origin.y - 1 },
+  ];
+  for (const pt of candidates) {
+    const h = spawnHazard(w, pt);
+    if (h) return h;
+  }
+  return null;
+}
+
+/**
+ * Drop only the top pallet of a swaying live stack onto the floor without triggering a
+ * full crash stun. Spawns a spill if the fallen pallet is `hazmat`.
+ */
+export function toppleTopPallet(w: World, v: Vehicle, leanSign: number): Order | null {
+  if (!v.cargo || v.cargo.length === 0) return null;
+  const o = v.cargo.pop();
+  if (!o) return null;
+  const side = leanSign >= 0 ? 1 : -1;
+  const px = -Math.sin(v.angle) * side;
+  const py = Math.cos(v.angle) * side;
+  let tx = Math.floor(v.px + px);
+  let ty = Math.floor(v.py + py);
+  if (isBlocked(w, tx, ty)) {
+    tx = v.tile.x;
+    ty = v.tile.y;
+  }
+  o.state = 'open';
+  o.claimant = null;
+  o.slot = {
+    ...o.slot,
+    key: `${tx},${ty}`,
+    ax: tx,
+    ay: ty,
+    rx: tx,
+    ry: ty,
+    level: 0,
+  };
+  v.orders = v.orders.filter(
+    (x) => x !== o && (x as unknown as number) !== o.id && x?.id !== o.id,
+  );
+  w.day.damaged++;
+  v.palletDrops = (v.palletDrops ?? 0) + 1;
+  w.totals.palletDrops = (w.totals.palletDrops ?? 0) + 1;
+  v.streak = 0;
+  v.nearMissStreak = 0;
+  resetCombo(w, v, 'drop');
+  cardsOnStackDrop(w, v);
+  if (o.trait === 'hazmat') {
+    spawnHazmatSpillNear(w, { x: tx, y: ty });
+  }
+  w.markers.push({ x: tx, y: ty, until: w.t + 8, kind: 'incident' });
+  const vLabel = v.driver || v.id;
+  emit(
+    w,
+    'incident',
+    `${vLabel} (${v.id}) tipped the stack — top pallet ${o.sku} (#${o.id}) fell at (${tx},${ty})!`,
+    { vid: v.id, x: tx, y: ty, topple: true, orderId: o.id },
+  );
+  return o;
 }
 
 /** Speed (tiles/game-min) above which a vehicle-vehicle contact by a manual driver is a crash. */
@@ -158,18 +233,24 @@ export function incident(
       (isManualHuman(v) && Math.abs(v.speedNow) > BOOST_COLLISION_SPEED * diffSpeed);
     v.stunnedUntil = w.t + CRASH_STUN_MIN;
     v.speedNow = 0;
+    v.sway = 0;
+    v.swayVel = 0;
+    v.swayWarn = 0;
+    v.nearMissStreak = 0;
     v.incidents++;
     noteRunIncident(v);
     v.streak = 0;
     resetCombo(w, v, 'crash');
     // Boosting into a crash spills ALL cargo; otherwise a 50% chance to drop one pallet.
     const dropN = !v.cargo.length ? 0 : wasBoosting ? v.cargo.length : rng(w) < 0.5 ? 1 : 0;
+    let droppedHazmat = false;
     for (const raw of v.cargo.splice(0, dropN)) {
       const o =
         typeof raw === 'object' && raw !== null
           ? (raw as Order)
           : w.orders.find((ord) => ord.id === (raw as unknown as number));
       if (o) {
+        if (o.trait === 'hazmat') droppedHazmat = true;
         o.state = 'open';
         o.claimant = null;
         o.slot = {
@@ -194,6 +275,7 @@ export function incident(
         w.totals.palletDrops = (w.totals.palletDrops ?? 0) + 1;
       }
     }
+    if (droppedHazmat) spawnHazmatSpillNear(w, v.tile);
     if (!isManualHuman(v)) nextLeg(w, v);
   });
   bump(w, 'incidents', sa);

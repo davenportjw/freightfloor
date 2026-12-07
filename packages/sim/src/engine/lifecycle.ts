@@ -51,6 +51,7 @@ import {
 } from './vehicles.js';
 import { emitTacticsRequest } from './brainSeams.js';
 import { resolveDifficultyVotes } from './commands.js';
+import { buildSiteBayWindows } from './siteRules.js';
 
 // ---------- Shift / day rollover ----------
 export function leaderboard(w: World) {
@@ -407,6 +408,9 @@ export function createWorld(
     decisions: decisionJournal,
     players: new Map(),
     completedRuns: [],
+    activeCrisis: null,
+    nextCrisisAt: undefined,
+    bayWindows: buildSiteBayWindows({ siteId, map }),
   };
   w.rng = () => rng(w);
 
@@ -474,6 +478,8 @@ export function serialize(w: World): WorldSnapshotV5 {
       directive: v.directive ? structuredClone(v.directive) : null,
       lastDecision: v.lastDecision ? { ...v.lastDecision } : null,
       lastBrainDecision: v.lastBrainDecision ? { ...v.lastBrainDecision } : null,
+      cosmetics: v.cosmetics ? { ...v.cosmetics } : undefined,
+      nearMissCooldowns: v.nearMissCooldowns ? { ...v.nearMissCooldowns } : undefined,
       target: v.target
         ? {
             ...v.target,
@@ -496,6 +502,9 @@ export function serialize(w: World): WorldSnapshotV5 {
     players: [...w.players.entries()].map(([k, v]) => [k, { ...v }]),
     heat: Array.from(w.heat),
     completedRuns: structuredClone(w.completedRuns || []),
+    activeCrisis: w.activeCrisis ? structuredClone(w.activeCrisis) : null,
+    nextCrisisAt: w.nextCrisisAt,
+    bayWindows: w.bayWindows ? structuredClone(w.bayWindows) : undefined,
   };
 }
 
@@ -596,6 +605,15 @@ export function restore(snap: WorldSnapshotV5): World {
       brakeFrom: sv.brakeFrom ?? null,
       precisionArmed: sv.precisionArmed ? { ...sv.precisionArmed } : null,
       runFinished: Boolean(sv.runFinished),
+      chassis: sv.chassis ?? (sv.type === 'reach' ? 'reach' : sv.type === 'turret' ? 'speedster' : 'counterbalance'),
+      cosmetics: sv.cosmetics ? { ...sv.cosmetics } : undefined,
+      sway: sv.sway ?? 0,
+      swayVel: sv.swayVel ?? 0,
+      swayWarn: sv.swayWarn ?? 0,
+      nearMissStreak: sv.nearMissStreak ?? 0,
+      nearMissCooldowns: sv.nearMissCooldowns ? { ...sv.nearMissCooldowns } : {},
+      buzzerGraceUntil: sv.buzzerGraceUntil,
+      honkAt: sv.honkAt,
       target: rawTarget
         ? {
             ...rawTarget,
@@ -725,6 +743,11 @@ export function restore(snap: WorldSnapshotV5): World {
     decisions: decisionJournal,
     players: new Map<string, PlayerSession>(snap.players || []),
     completedRuns: structuredClone(snap.completedRuns || []),
+    activeCrisis: snap.activeCrisis ? structuredClone(snap.activeCrisis) : null,
+    nextCrisisAt: snap.nextCrisisAt,
+    bayWindows: snap.bayWindows
+      ? structuredClone(snap.bayWindows)
+      : buildSiteBayWindows({ siteId, map }),
   };
   w.rng = () => rng(w);
 

@@ -9,10 +9,16 @@ import { buildOccupancy, drain, nextLeg } from './navigation.js';
 import { carpoolable, inboundInterval, postInbound } from './putaway.js';
 import { postOrder, scoreOrder } from './orders.js';
 import { cardsTick, dealShiftCards, finishCard, resolveRunEndCard, sampleValue } from './cards.js';
-import { startBlitzClock } from './fare.js';
+import {
+  BUZZER_BEATER_GRACE_MIN,
+  canTriggerBuzzerBeater,
+  startBlitzClock,
+} from './fare.js';
 import { recordCompletedRun, releaseDriverHold } from './vehicles.js';
 import { emitContractRequestIfNeeded, emitTacticsRequest } from './brainSeams.js';
 import { hazardStep } from './incidents.js';
+import { stepSiteMechanics } from './siteRules.js';
+import { crisisInboundIntervalMul, stepCrisis } from './crises.js';
 import { stepAI, stepTask } from './aiStep.js';
 import { fareChoiceTick } from './fareChoice.js';
 import { stepClientTimedTick, stepHumanTick } from './humanStep.js';
@@ -50,10 +56,12 @@ export function tick(w: World, dt = TICK_MIN): void {
     if (rng(w) < (rate / 60) * dt) postOrder(w);
     if (w.t >= (w.nextInboundAt ?? 0)) {
       postInbound(w);
-      w.nextInboundAt = w.t + inboundInterval(w);
+      w.nextInboundAt = w.t + inboundInterval(w) * crisisInboundIntervalMul(w);
     }
   }
 
+  stepSiteMechanics(w, dt);
+  stepCrisis(w, dt);
   hazardStep(w, dt);
 
   // Expire stale pending decisions past their deadline
@@ -107,7 +115,7 @@ export function tick(w: World, dt = TICK_MIN): void {
                 bestOrder.state = 'claimed';
                 bestOrder.claimant = v.id;
                 v.orders.push(bestOrder);
-                const cap = capacity(v);
+                const cap = capacity(v, w);
                 if (v.orders.length + v.cargo.length < cap && rng(w) < pol.batch) {
                   const mate = open
                     .filter((o) => o !== bestOrder && o.state === 'open' && carpoolable(o, bestOrder))
@@ -217,6 +225,23 @@ export function tick(w: World, dt = TICK_MIN): void {
       v.runEndsAt != null &&
       w.t >= v.runEndsAt
     ) {
+      // Act 3 Buzzer Beater: one-time 4.0 game-min grace window when carrying cargo within 3.0 tiles of target bay.
+      if (v.buzzerGraceUntil === undefined && canTriggerBuzzerBeater(w, v)) {
+        v.buzzerGraceUntil = Math.round((w.t + BUZZER_BEATER_GRACE_MIN) * 10) / 10;
+        emit(
+          w,
+          'hint',
+          `BUZZER GRACE! Slam your delivery within ${BUZZER_BEATER_GRACE_MIN}s!`,
+          { vid: v.id, buzzerGraceUntil: v.buzzerGraceUntil },
+        );
+        continue;
+      }
+      if (typeof v.buzzerGraceUntil === 'number') {
+        if (w.t < v.buzzerGraceUntil && v.cargo.length > 0) {
+          continue;
+        }
+        v.buzzerGraceUntil = null;
+      }
       if (v.runStartedAt == null) {
         v.runStartedAt = Math.max(0, v.runEndsAt - BLITZ_DURATION_MIN);
       }

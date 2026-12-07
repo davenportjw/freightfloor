@@ -25,6 +25,67 @@ import {
   XDOCK_AI_HOLD_MIN,
 } from './constants.js';
 import { defaultTacticsFor, shiftIndex } from './rng.js';
+import { chassisSpecOf } from './chassis.js';
+
+export const RULE_CARD_TITLES = {
+  driftCapacitor: 'Drift Capacitor',
+  slipstream: 'Slipstream',
+  glassCannon: 'Glass Cannon',
+  magnetForks: 'Magnet Forks',
+} as const;
+
+/** Resolve the vehicle's active card hand when it is eligible to benefit from its own cards. */
+function eligibleHand(w: World | undefined, v: Vehicle) {
+  if (!w || v.wheelPaused) return undefined;
+  if (v.isPlayerVehicle && v.ownerClientId) {
+    const sess = w.players.get(v.ownerClientId);
+    if (sess?.controlledVehicleId && sess.controlledVehicleId !== v.id) return undefined;
+  }
+  const key = handKey(v);
+  return w.cards[key] || (v.controlledByClientId ? w.cards[v.controlledByClientId] : undefined);
+}
+
+/**
+ * True when vehicle `v` holds a card matching `title` in the requested state (`active`, `done`,
+ * or `activeOrDone`), respecting the Free Range 180-min done-perk expiry window.
+ */
+export function hasRuleCard(
+  w: World | undefined,
+  v: Vehicle,
+  title: string,
+  mode: 'active' | 'done' | 'activeOrDone' = 'activeOrDone',
+): boolean {
+  const hand = eligibleHand(w, v);
+  if (!hand || !w) return false;
+  for (const c of hand.cards) {
+    if (c.title !== title) continue;
+    if (c.status === 'active' && (mode === 'active' || mode === 'activeOrDone')) return true;
+    if (c.status === 'done' && (mode === 'done' || mode === 'activeOrDone')) {
+      if (v.runMode === 'freerange' && c.completedAt != null && w.t - c.completedAt > 180) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when the player has completed a batch / Heavy Fork card unlocking Counterbalance 3-stack. */
+export function hasBatchStackPerk(w: World | undefined, v: Vehicle): boolean {
+  const hand = eligibleHand(w, v);
+  if (!hand || !w) return false;
+  for (const c of hand.cards) {
+    if (c.status !== 'done') continue;
+    if (v.runMode === 'freerange' && c.completedAt != null && w.t - c.completedAt > 180) continue;
+    if (c.type === 'batch' || c.title === 'Heavy Fork') return true;
+  }
+  return false;
+}
+
+/** True when the wild Glass Cannon card is currently active for vehicle `v`. */
+export function hasActiveGlassCannon(w: World | undefined, v: Vehicle): boolean {
+  return hasRuleCard(w, v, RULE_CARD_TITLES.glassCannon, 'active');
+}
 
 /**
  * Perks from the vehicle's hand. Perks are rewards: only cards with
@@ -198,11 +259,23 @@ export function policy(w: World, v: Vehicle): Tactics & { color: string } {
 
 export const stratOf = (v: Vehicle): StrategyName => (v.human ? 'Human' : v.strategy);
 
-export const capacity = (v: Vehicle): number =>
-  isManualHuman(v) ? 2 : v.tactics?.batch || STRATEGIES[v.strategy].batch || 1;
+export const capacity = (v: Vehicle, w?: World): number => {
+  if (isManualHuman(v)) {
+    const spec = chassisSpecOf(v);
+    if (spec.id === 'counterbalance' && hasBatchStackPerk(w, v)) {
+      return spec.upgradedStackCap;
+    }
+    return spec.stackCap;
+  }
+  return v.tactics?.batch || STRATEGIES[v.strategy].batch || 1;
+};
 
 export function vehicleReach(w: World, v: Vehicle): number {
-  return INTERACT_REACH + getCardModifiers(w, v).reachBonus;
+  let bonus = getCardModifiers(w, v).reachBonus;
+  if (hasRuleCard(w, v, RULE_CARD_TITLES.magnetForks, 'activeOrDone')) {
+    bonus = Math.min(PERK_CAPS.reachBonus, Math.max(bonus, 0.5));
+  }
+  return INTERACT_REACH + bonus;
 }
 
 /** Value-series total for a vehicle: banked history plus the not-yet-banked shift score. */
@@ -255,7 +328,7 @@ export function buildAgentContext(
     tile: { x: v.tile.x, y: v.tile.y },
     battery: Math.round(v.battery * 10) / 10,
     cargoCount: v.cargo.length,
-    capacity: capacity(v),
+    capacity: capacity(v, w),
     shiftPts: Math.round(v.sPts * 10) / 10,
     shiftShipped: v.sShipped,
     incidents: v.incidents,

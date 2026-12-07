@@ -156,14 +156,14 @@ describe('cards: catalogue and dealing', () => {
       expect(CARD_TYPE_IDS).toContain(t);
       expect(types.has(t as Card['type'])).toBe(true);
     }
-    expect(SKILLS.filter((s) => s.rarity === 'wild').map((s) => s.type).sort()).toEqual([
+    expect([...new Set(SKILLS.filter((s) => s.rarity === 'wild').map((s) => s.type))].sort()).toEqual([
       'double_nothing',
       'ghost_hunter',
       'high_roller',
       'last_call',
       'rival_grudge',
     ]);
-    expect(SKILLS.filter((s) => s.humanOnly).map((s) => s.type).sort()).toEqual([
+    expect([...new Set(SKILLS.filter((s) => s.humanOnly).map((s) => s.type))].sort()).toEqual([
       'beat_planner',
       'combo_king',
       'crazy_stop',
@@ -171,6 +171,9 @@ describe('cards: catalogue and dealing', () => {
       'poacher',
       'rival_grudge',
     ]);
+    for (const title of ['Drift Capacitor', 'Slipstream', 'Glass Cannon', 'Magnet Forks']) {
+      expect(SKILLS.some((s) => s.title === title)).toBe(true);
+    }
     expect(WILD_CHANCE).toBe(0.2);
   });
 
