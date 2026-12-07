@@ -1,8 +1,34 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 
+const clientDir = dirname(fileURLToPath(import.meta.url));
+const sdkTarballSrc = resolve(clientDir, '../../packages/agent-sdk/dist/agent-sdk.tgz');
+
 export default defineConfig({
   plugins: [
+    {
+      name: 'bundle-agent-sdk-tarball',
+      configureServer(server) {
+        server.middlewares.use('/sdk/agent-sdk.tgz', (_req, res, next) => {
+          if (!existsSync(sdkTarballSrc)) return next();
+          res.setHeader('Content-Type', 'application/gzip');
+          res.setHeader('Content-Disposition', 'attachment; filename="agent-sdk.tgz"');
+          res.end(readFileSync(sdkTarballSrc));
+        });
+      },
+      closeBundle() {
+        if (process.env.VITEST) return;
+        if (!existsSync(sdkTarballSrc)) {
+          throw new Error(`Missing standalone SDK tarball at ${sdkTarballSrc} — build @warehouse/agent-sdk first.`);
+        }
+        const destDir = resolve(clientDir, 'dist/sdk');
+        mkdirSync(destDir, { recursive: true });
+        copyFileSync(sdkTarballSrc, resolve(destDir, 'agent-sdk.tgz'));
+      },
+    },
     {
       name: 'browser-node-crypto-shim',
       enforce: 'pre',

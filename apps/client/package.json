@@ -16,7 +16,8 @@
       "dependencies": [
         "../../packages/armor:build",
         "../../packages/protocol:build",
-        "../../packages/sim:build"
+        "../../packages/sim:build",
+        "../../packages/agent-sdk:build"
       ],
       "files": [
         "src/**",

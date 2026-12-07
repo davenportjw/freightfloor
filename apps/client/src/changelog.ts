@@ -18,6 +18,8 @@ export interface ChangelogItem {
   kind: ChangeKind;
   title: string;
   body: string;
+  /** Optional relative or external action link rendered beneath the item body. */
+  link?: { href: string; label: string };
   /** Short SHAs of the source commits. */
   commits: readonly string[];
   /** Shipped in the engine but not reachable from the game UI yet. */
@@ -40,7 +42,8 @@ export const CHANGELOG: readonly ChangelogRelease[] = [
       {
         kind: 'new',
         title: 'Connect your own AI agent to drive a forklift',
-        body: 'Developers can now mint a personal agent key, connect over WebSocket via @warehouse/agent-sdk, and drive a live forklift with their own agent and model (Gemini, Claude, OpenAI, Ollama, or pure heuristics). Visit /agents.html from the intro screen to get started in 2 minutes.',
+        body: 'Mint a personal agent key, install the standalone SDK directly from /sdk/agent-sdk.tgz (or paste the ready-to-run prompt into your coding agent), and drive a live forklift with Gemini, Claude, OpenAI, Ollama, or pure heuristics.',
+        link: { href: '/agents.html', label: 'Open Build a Forklift Agent →' },
         commits: ['b137356', 'c58966c'],
       },
       {

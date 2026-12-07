@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -18,6 +18,8 @@ describe('@warehouse/lobby: agent discovery', () => {
     dir = mkdtempSync(join(tmpdir(), 'lobby-agents-'));
     writeFileSync(join(dir, 'index.html'), '<!doctype html><title>Freight Floor</title>');
     writeFileSync(join(dir, 'llms.txt'), '# Freight Floor\n\n> A forklift game.\n');
+    mkdirSync(join(dir, 'sdk'), { recursive: true });
+    writeFileSync(join(dir, 'sdk/agent-sdk.tgz'), Buffer.from([0x1f, 0x8b, 0x08, 0x00]));
     app = await buildLobbyServer({
       store: new InMemoryLobbyStore([]),
       ticketSecret: TEST_SECRET,
@@ -129,6 +131,26 @@ describe('@warehouse/lobby: agent discovery', () => {
     expect(auth.statusCode).toBe(200);
     expect(auth.headers['content-type']).toContain('text/markdown');
     expect(auth.body.split('\n')[0]).toMatch(/^# .*auth\.md/);
+  });
+
+  it('advertises the standalone SDK tarball and accurate direct WebSocket protocol in SKILL.md', async () => {
+    const res = await app.inject({ method: 'GET', url: '/.well-known/agent-skills/freightfloor/SKILL.md', headers });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('https://freightfloor.com/sdk/agent-sdk.tgz');
+    expect(res.body).toContain('https://freightfloor.com/agents.html');
+    expect(res.body).toContain('"type": "hello"');
+    expect(res.body).toContain('"type": "input"');
+    expect(res.body).toContain('"type": "keepCards", "ids"');
+    expect(res.body).toContain('wireX / 32');
+    expect(res.body).toContain('"expiresAt"');
+    expect(res.body).not.toContain('"playerId"');
+  });
+
+  it('serves /sdk/agent-sdk.tgz with 200 and gzip payload from staticDir', async () => {
+    const sdkRes = await app.inject({ method: 'GET', url: '/sdk/agent-sdk.tgz', headers });
+    expect(sdkRes.statusCode).toBe(200);
+    expect(sdkRes.rawPayload[0]).toBe(0x1f);
+    expect(sdkRes.rawPayload[1]).toBe(0x8b);
   });
 
   it('returns real 404s for unpublished well-known documents instead of the SPA shell', async () => {

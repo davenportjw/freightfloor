@@ -496,6 +496,8 @@ canvas.cab-overlay { pointer-events: none; }
 .whatsnew-kind--improved { color: var(--blue-d); background: var(--blue-l); border-color: #bfdbfe; }
 .whatsnew-kind--fixed { color: var(--green); background: #f0fdf4; border-color: #bbf7d0; }
 .whatsnew-item__body { margin: 2px 0 0; color: var(--ink-2); line-height: 1.45; }
+.whatsnew-item__link { display: inline-block; margin-top: 4px; color: var(--blue-d); font-weight: 600; text-decoration: none; }
+.whatsnew-item__link:hover { text-decoration: underline; }
 .whatsnew-soon { margin-left: 8px; padding: 1px 8px; font-size: 11px; }
 
 /* How to Play: 3 big steps */

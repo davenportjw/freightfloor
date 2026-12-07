@@ -1304,6 +1304,13 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
                   el('b', { text: it.title }),
                   it.soon ? el('span', { class: 'intro-chip accent whatsnew-soon', text: 'Coming soon' }) : null,
                   el('p', { class: 'whatsnew-item__body', text: it.body }),
+                  it.link
+                    ? el('a', {
+                        class: 'whatsnew-item__link',
+                        text: it.link.label,
+                        attrs: { href: it.link.href, target: '_blank', rel: 'noopener noreferrer' },
+                      })
+                    : null,
                 ]),
               ]),
             ),

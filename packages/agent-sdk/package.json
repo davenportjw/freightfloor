@@ -16,12 +16,15 @@
   },
   "wireit": {
     "build": {
-      "command": "tsc",
+      "command": "tsc && node scripts/pack-standalone.mjs",
       "dependencies": [
         "../protocol:build"
       ],
       "files": [
         "src/**",
+        "scripts/**",
+        "examples/**",
+        "package.json",
         "tsconfig.json",
         "../../tsconfig.base.json"
       ],
