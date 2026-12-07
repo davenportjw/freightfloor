@@ -2,6 +2,8 @@ import Fastify from 'fastify';
 import { WebSocketServer } from 'ws';
 import {
   WS_PER_MESSAGE_DEFLATE,
+  type CommanderLeaderboardEntry,
+  type CoopHallEntry,
   type ServerMessage,
   type SiteId,
 } from '@warehouse/protocol';
@@ -169,7 +171,9 @@ export async function createSiteServer(
           removePlayerVehicle(world, v.ownerClientId || '');
         }
       }
-      world.vehicles = world.vehicles.filter((v) => !v.isPlayerVehicle);
+      world.vehicles = world.vehicles.filter((v) => !v.isPlayerVehicle && !v.isCommanderSquad);
+      world.commanderRuns = {};
+      world.heatRooms = {};
       const keepAlwaysWarm =
         process.env.IDLE_POLICY === 'warm' || process.env.IDLE_POLICY === 'run';
       if (keepAlwaysWarm && world.phase !== 'running') {
@@ -290,10 +294,97 @@ export async function createSiteServer(
     });
 
   const runMasteryTracker = new RunMasteryTracker();
+  const coopParticipants = new Map<string, { name: string; publicId: string }>();
+
+  function recordCurrentCoopParticipants(): void {
+    for (const v of world.vehicles) {
+      if (!v.human || v.isBot || v.runFinished || v.wheelPaused) continue;
+      const cid = v.ownerClientId || v.controlledByClientId;
+      if (!cid) continue;
+      const pubId = toPublicId(cid);
+      const name = (v.driver || 'Driver').trim() || 'Driver';
+      coopParticipants.set(pubId, { name, publicId: pubId });
+    }
+  }
 
   world.listeners.push((ev) => {
     pendingEvents.push(ev);
     runMasteryTracker.onSimEvent(world, ev);
+
+    // Track Co-Op wave participants and persist completed Co-Op wave runs to coop_hall (non-blocking)
+    if (ev.type === 'coop_wave_start') {
+      if (Number(ev.wave) === 1) coopParticipants.clear();
+      recordCurrentCoopParticipants();
+    } else if (
+      world.coopWave?.active &&
+      (ev.type === 'fare' || ev.type === 'stow' || ev.type === 'xdock') &&
+      typeof ev.vid === 'string'
+    ) {
+      const v = world.vehicles.find((x) => x.id === ev.vid && x.human && !x.isBot);
+      const cid = v?.ownerClientId || v?.controlledByClientId;
+      if (v && cid) {
+        const pubId = toPublicId(cid);
+        coopParticipants.set(pubId, { name: (v.driver || 'Driver').trim() || 'Driver', publicId: pubId });
+      }
+    } else if (ev.type === 'coop_wave_fail' && persistence.recordCoopHallEntry) {
+      recordCurrentCoopParticipants();
+      const score = Math.max(0, Math.round(Number(ev.score ?? world.coopWave?.score ?? 0)));
+      const bestWave = Math.max(0, Math.floor(Number(ev.bestWave ?? world.coopWave?.bestWave ?? 0)));
+      const delivered = Math.max(0, Math.floor(Number(ev.delivered ?? world.coopWave?.delivered ?? 0)));
+      if (bestWave > 0 || score > 0 || delivered > 0) {
+        const roster = Array.from(coopParticipants.values());
+        const players = roster.length > 0 ? roster.map((p) => p.name) : ['Floor Crew'];
+        const playerIds = roster.length > 0 ? roster.map((p) => p.publicId) : undefined;
+        const entry: CoopHallEntry = {
+          siteId,
+          wave: bestWave,
+          score,
+          delivered,
+          players,
+          ...(playerIds ? { playerIds } : {}),
+          ...(world.coopWave?.activeMutators.length
+            ? { mutators: [...world.coopWave.activeMutators] }
+            : {}),
+          endedAt: Date.now(),
+        };
+        void persistence.recordCoopHallEntry(entry).catch((err: unknown) => {
+          logAsyncError(siteId, 'coop hall record', err);
+        });
+      }
+      coopParticipants.clear();
+    }
+
+    // Persist completed (non-aborted) Shift Commander runs to commander_scores/{clientId} (non-blocking)
+    if (
+      ev.type === 'commander_end' &&
+      !ev.aborted &&
+      typeof ev.commanderId === 'string' &&
+      ev.commanderId.length > 0 &&
+      persistence.recordCommanderScore
+    ) {
+      const commanderClientId = ev.commanderId;
+      const entry: CommanderLeaderboardEntry = {
+        publicId:
+          typeof ev.commanderPublicId === 'string' && ev.commanderPublicId.length > 0
+            ? ev.commanderPublicId
+            : toPublicId(commanderClientId),
+        name:
+          typeof ev.commanderName === 'string' && ev.commanderName.trim().length > 0
+            ? ev.commanderName.trim()
+            : 'Commander',
+        siteId,
+        score: Math.max(0, Math.round(Number(ev.score ?? 0))),
+        deliveries: Math.max(0, Math.floor(Number(ev.deliveries ?? 0))),
+        onTime: Math.max(0, Math.floor(Number(ev.onTime ?? 0))),
+        incidents: Math.max(0, Math.floor(Number(ev.incidents ?? 0))),
+        ordersPerHr: Math.max(0, Number(ev.ordersPerHr ?? 0)),
+        onTimePct: Math.max(0, Math.min(100, Number(ev.onTimePct ?? 0))),
+        endedAt: Date.now(),
+      };
+      void persistence.recordCommanderScore(commanderClientId, entry).catch((err: unknown) => {
+        logAsyncError(siteId, 'commander score record', err);
+      });
+    }
   });
 
   const vertexDispatchersCallClient = new VertexDispatchersCallClient({

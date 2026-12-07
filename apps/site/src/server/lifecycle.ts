@@ -191,8 +191,10 @@ export function createLifecycle(
     }
     pruneReceivedTransferIds(world);
     const snap = serialize(world);
-    snap.vehicles = snap.vehicles.filter((v) => !v.isPlayerVehicle);
+    snap.vehicles = snap.vehicles.filter((v) => !v.isPlayerVehicle && !v.isCommanderSquad);
     snap.players = [];
+    snap.commanderRuns = {};
+    snap.heatRooms = {};
     await persistence.saveSnapshot(siteId, snap, nowMs);
     for (const hof of world.hallOfFame) {
       const shiftNum =

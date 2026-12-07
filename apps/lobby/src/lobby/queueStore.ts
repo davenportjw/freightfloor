@@ -2,11 +2,13 @@ import { Firestore } from '@google-cloud/firestore';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  CoopHallEntrySchema,
   CosmeticLoadoutSchema,
   isValidSiteId,
   QueueStatusSchema,
   SITE_IDS,
   SiteIdSchema,
+  type CoopHallEntry,
   type RunMode,
   type SiteId,
   type VisitUpdate,
@@ -17,6 +19,11 @@ import {
   InMemoryTrialGhostStore,
   type TrialGhostStore,
 } from '../trials.js';
+import {
+  FirestoreCommanderBoardStore,
+  MemoryCommanderBoardStore,
+  type CommanderBoardStore,
+} from './commanderBoard.js';
 import {
   CALLSIGN_LOOKUP_ATTEMPTS,
   HEARTBEAT_STALE_MS,
@@ -36,13 +43,96 @@ import {
 } from './constants.js';
 import { resolveTicketSecret } from './security.js';
 import { INVALID_RESUME_CODE } from './resumeCodes.js';
-import { compareDaily, computeVisitUpdate, toStoredDailyScore } from './dailyBoard.js';
+import {
+  compareDaily,
+  computeVisitUpdate,
+  FirestoreDailyGhostStore,
+  InMemoryDailyGhostStore,
+  toStoredDailyScore,
+  type DailyGhostStore,
+} from './dailyBoard.js';
 import {
   buildInternalBackendHeaders,
   httpUrlToWsUrl,
   parseSiteUrlsMap,
   resolveSiteHttpBaseUrl,
 } from './wsProxy.js';
+
+/** Shared Co-Op Hall of Fame read/write contract used by Lobby routes (`GET /api/coop/hall`). */
+export interface CoopHallReadStore {
+  listEntries(opts?: { limit?: number; siteId?: SiteId }): Promise<CoopHallEntry[]>;
+  saveEntry?(entry: CoopHallEntry): Promise<CoopHallEntry>;
+}
+
+function compareCoopHall(a: CoopHallEntry, b: CoopHallEntry): number {
+  if (b.wave !== a.wave) return b.wave - a.wave;
+  if (b.score !== a.score) return b.score - a.score;
+  if (a.endedAt !== b.endedAt) return a.endedAt - b.endedAt;
+  return (a.id ?? '').localeCompare(b.id ?? '');
+}
+
+export class MemoryCoopHallReadStore implements CoopHallReadStore {
+  private entries: CoopHallEntry[] = [];
+  private seq = 0;
+
+  async saveEntry(entry: CoopHallEntry): Promise<CoopHallEntry> {
+    const parsed = CoopHallEntrySchema.parse(entry);
+    const id = parsed.id ?? `coop-${parsed.siteId}-${parsed.endedAt}-${++this.seq}`;
+    const { rank: _ignored, ...clean } = parsed;
+    const stored: CoopHallEntry = { ...clean, id };
+    const idx = this.entries.findIndex((e) => e.id === id);
+    if (idx >= 0) this.entries[idx] = stored;
+    else this.entries.push(stored);
+    this.entries.sort(compareCoopHall);
+    if (this.entries.length > 20) this.entries.length = 20;
+    const rank = this.entries.findIndex((e) => e.id === id);
+    return rank >= 0 ? { ...this.entries[rank]!, rank: rank + 1 } : stored;
+  }
+
+  async listEntries(opts: { limit?: number; siteId?: SiteId } = {}): Promise<CoopHallEntry[]> {
+    const limit = Math.max(1, Math.min(20, Math.floor(opts.limit ?? 10)));
+    const filtered = opts.siteId
+      ? this.entries.filter((e) => e.siteId === opts.siteId)
+      : this.entries;
+    return filtered
+      .slice()
+      .sort(compareCoopHall)
+      .slice(0, limit)
+      .map((e, i) => ({
+        ...e,
+        players: [...e.players],
+        ...(e.playerIds ? { playerIds: [...e.playerIds] } : {}),
+        ...(e.mutators ? { mutators: [...e.mutators] } : {}),
+        rank: i + 1,
+      }));
+  }
+}
+
+export class FirestoreCoopHallReadStore implements CoopHallReadStore {
+  constructor(
+    private readonly db: Firestore,
+    private readonly colName: (base: string) => string,
+  ) {}
+
+  async listEntries(opts: { limit?: number; siteId?: SiteId } = {}): Promise<CoopHallEntry[]> {
+    const limit = Math.max(1, Math.min(20, Math.floor(opts.limit ?? 10)));
+    const col = this.db.collection(this.colName('coop_hall'));
+    const snap = opts.siteId
+      ? await col.where('siteId', '==', opts.siteId).get()
+      : await col.get();
+    const parsed: CoopHallEntry[] = [];
+    for (const doc of snap.docs) {
+      const raw = doc.data();
+      if (!raw) continue;
+      const check = CoopHallEntrySchema.safeParse({ ...raw, id: raw.id ?? doc.id });
+      if (check.success) parsed.push(check.data);
+    }
+    return parsed
+      .sort(compareCoopHall)
+      .slice(0, limit)
+      .map((e, i) => ({ ...e, rank: i + 1 }));
+  }
+}
 
 /** Raised when the shared Firestore queue cannot be read/written; routes surface it as 503. */
 export class QueueStoreUnavailableError extends Error {
@@ -108,6 +198,9 @@ export class FirestoreLobbyStore implements LobbyStore {
   private readonly wokenUntil = new Map<SiteId, number>();
   private readonly localQueue = new Map<string, QueueEntry>();
   readonly trialGhosts: TrialGhostStore;
+  readonly dailyGhosts: DailyGhostStore;
+  readonly commanderBoard: CommanderBoardStore;
+  readonly coopHall: CoopHallReadStore;
 
   constructor(db?: Firestore, siteUrls?: Partial<Record<SiteId, string>>) {
     this.suffix = process.env.SUFFIX || '';
@@ -123,6 +216,9 @@ export class FirestoreLobbyStore implements LobbyStore {
         databaseId: process.env.FIRESTORE_DATABASE_ID || '(default)',
       });
     this.trialGhosts = new FirestoreTrialGhostStore(this.db, (base) => this.colName(base));
+    this.dailyGhosts = new FirestoreDailyGhostStore(this.db, (base) => this.colName(base));
+    this.commanderBoard = new FirestoreCommanderBoardStore(this.db, (base) => this.colName(base));
+    this.coopHall = new FirestoreCoopHallReadStore(this.db, (base) => this.colName(base));
   }
 
   async getPlayerName(clientId: string): Promise<string | null> {
@@ -813,6 +909,9 @@ export class InMemoryLobbyStore implements LobbyStore {
   /** Daily scores per day key (tests seed them with `setDailyScore`). */
   private daily = new Map<string, StoredDailyScore[]>();
   readonly trialGhosts: TrialGhostStore = new InMemoryTrialGhostStore();
+  readonly dailyGhosts: InMemoryDailyGhostStore = new InMemoryDailyGhostStore();
+  readonly commanderBoard: MemoryCommanderBoardStore = new MemoryCommanderBoardStore();
+  readonly coopHall: MemoryCoopHallReadStore = new MemoryCoopHallReadStore();
 
   async getPlayerName(clientId: string): Promise<string | null> {
     const p = this.players.get(clientId);

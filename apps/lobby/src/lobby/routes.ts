@@ -3,8 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   BASE_SITE_IDS,
+  CoopHallResponseSchema,
   COSMETIC_CATALOG,
+  dayKey,
+  DayKeySchema,
   evaluateUnlockedCosmetics,
+  isValidSiteId,
   JoinRequestSchema,
   JoinResponseSchema,
   LeaderboardEntrySchema,
@@ -49,12 +53,29 @@ import {
   resumeTokenFor,
   verifyResumeToken,
 } from './resumeCodes.js';
-import { recordHumanVisitAsync } from './dailyBoard.js';
+import {
+  recordHumanVisitAsync,
+  registerDailyGhostRoutes,
+  saveDailyGhostTrack,
+  validateDailyGhostTrack,
+  type DailyGhostStore,
+} from './dailyBoard.js';
+import {
+  HeatRoomRegistry,
+  normalizeHeatRoomCode,
+  registerHeatRoomRoutes,
+} from './heatRooms.js';
+import {
+  registerCommanderBoardRoutes,
+  type CommanderBoardStore,
+} from './commanderBoard.js';
+import { getWeeklyTrialBoard, WEEKLY_TRIAL_BOARD_LIMIT } from '../trials.js';
 import { publicLobbyWsUrl } from './wsProxy.js';
 import {
   applyReservedSeats,
   buildQueueStatusForEntry,
   LobbyQueueStatusSchema,
+  type CoopHallReadStore,
   type QueueCoordinator,
 } from './queueStore.js';
 import {
@@ -118,6 +139,29 @@ export interface CoreLobbyRoutesDeps {
   scaler: ShardScaler;
   recordInternalSiteUrls: (sites: StoredSiteDoc[]) => void;
   getCachedTopPlayers: (nowMs: number) => Promise<StoredPlayerDoc[]>;
+  heatRooms?: HeatRoomRegistry;
+  dailyGhosts?: DailyGhostStore | null;
+  commanderBoard?: CommanderBoardStore | null;
+  coopHall?: CoopHallReadStore | null;
+}
+
+const DailyGhostSubmitBodySchema = z.object({
+  clientId: JoinRequestSchema.shape.clientId,
+  dayKey: DayKeySchema.optional(),
+  score: z.number().finite().nonnegative().optional(),
+  pts: z.number().finite().nonnegative().optional(),
+  deliveries: z.number().int().nonnegative().optional().default(0),
+  name: z.string().min(1).max(40).optional(),
+  track: z.string().min(1),
+});
+
+function requestBaseUrl(headers: Record<string, string | string[] | undefined>): string | undefined {
+  const hostRaw = headers['x-forwarded-host'] ?? headers.host;
+  const host = (Array.isArray(hostRaw) ? hostRaw[0] : hostRaw)?.split(',')[0]?.trim();
+  if (!host) return undefined;
+  const protoRaw = headers['x-forwarded-proto'];
+  const proto = (Array.isArray(protoRaw) ? protoRaw[0] : protoRaw)?.split(',')[0]?.trim() || 'https';
+  return `${proto}://${host}/`;
 }
 
 /**
@@ -135,6 +179,10 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
     scaler,
     recordInternalSiteUrls,
     getCachedTopPlayers,
+    heatRooms,
+    dailyGhosts,
+    commanderBoard,
+    coopHall,
   } = deps;
 
   app.post('/api/join', async (req, reply) => {
@@ -175,9 +223,17 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
       requeue,
       seatLeaseId: requestedLeaseId,
       spectateOnly,
+      roomCode: rawRoomCode,
     } = parsedBody.data;
-    const mode = runModeField ?? modeField;
-    const preferredSite = prefAlias ?? prefer;
+    const normalizedRoomCode = rawRoomCode ? normalizeHeatRoomCode(rawRoomCode) : undefined;
+    const heatRoomRecord =
+      normalizedRoomCode && heatRooms ? heatRooms.getRoom(normalizedRoomCode, nowMs) : null;
+    if (heatRoomRecord && heatRooms) {
+      heatRooms.touchRoom(heatRoomRecord.roomCode, undefined, nowMs);
+    }
+    const pinnedSiteId: SiteId | undefined = heatRoomRecord?.siteId;
+    const mode = runModeField ?? modeField ?? (normalizedRoomCode ? 'heat' : undefined);
+    const preferredSite = pinnedSiteId ?? prefAlias ?? prefer;
 
     // `resume` is either a secret resume code (`wr1_…`, minted by this lobby) or an existing callsign.
     // Callsign lookups are validated for display-name hygiene and prompt injection before querying the
@@ -403,6 +459,7 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
         store.wakeSite ? (siteId) => store.wakeSite!(siteId, nowMs) : undefined,
         effectiveMode,
         maxWarehouses,
+        pinnedSiteId,
       );
       if (!placed) {
         return {
@@ -516,6 +573,7 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
         ...(seatLeaseId ? { seatLeaseId } : {}),
         exp: expiresAt,
         ...(effectiveMode ? { runMode: effectiveMode } : {}),
+        ...(normalizedRoomCode ? { roomCode: normalizedRoomCode } : {}),
       },
       secret,
     );
@@ -869,5 +927,192 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
       maxWarehouses,
     });
     return reply.code(200).send(payload);
+  });
+
+  // ---- Wave 2: Synced Blitz Heat Room registry (`POST/GET /api/heats`, `GET /api/heats/:roomCode`) ----
+  if (heatRooms) {
+    registerHeatRoomRoutes(app, {
+      registry: heatRooms,
+      nowFn,
+      publicIdFor: (cid) => publicIdFor(cid, secret),
+      baseUrlFor: requestBaseUrl,
+    });
+  }
+
+  // ---- Wave 2: Daily Shift Ghosts (`GET /api/daily/ghosts`, `POST /api/daily/ghosts`) ----
+  if (dailyGhosts) {
+    registerDailyGhostRoutes(app, { ghostStore: dailyGhosts, nowFn });
+  } else {
+    app.get('/api/daily/ghosts', async (_req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).send({
+        error: 'daily_ghosts_unavailable',
+        message: 'Daily ghosts store is unavailable right now.',
+      });
+    });
+  }
+
+  app.post('/api/daily/ghosts', { bodyLimit: 64 * 1024 }, async (req, reply) => {
+    const nowMs = nowFn();
+    if (isCrawlerUserAgent(req.headers['user-agent'])) {
+      return reply.code(403).send({
+        error: 'crawler_not_allowed',
+        message: 'Automated crawlers cannot submit Daily ghosts.',
+      });
+    }
+    const ip = req.ip || '127.0.0.1';
+    if (!limiter.allow(ip, nowMs)) {
+      return reply.code(429).send({
+        error: 'rate_limited',
+        message: 'Too many requests from this IP. Please wait a moment.',
+      });
+    }
+    const parsed = DailyGhostSubmitBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: parsed.error.issues[0]?.message ?? 'Invalid daily ghost payload.',
+      });
+    }
+    const rawScore = parsed.data.score ?? parsed.data.pts;
+    if (rawScore === undefined || !Number.isFinite(rawScore)) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: 'Daily ghost submission requires a valid score.',
+      });
+    }
+    const trackVerdict = validateDailyGhostTrack(parsed.data.track);
+    if (!trackVerdict.ok) {
+      return reply.code(422).send({
+        error: 'invalid_ghost_track',
+        reason: trackVerdict.reason,
+        message: `Daily ghost track rejected (${trackVerdict.reason}).`,
+      });
+    }
+    if (!dailyGhosts) {
+      return reply.code(503).send({
+        error: 'daily_ghosts_unavailable',
+        message: 'Daily ghosts store is unavailable right now.',
+      });
+    }
+    const targetDayKey = parsed.data.dayKey ?? dayKey(nowMs);
+    const { clientId, deliveries, track } = parsed.data;
+    let driverName = parsed.data.name?.trim() || '';
+    if (!driverName) {
+      try {
+        driverName = (store.getPlayerName ? await store.getPlayerName(clientId) : null) ?? '';
+      } catch {
+        // Fall back to deterministic callsign below if profile lookup fails
+      }
+      if (!driverName) driverName = generateDriverCallsign(clientId);
+    }
+    try {
+      const outcome = await saveDailyGhostTrack(dailyGhosts, targetDayKey, clientId, {
+        publicId: publicIdFor(clientId, secret),
+        name: driverName.slice(0, 40),
+        score: Math.round(rawScore),
+        deliveries,
+        track,
+        updatedAt: nowMs,
+      });
+      if (!outcome.ok) {
+        return reply.code(422).send({
+          error: 'invalid_ghost_track',
+          reason: outcome.reason,
+          message: `Daily ghost track rejected (${outcome.reason}).`,
+        });
+      }
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(200).send({
+        ok: true,
+        dayKey: targetDayKey,
+        saved: outcome.saved,
+        entry: outcome.entry,
+      });
+    } catch (err) {
+      req.log.error({ err }, 'daily ghost write failed');
+      return reply.code(503).send({
+        error: 'daily_ghosts_unavailable',
+        message: 'Could not persist Daily ghost track right now.',
+      });
+    }
+  });
+
+  // ---- Wave 2: Shift Commander League (`GET /api/commander/leaderboard`) ----
+  if (commanderBoard) {
+    registerCommanderBoardRoutes(app, { store: commanderBoard, nowFn });
+  } else {
+    app.get('/api/commander/leaderboard', async (_req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).send({
+        error: 'commander_board_unavailable',
+        message: 'Commander League leaderboard is unavailable right now.',
+      });
+    });
+  }
+
+  // ---- Wave 2: Weekly Featured Floor Trial (`GET /api/trials/weekly`) ----
+  app.get('/api/trials/weekly', async (req, reply) => {
+    const trialStore = store.trialGhosts ?? null;
+    if (!trialStore) {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).send({
+        error: 'trials_unavailable',
+        message: 'Weekly Floor Trial leaderboard is unavailable right now.',
+      });
+    }
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const rawLimit =
+      typeof q.limit === 'string' && q.limit.trim()
+        ? Number.parseInt(q.limit, 10)
+        : WEEKLY_TRIAL_BOARD_LIMIT;
+    const limit = Number.isFinite(rawLimit) ? rawLimit : WEEKLY_TRIAL_BOARD_LIMIT;
+    try {
+      const body = await getWeeklyTrialBoard(trialStore, nowFn(), limit);
+      reply.header('Cache-Control', 'no-store');
+      return body;
+    } catch (err) {
+      req.log.error({ err }, 'weekly trial board read failed');
+      return reply.code(503).send({
+        error: 'trials_unavailable',
+        message: 'Weekly Floor Trial leaderboard is unavailable right now.',
+      });
+    }
+  });
+
+  // ---- Wave 2: Co-Op Shift Quota Hall of Fame (`GET /api/coop/hall`) ----
+  app.get('/api/coop/hall', async (req, reply) => {
+    if (!coopHall) {
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(503).send({
+        error: 'coop_hall_unavailable',
+        message: 'Co-Op Hall of Fame is unavailable right now.',
+      });
+    }
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const rawLimit =
+      typeof q.limit === 'string' && q.limit.trim() ? Number.parseInt(q.limit, 10) : 10;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(20, rawLimit)) : 10;
+    const rawSite = typeof q.siteId === 'string' ? q.siteId.trim() : undefined;
+    const siteId = rawSite && isValidSiteId(rawSite) ? rawSite : undefined;
+    try {
+      const entries = await coopHall.listEntries({
+        limit,
+        ...(siteId ? { siteId } : {}),
+      });
+      const body = CoopHallResponseSchema.parse({
+        entries,
+        ...(siteId ? { siteId } : {}),
+        updatedAt: nowFn(),
+      });
+      reply.header('Cache-Control', 'no-store');
+      return body;
+    } catch (err) {
+      req.log.error({ err }, 'coop hall read failed');
+      return reply.code(503).send({
+        error: 'coop_hall_unavailable',
+        message: 'Co-Op Hall of Fame is unavailable right now.',
+      });
+    }
   });
 }

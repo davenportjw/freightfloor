@@ -16,6 +16,7 @@ import { nextLeg } from './navigation.js';
 import { cardsOnCrash, cardsOnStackDrop } from './cards.js';
 import { resetCombo } from './fare.js';
 import { emitHazardRequestIfNeeded } from './brainSeams.js';
+import { onCommanderIncident } from './commander.js';
 
 // ---------- Incidents ----------
 function bump(
@@ -74,6 +75,9 @@ export function dropPalletOnCollision(
     v.nearMissStreak = 0;
     v.incidents++;
     noteRunIncident(v);
+    if (v.isCommanderSquad && v.commanderId) {
+      onCommanderIncident(w, v);
+    }
     v.streak = 0;
     resetCombo(w, v, 'drop');
     v.palletDrops = (v.palletDrops ?? 0) + dropped.length;
@@ -239,6 +243,9 @@ export function incident(
     v.nearMissStreak = 0;
     v.incidents++;
     noteRunIncident(v);
+    if (v.isCommanderSquad && v.commanderId) {
+      onCommanderIncident(w, v);
+    }
     v.streak = 0;
     resetCombo(w, v, 'crash');
     // Boosting into a crash spills ALL cargo; otherwise a 50% chance to drop one pallet.
@@ -400,6 +407,9 @@ export function hazardStep(w: World, dt: number): void {
         v.skids = (v.skids ?? 0) + 1;
         w.totals.skids = (w.totals.skids ?? 0) + 1;
         resetCombo(w, v, 'skid');
+        if (v.isCommanderSquad && v.commanderId) {
+          onCommanderIncident(w, v);
+        }
         emit(
           w,
           'hazard',
@@ -418,6 +428,9 @@ export function hazardStep(w: World, dt: number): void {
         v.skids = (v.skids ?? 0) + 1;
         w.totals.skids = (w.totals.skids ?? 0) + 1;
         resetCombo(w, v, 'skid');
+        if (v.isCommanderSquad && v.commanderId) {
+          onCommanderIncident(w, v);
+        }
         if (v.cargo.length && rng(w) < 0.5) {
           const o = v.cargo.shift()!;
           o.state = 'open';

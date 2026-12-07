@@ -2,9 +2,16 @@ import { FieldValue, Firestore, Timestamp } from '@google-cloud/firestore';
 import { PubSub, type Message, type Subscription } from '@google-cloud/pubsub';
 import type { ArmorReasonCode } from '@warehouse/armor';
 import {
+  CommanderLeaderboardEntrySchema,
+  CoopHallEntrySchema,
+  DAILY_SCORE_TTL_DAYS,
   GEMINI_DECISION_1_PRICE_PER_M_TOKENS,
   GEMINI_DECISION_MODEL,
   GEMINI_FLASH_LITE_PRICE_PER_M_TOKENS,
+  addDays,
+  dayKeyToMs,
+  type CommanderLeaderboardEntry,
+  type CoopHallEntry,
   type CosmeticLoadout,
   type DailyScoreDoc,
   type DecisionKind,
@@ -14,6 +21,12 @@ import {
 } from '@warehouse/protocol';
 import type { WorldSnapshotV5 } from '@warehouse/sim';
 import type { BrainHealth } from './brain.js';
+import {
+  COOP_HALL_MAX_ENTRIES,
+  FirestoreCoopHallStore,
+  MemoryCoopHallStore,
+  type FirestoreLike,
+} from './coopHall.js';
 
 export type SitePhase = Phase;
 export type WorldSnapshot = WorldSnapshotV5;
@@ -259,6 +272,41 @@ export interface PersistenceStore {
    * true when this run became (or tied) the stored best.
    */
   recordDailyScore?(doc: DailyScoreDoc): Promise<boolean>;
+  /** Persist a validated Daily Shift ghost track onto `daily/{dayKey}/daily_scores/{clientId}`. */
+  saveDailyGhostTrack?(
+    dayKey: string,
+    clientId: string,
+    record: {
+      publicId: string;
+      name: string;
+      pts: number;
+      deliveries: number;
+      track: string;
+      updatedAt: number;
+    },
+  ): Promise<{ saved: boolean }>;
+  /** Persist a completed Co-Op Shift Quota wave run into `coop_hall`. */
+  recordCoopHallEntry?(entry: CoopHallEntry): Promise<CoopHallEntry>;
+  /** List top Co-Op Shift Quota Hall of Fame entries. */
+  listCoopHall?(limit?: number, siteId?: SiteId): Promise<CoopHallEntry[]>;
+  /** Atomically record a Shift Commander best score into `commander_scores/{clientId}`. */
+  recordCommanderScore?(
+    clientId: string,
+    entry: CommanderLeaderboardEntry,
+  ): Promise<{ improved: boolean; best: CommanderLeaderboardEntry }>;
+  /** List top Shift Commander League scores. */
+  getCommanderLeaderboard?(limit?: number, siteId?: SiteId): Promise<CommanderLeaderboardEntry[]>;
+}
+
+/** Higher Commander score first; ties break by ordersPerHr, onTimePct, fewer incidents, earlier endedAt. */
+function compareCommanderBest(a: CommanderLeaderboardEntry, b: CommanderLeaderboardEntry): number {
+  return (
+    b.score - a.score ||
+    b.ordersPerHr - a.ordersPerHr ||
+    b.onTimePct - a.onTimePct ||
+    (a.incidents ?? 0) - (b.incidents ?? 0) ||
+    (a.endedAt ?? 0) - (b.endedAt ?? 0)
+  );
 }
 
 /** A higher score wins; ties keep the earlier run. */
@@ -329,6 +377,15 @@ export class InMemoryPersistenceStore implements PersistenceStore {
   private readonly players = new Map<string, PlayerProfileDoc>();
   /** Daily scores keyed by `${dayKey}/${clientId}`. */
   public readonly dailyScores = new Map<string, DailyScoreDoc>();
+  /** Daily ghost tracks keyed by `${dayKey}/${clientId}`. */
+  public readonly dailyGhosts = new Map<
+    string,
+    { publicId: string; name: string; pts: number; deliveries: number; track: string; updatedAt: number }
+  >();
+  /** Co-Op Hall of Fame store (`coop_hall`). */
+  public readonly coopHall = new MemoryCoopHallStore();
+  /** Shift Commander League best scores keyed by `clientId`. */
+  public readonly commanderScores = new Map<string, CommanderLeaderboardEntry>();
   private readonly decisionJournals = new Map<SiteId, DecisionJournalEntry[]>();
   private readonly armorJournals = new Map<SiteId, ArmorJournalEntry[]>();
   private readonly budgets = new Map<string, BudgetDayDoc>();
@@ -458,6 +515,66 @@ export class InMemoryPersistenceStore implements PersistenceStore {
     return true;
   }
 
+  async saveDailyGhostTrack(
+    dayKey: string,
+    clientId: string,
+    record: {
+      publicId: string;
+      name: string;
+      pts: number;
+      deliveries: number;
+      track: string;
+      updatedAt: number;
+    },
+  ): Promise<{ saved: boolean }> {
+    const key = `${dayKey}/${clientId}`;
+    const prevGhost = this.dailyGhosts.get(key);
+    const prevScore = this.dailyScores.get(key);
+    const bestPrevPts = Math.max(prevGhost?.pts ?? -1, prevScore?.pts ?? -1);
+    if (bestPrevPts >= 0 && record.pts < bestPrevPts) {
+      return { saved: false };
+    }
+    this.dailyGhosts.set(key, { ...record });
+    return { saved: true };
+  }
+
+  async recordCoopHallEntry(entry: CoopHallEntry): Promise<CoopHallEntry> {
+    const validated = CoopHallEntrySchema.parse(entry);
+    return this.coopHall.saveEntry(validated, COOP_HALL_MAX_ENTRIES);
+  }
+
+  async listCoopHall(limit = 10, siteId?: SiteId): Promise<CoopHallEntry[]> {
+    return this.coopHall.listEntries({ limit, ...(siteId ? { siteId } : {}) });
+  }
+
+  async recordCommanderScore(
+    clientId: string,
+    entry: CommanderLeaderboardEntry,
+  ): Promise<{ improved: boolean; best: CommanderLeaderboardEntry }> {
+    const validated = CommanderLeaderboardEntrySchema.parse(entry);
+    const { rank: _ignored, ...clean } = validated;
+    const prev = this.commanderScores.get(clientId);
+    if (prev && compareCommanderBest(prev, clean) <= 0) {
+      if (prev.name !== clean.name) {
+        const updated = { ...prev, name: clean.name };
+        this.commanderScores.set(clientId, updated);
+        return { improved: false, best: { ...updated } };
+      }
+      return { improved: false, best: { ...prev } };
+    }
+    this.commanderScores.set(clientId, clean);
+    return { improved: true, best: { ...clean } };
+  }
+
+  async getCommanderLeaderboard(limit = 20, siteId?: SiteId): Promise<CommanderLeaderboardEntry[]> {
+    const rows = [...this.commanderScores.values()]
+      .filter((r) => !siteId || r.siteId === siteId)
+      .sort(compareCommanderBest)
+      .slice(0, Math.max(1, limit))
+      .map((r, i) => ({ ...r, rank: i + 1 }));
+    return rows;
+  }
+
   async appendDecisionJournal(siteId: SiteId, entry: DecisionJournalEntry): Promise<void> {
     let list = this.decisionJournals.get(siteId);
     if (!list) {
@@ -581,6 +698,7 @@ export class CloudPersistenceStore implements PersistenceStore {
   private readonly suffix: string;
   private readonly transfersTopic: string;
   private readonly fallback = new InMemoryPersistenceStore();
+  private readonly coopHallStore: FirestoreCoopHallStore;
   private readonly budgetFlushIntervalMs: number;
   private readonly budgetCacheTtlMs: number;
   /** Usage recorded locally but not yet written to Firestore, keyed by UTC day. */
@@ -602,6 +720,10 @@ export class CloudPersistenceStore implements PersistenceStore {
       opts.transfersTopic ?? process.env.TRANSFERS_TOPIC ?? `site-transfers${this.suffix}`;
     this.db = opts.firestore ?? new Firestore({ projectId, ignoreUndefinedProperties: true });
     this.pubsub = opts.pubsub ?? new PubSub({ projectId });
+    this.coopHallStore = new FirestoreCoopHallStore({
+      firestore: this.db as unknown as FirestoreLike,
+      suffix: this.suffix,
+    });
   }
 
   private colName(base: string): string {
@@ -734,6 +856,105 @@ export class CloudPersistenceStore implements PersistenceStore {
       tx.set(ref, { ...doc, expireAt: Timestamp.fromMillis(doc.expireAt) });
       return true;
     });
+  }
+
+  async saveDailyGhostTrack(
+    dayKey: string,
+    clientId: string,
+    record: {
+      publicId: string;
+      name: string;
+      pts: number;
+      deliveries: number;
+      track: string;
+      updatedAt: number;
+    },
+  ): Promise<{ saved: boolean }> {
+    const ref = this.db
+      .collection(this.colName('daily'))
+      .doc(dayKey)
+      .collection('daily_scores')
+      .doc(clientId);
+    const expireAtMs = dayKeyToMs(addDays(dayKey, DAILY_SCORE_TTL_DAYS));
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const prev = snap.exists ? (snap.data() as { pts?: number; deliveries?: number }) : null;
+      if (prev && typeof prev.pts === 'number' && record.pts < prev.pts) {
+        return { saved: false };
+      }
+      tx.set(
+        ref,
+        {
+          dayKey,
+          clientId,
+          publicId: record.publicId,
+          name: record.name,
+          pts: Math.round(record.pts),
+          deliveries: Math.max(
+            record.deliveries,
+            prev && prev.pts === record.pts && typeof prev.deliveries === 'number'
+              ? prev.deliveries
+              : 0,
+          ),
+          track: record.track,
+          updatedAt: record.updatedAt,
+          expireAt: Timestamp.fromMillis(expireAtMs),
+        },
+        { merge: true },
+      );
+      return { saved: true };
+    });
+  }
+
+  async recordCoopHallEntry(entry: CoopHallEntry): Promise<CoopHallEntry> {
+    const validated = CoopHallEntrySchema.parse(entry);
+    return this.coopHallStore.saveEntry(validated, COOP_HALL_MAX_ENTRIES);
+  }
+
+  async listCoopHall(limit = 10, siteId?: SiteId): Promise<CoopHallEntry[]> {
+    return this.coopHallStore.listEntries({ limit, ...(siteId ? { siteId } : {}) });
+  }
+
+  async recordCommanderScore(
+    clientId: string,
+    entry: CommanderLeaderboardEntry,
+  ): Promise<{ improved: boolean; best: CommanderLeaderboardEntry }> {
+    const validated = CommanderLeaderboardEntrySchema.parse(entry);
+    const { rank: _ignored, ...clean } = validated;
+    const ref = this.db.collection(this.colName('commander_scores')).doc(clientId);
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const rawPrev = snap.exists ? snap.data() : null;
+      const parsedPrev = rawPrev ? CommanderLeaderboardEntrySchema.safeParse(rawPrev) : null;
+      const prev = parsedPrev?.success ? parsedPrev.data : null;
+      if (prev && compareCommanderBest(prev, clean) <= 0) {
+        if (prev.name !== clean.name) {
+          tx.set(ref, { name: clean.name }, { merge: true });
+        }
+        return { improved: false, best: { ...prev, name: clean.name } };
+      }
+      tx.set(ref, { ...clean });
+      return { improved: true, best: { ...clean } };
+    });
+  }
+
+  async getCommanderLeaderboard(limit = 20, siteId?: SiteId): Promise<CommanderLeaderboardEntry[]> {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const fetchLimit = siteId ? Math.min(250, Math.max(safeLimit * 4, 40)) : safeLimit;
+    const snap = await this.db
+      .collection(this.colName('commander_scores'))
+      .orderBy('score', 'desc')
+      .limit(fetchLimit)
+      .get();
+    const rows: CommanderLeaderboardEntry[] = [];
+    for (const doc of snap.docs) {
+      const parsed = CommanderLeaderboardEntrySchema.safeParse(doc.data());
+      if (!parsed.success) continue;
+      if (siteId && parsed.data.siteId !== siteId) continue;
+      rows.push(parsed.data);
+    }
+    rows.sort(compareCommanderBest);
+    return rows.slice(0, safeLimit).map((r, i) => ({ ...r, rank: i + 1 }));
   }
 
   async appendDecisionJournal(siteId: SiteId, entry: DecisionJournalEntry): Promise<void> {

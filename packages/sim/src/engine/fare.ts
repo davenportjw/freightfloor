@@ -257,7 +257,7 @@ export function startDriverRun(w: World, v: Vehicle, mode: RunMode = 'blitz'): v
  * opening cards never burns run time.
  */
 export function startBlitzClock(w: World, v: Vehicle): void {
-  if (!isTimedRun(v.runMode) || v.runStartedAt !== null || v.runFinished || v.wheelPaused) return;
+  if (!isTimedRun(v.runMode) || v.runMode === 'heat' || v.runStartedAt !== null || v.runFinished || v.wheelPaused) return;
   // A Daily belongs to the UTC day its clock starts on. If midnight passed between the deal
   // and the first input, switch to the new day and re-deal its hand before the clock runs.
   if (v.runMode === 'daily' && v.dailyKey !== worldDayKey(w)) {

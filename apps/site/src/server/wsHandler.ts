@@ -2,6 +2,7 @@ import { WebSocket, type RawData } from 'ws';
 import {
   ClientMessageSchema,
   DEFAULT_COSMETIC_LOADOUT,
+  HeatRoomCodeSchema,
   HonkMessageSchema,
   MAX_WS_FRAME_BYTES,
   SetChassisMessageSchema,
@@ -17,15 +18,24 @@ import { checkFrameSize, validateDisplayName } from '@warehouse/armor';
 import {
   BLITZ_DURATION_MIN,
   CHASSIS_SPECS,
+  MAX_ACTIVE_COMMANDERS_PER_SITE,
   SKILLS,
   TICK_MIN,
   applyAgentDirective,
   applyClientInputSlice,
   chooseOrder,
+  cleanupCommanderRun,
+  countActiveCommanderRuns,
+  createOrJoinHeatRoom,
+  decodeGhost,
   extractRunNumber,
+  getCommanderRun,
   getVehicleSlipVel,
   humanInteract,
+  issueCommanderOrder,
   keepCards,
+  leaveHeatRoom,
+  normalizeHeatRoomCode,
   release,
   releaseWheel,
   removePlayerVehicle,
@@ -34,7 +44,11 @@ import {
   setPhase,
   setVehicleAutopilot,
   spawnPlayerVehicle,
+  startCommanderRun,
+  startCoopWave,
+  startHeatRoom,
   takeWheel,
+  voteCoopPerk,
   type Card,
   type RunMode,
   type SimEvent,
@@ -74,7 +88,7 @@ import {
   resolveClientIp,
   verifyInitialJoinTicket,
 } from './auth.js';
-import type { DeltaEncoder } from './deltaEncoder.js';
+import { dailyBoardName, type DeltaEncoder } from './deltaEncoder.js';
 import type { SiteLifecycle } from './lifecycle.js';
 
 export interface WsHandler {
@@ -98,6 +112,7 @@ export function createWsHandler(
   const {
     siteId,
     ticketSecret,
+    toPublicId,
     requireProxyAuth,
     enableRackLiftMinigame,
     inputLeaseMs,
@@ -125,12 +140,97 @@ export function createWsHandler(
   const lastHonkAtMs = new Map<string, number>();
   const lastCosmeticsAtMs = new Map<string, number>();
   const lastChassisAtMs = new Map<string, number>();
+  const lastWave2ActionAtMs = new Map<string, number>();
+  const recentDailyRuns = new Map<
+    string,
+    { dayKey: string; pts: number; deliveries: number; finishedAtMs: number }
+  >();
+
+  const WAVE2_ACTION_COOLDOWN_MS = 1_000;
+  const DAILY_GHOST_MAX_FRAME_BYTES = 26 * 1024;
+  const DAILY_GHOST_MAX_TRACK_BYTES = 24_000;
+  const DAILY_GHOST_MAX_SAMPLES = 2_500;
+  const DAILY_GHOST_MAX_STEP = 3.5;
+  const DAILY_GHOST_MAX_COORD = 128;
+  const RECENT_DAILY_RUN_TTL_MS = 10 * 60 * 1000;
 
   function pruneCooldownMap(map: Map<string, number>, nowMs: number, windowMs: number): void {
     if (map.size <= 1000) return;
     for (const [cid, ts] of map.entries()) {
       if (nowMs - ts >= windowMs) map.delete(cid);
     }
+  }
+
+  function checkWave2RateLimit(conn: ConnectedClient, action: string, nowMs: number): boolean {
+    const key = `${conn.clientId}:${action}`;
+    const prev = lastWave2ActionAtMs.get(key);
+    if (prev !== undefined && nowMs - prev < WAVE2_ACTION_COOLDOWN_MS) {
+      sendTo(conn.socket, {
+        type: 'error',
+        code: 'rate_limited',
+        message: `Rate limit active for ${action} (1 request per second).`,
+      });
+      return false;
+    }
+    pruneCooldownMap(lastWave2ActionAtMs, nowMs, WAVE2_ACTION_COOLDOWN_MS);
+    lastWave2ActionAtMs.set(key, nowMs);
+    return true;
+  }
+
+  function rememberDailyRun(clientId: string, v: Vehicle, nowMs: number): void {
+    if (v.runMode !== 'daily' || !v.dailyKey || !v.human || v.isBot) return;
+    if (recentDailyRuns.size > 1000) {
+      for (const [cid, rec] of recentDailyRuns.entries()) {
+        if (nowMs - rec.finishedAtMs > RECENT_DAILY_RUN_TTL_MS) recentDailyRuns.delete(cid);
+      }
+    }
+    const pts = Math.max(0, Math.round(v.runPts ?? v.sPts ?? 0));
+    const deliveries = Math.max(0, Math.floor(v.runDeliveries ?? 0));
+    const prev = recentDailyRuns.get(clientId);
+    if (!prev || prev.dayKey !== v.dailyKey || pts >= prev.pts) {
+      recentDailyRuns.set(clientId, {
+        dayKey: v.dailyKey,
+        pts,
+        deliveries,
+        finishedAtMs: nowMs,
+      });
+    }
+  }
+
+  function validateGhostPayload(encoded: string): { ok: true } | { ok: false; reason: string } {
+    if (!encoded || encoded.length > DAILY_GHOST_MAX_TRACK_BYTES || Buffer.byteLength(encoded, 'utf8') > DAILY_GHOST_MAX_TRACK_BYTES) {
+      return { ok: false, reason: 'track_too_large' };
+    }
+    let track;
+    try {
+      track = decodeGhost(encoded, DAILY_GHOST_MAX_SAMPLES);
+    } catch {
+      return { ok: false, reason: 'corrupt_track' };
+    }
+    const n = track.x.length;
+    if (n < 2) return { ok: false, reason: 'track_too_short' };
+    for (let i = 0; i < n; i++) {
+      const x = track.x[i];
+      const y = track.y[i];
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > DAILY_GHOST_MAX_COORD || y < 0 || y > DAILY_GHOST_MAX_COORD) {
+        return { ok: false, reason: 'coord_out_of_bounds' };
+      }
+      const stack = track.stack[i];
+      if (!Number.isFinite(stack) || stack < 0 || stack > 7) {
+        return { ok: false, reason: 'bad_stack' };
+      }
+      if (i > 0) {
+        const step = Math.hypot(x - track.x[i - 1], y - track.y[i - 1]);
+        if (!Number.isFinite(step) || step > DAILY_GHOST_MAX_STEP) {
+          return { ok: false, reason: 'implausible_step' };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  function isPublicHeatCode(code: string): boolean {
+    return /^PUB[A-Z0-9]{3}$/.test(code);
   }
 
   async function hydrateDriverCosmetics(conn: ConnectedClient, vid: string): Promise<void> {
@@ -187,6 +287,16 @@ export function createWsHandler(
     const incidents = Math.round(v.runIncidents ?? v.incidents ?? 0);
     const bestStreak = Math.round(v.bestStreak ?? v.streak ?? 0);
     const runMode: RunMode = v.runMode ?? 'blitz';
+
+    rememberDailyRun(clientId, v, nowMs);
+
+    // Clean up phantom heat membership on non-podium evictions (preserve finished podium standings).
+    if (v.heatRoomCode) {
+      const room = world.heatRooms?.[v.heatRoomCode];
+      if (!room || room.phase !== 'podium') {
+        leaveHeatRoom(world, toPublicId(clientId), v);
+      }
+    }
 
     if (v.isPlayerVehicle) {
       removePlayerVehicle(world, clientId);
@@ -548,6 +658,25 @@ export function createWsHandler(
         conn.vid = vehicle.id;
         conn.role = 'driver';
         conn.playerId = vehicle.playerOpaqueId || `P${world.nextPlayerSeq}`;
+        // Bind vehicle.playerOpaqueId to opaque HMAC publicId so Heat room lookups match wire publicIds.
+        vehicle.playerOpaqueId = toPublicId(conn.clientId);
+        if (payload.roomCode && !conn.isBot && !conn.externalAgent) {
+          const normCode = normalizeHeatRoomCode(payload.roomCode);
+          if (HeatRoomCodeSchema.safeParse(normCode).success) {
+            world.wallMs = nowMs;
+            const joined = createOrJoinHeatRoom(world, {
+              roomCode: normCode,
+              publicId: toPublicId(conn.clientId),
+              name: conn.name,
+              isPublic: isPublicHeatCode(normCode),
+              vehicle,
+            });
+            if (joined.ok) {
+              vehicle.runMode = 'heat';
+              conn.runMode = 'heat';
+            }
+          }
+        }
         if (!conn.isBot && !conn.externalAgent) {
           spawnedHumanVid = vehicle.id;
         }
@@ -592,7 +721,21 @@ export function createWsHandler(
         ? Buffer.concat(rawData)
         : Buffer.from(rawData);
 
-    const sizeCheck = checkFrameSize(buf, MAX_WS_FRAME_BYTES);
+    const allowLargeGhostFrame = (() => {
+      if (buf.byteLength <= MAX_WS_FRAME_BYTES || buf.byteLength > DAILY_GHOST_MAX_FRAME_BYTES) {
+        return false;
+      }
+      try {
+        const preview = JSON.parse(buf.toString('utf8')) as { type?: unknown } | null;
+        return Boolean(preview && typeof preview === 'object' && preview.type === 'submitDailyGhost');
+      } catch {
+        return false;
+      }
+    })();
+
+    const sizeCheck = allowLargeGhostFrame
+      ? checkFrameSize(buf, DAILY_GHOST_MAX_FRAME_BYTES)
+      : checkFrameSize(buf, MAX_WS_FRAME_BYTES);
     if (!sizeCheck.ok) {
       // Keep `conn` tracked so the socket 'close' handler releases its vehicle
       // (deleting here made the close handler skip cleanup -> ghost vehicles).
@@ -774,6 +917,7 @@ export function createWsHandler(
                 applyCarryOverToVehicle(conn, vehicle, verified.payload);
                 conn.vid = vehicle.id;
                 conn.role = 'driver';
+                vehicle.playerOpaqueId = toPublicId(conn.clientId);
                 if (!conn.isBot && !conn.externalAgent) {
                   await hydrateDriverCosmetics(conn, vehicle.id);
                 }
@@ -837,6 +981,7 @@ export function createWsHandler(
               movementPressed &&
               !v.runFinished &&
               isTimedRun(v.runMode) &&
+              v.runMode !== 'heat' &&
               v.runStartedAt === null
             ) {
               if (v.runEndsAt == null) {
@@ -960,6 +1105,8 @@ export function createWsHandler(
           });
           return;
         }
+        const takenV = world.vehicles.find((x) => x.id === msg.vid);
+        if (takenV) takenV.playerOpaqueId = toPublicId(conn.clientId);
         conn.vid = msg.vid;
         conn.role = 'driver';
         conn.lastInputAtMs = nowMs;
@@ -1053,8 +1200,16 @@ export function createWsHandler(
 
       case 'setRunMode': {
         conn.lastHumanActivityAt = nowMs;
+        const curV = conn.vid ? world.vehicles.find((x) => x.id === conn.vid && x.human) : null;
+        if (curV) {
+          rememberDailyRun(conn.clientId, curV, nowMs);
+          if (curV.heatRoomCode && msg.mode !== 'heat') {
+            leaveHeatRoom(world, toPublicId(conn.clientId), curV);
+          }
+        }
         setDriverRunMode(world, conn.clientId, msg.mode);
-        delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+        conn.runMode = msg.mode;
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
         break;
       }
 
@@ -1323,6 +1478,8 @@ export function createWsHandler(
         );
 
         removePlayerVehicle(world, conn.clientId);
+        leaveHeatRoom(world, toPublicId(conn.clientId), v ?? undefined);
+        cleanupCommanderRun(world, conn.clientId);
         for (const c of clients) {
           if (c.authenticated && c.clientId === conn.clientId) {
             c.vid = null;
@@ -1718,6 +1875,8 @@ export function createWsHandler(
           });
           return;
         }
+        leaveHeatRoom(world, toPublicId(conn.clientId));
+        cleanupCommanderRun(world, conn.clientId);
         removePlayerVehicle(world, conn.clientId);
         for (const c of clients) {
           if (c.authenticated && c.clientId === conn.clientId) {
@@ -1727,6 +1886,416 @@ export function createWsHandler(
         }
         broadcast(delta.buildPresenceMessage());
         lifecycle.scheduleHeartbeatFlush();
+        break;
+      }
+
+      case 'startCoopWave': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Co-Op Shift Quota Waves are available to human drivers only.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'startCoopWave', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+        if (world.phase === 'break' || world.phase === 'winding_down') {
+          setPhase(world, 'running');
+          ctx.lastBroadcastPhase = world.phase;
+        }
+        const v = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        if (v) {
+          if (v.heatRoomCode) leaveHeatRoom(world, toPublicId(conn.clientId), v);
+          if (v.runMode !== 'coop' || v.runFinished) {
+            setDriverRunMode(world, v, 'coop');
+          }
+          conn.runMode = 'coop';
+        }
+        if (!world.coopWave || !world.coopWave.active) {
+          startCoopWave(world, 1);
+        }
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'voteCoopPerk': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Only human players can vote on Co-Op perks.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'voteCoopPerk', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+        const voted = voteCoopPerk(world, toPublicId(conn.clientId), msg.mutator);
+        if (!voted.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: voted.reason || 'vote_coop_perk_failed',
+            message:
+              voted.reason === 'not_in_intermission'
+                ? 'Perk voting is only open during Co-Op intermission.'
+                : voted.reason === 'coop_inactive'
+                  ? 'No active Co-Op wave on this shard.'
+                  : 'That perk is not in the current Co-Op vote options.',
+          });
+          break;
+        }
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'joinHeatRoom': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Blitz Heats are available to human drivers only.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'joinHeatRoom', nowMs)) break;
+        const normCode = normalizeHeatRoomCode(msg.roomCode);
+        if (!HeatRoomCodeSchema.safeParse(normCode).success || !/^[A-Z0-9_-]{4,12}$/.test(normCode)) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_room_code',
+            message: 'Room code must be 4–12 uppercase letters or digits.',
+          });
+          break;
+        }
+        const v =
+          conn.role === 'driver' && conn.vid
+            ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+            : null;
+        if (!v) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'no_active_vehicle',
+            message: 'You need an active driver seat to join a Blitz Heat room.',
+          });
+          break;
+        }
+        conn.lastHumanActivityAt = nowMs;
+        v.playerOpaqueId = toPublicId(conn.clientId);
+        world.wallMs = nowMs;
+        const res = createOrJoinHeatRoom(world, {
+          roomCode: normCode,
+          publicId: toPublicId(conn.clientId),
+          name: conn.name,
+          isPublic: isPublicHeatCode(normCode),
+          vehicle: v,
+        });
+        if (!res.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: res.reason || 'join_heat_failed',
+            message:
+              res.reason === 'room_full'
+                ? `Heat room ${normCode} is full.`
+                : res.reason === 'heat_already_started'
+                  ? `Heat room ${normCode} is already underway.`
+                  : `Could not join Heat room ${normCode}.`,
+          });
+          break;
+        }
+        v.runMode = 'heat';
+        conn.runMode = 'heat';
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'leaveHeatRoom': {
+        if (!checkWave2RateLimit(conn, 'leaveHeatRoom', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+        const v = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        leaveHeatRoom(world, toPublicId(conn.clientId), v ?? undefined);
+        if (v && v.runMode === 'heat' && !v.runFinished && v.runStartedAt === null) {
+          v.runMode = 'blitz';
+          conn.runMode = 'blitz';
+        }
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'startHeatRoom': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Only human room hosts can start a Blitz Heat.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'startHeatRoom', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+        const normCode = normalizeHeatRoomCode(msg.roomCode);
+        const res = startHeatRoom(world, normCode, toPublicId(conn.clientId));
+        if (!res.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: res.reason || 'start_heat_failed',
+            message:
+              res.reason === 'not_host'
+                ? 'Only the room host can start this Blitz Heat.'
+                : res.reason === 'room_not_found'
+                  ? `Heat room ${normCode} was not found.`
+                  : res.reason === 'not_in_lobby'
+                    ? `Heat room ${normCode} has already started.`
+                    : `Could not start Heat room ${normCode}.`,
+          });
+          break;
+        }
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'startCommanderRun': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Shift Commander Mode is available to human players only.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'startCommanderRun', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+
+        const existingRun = getCommanderRun(world, conn.clientId);
+        if (existingRun && existingRun.active && !existingRun.finished) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_already_active',
+            message: 'You already have an active Shift Commander squad on this site.',
+          });
+          break;
+        }
+        if (countActiveCommanderRuns(world) >= MAX_ACTIVE_COMMANDERS_PER_SITE) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_limit_reached',
+            message: `Maximum active Shift Commanders (${MAX_ACTIVE_COMMANDERS_PER_SITE}) reached on this site.`,
+          });
+          break;
+        }
+
+        // Release personal driver seat so Shift Commander squads never double-dip human driver slots.
+        const currentV = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        let releasedSeat = false;
+        if (currentV) {
+          if (currentV.heatRoomCode) {
+            leaveHeatRoom(world, toPublicId(conn.clientId), currentV);
+          }
+          rememberDailyRun(conn.clientId, currentV, nowMs);
+          if (currentV.sPts > 0 || currentV.deliveries > 0) {
+            void lifecycle.persistVehicleStats(
+              conn.clientId,
+              conn.name,
+              conn.isBot,
+              currentV,
+              0,
+              nowMs,
+            );
+          }
+          if (currentV.isPlayerVehicle) {
+            removePlayerVehicle(world, conn.clientId);
+          } else {
+            release(world, currentV.id);
+          }
+          runMasteryTracker.clear(currentV.id);
+          releasedSeat = true;
+        }
+        for (const c of clients) {
+          if (c.authenticated && c.clientId === conn.clientId) {
+            if (c.vid !== null || c.role !== 'spectator') releasedSeat = true;
+            c.vid = null;
+            c.role = 'spectator';
+            c.runMode = 'commander';
+          }
+        }
+
+        if (world.phase === 'break' || world.phase === 'winding_down') {
+          setPhase(world, 'running');
+          ctx.lastBroadcastPhase = world.phase;
+        }
+
+        const started = startCommanderRun(world, {
+          commanderId: conn.clientId,
+          commanderPublicId: toPublicId(conn.clientId),
+          commanderName: conn.name,
+          trucks: msg.trucks,
+        });
+        if (!started.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_start_failed',
+            message: started.error,
+          });
+          if (releasedSeat) {
+            broadcast(delta.buildPresenceMessage());
+            lifecycle.scheduleHeartbeatFlush();
+          }
+          break;
+        }
+
+        if (releasedSeat) {
+          broadcast(delta.buildPresenceMessage());
+          lifecycle.scheduleHeartbeatFlush();
+        }
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'commanderOrder': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Shift Commander orders are available to human commanders only.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'commanderOrder', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+        const ordered = issueCommanderOrder(world, conn.clientId, msg.vid, msg.directive);
+        if (!ordered.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_order_failed',
+            message: ordered.error,
+          });
+          break;
+        }
+        sendTo(conn.socket, {
+          type: 'commandEcho',
+          text: ordered.directive.summary || `Commander order applied to ${ordered.vid}`,
+          parsed: {
+            action: 'commanderOrder',
+            vid: ordered.vid,
+            echo: ordered.directive.summary || `Updated ${ordered.vid}`,
+          },
+          executed: true,
+          directive: ordered.directive,
+        });
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
+        break;
+      }
+
+      case 'submitDailyGhost': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'external_agent_forbidden',
+            message: 'Daily Shift ghost submissions are available to human drivers only.',
+          });
+          break;
+        }
+        if (!checkWave2RateLimit(conn, 'submitDailyGhost', nowMs)) break;
+        conn.lastHumanActivityAt = nowMs;
+
+        // Match against caller's live or recently finished Daily Shift run for `msg.dayKey`.
+        const liveV = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human && !x.isBot)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                !x.isBot &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        let runPts: number | null = null;
+        let runDeliveries = 0;
+        if (liveV && liveV.runMode === 'daily' && liveV.dailyKey === msg.dayKey) {
+          runPts = Math.max(0, Math.round(liveV.runPts ?? liveV.sPts ?? 0));
+          runDeliveries = Math.max(0, Math.floor(liveV.runDeliveries ?? 0));
+        } else {
+          const recent = recentDailyRuns.get(conn.clientId);
+          if (
+            recent &&
+            recent.dayKey === msg.dayKey &&
+            nowMs - recent.finishedAtMs <= RECENT_DAILY_RUN_TTL_MS
+          ) {
+            runPts = recent.pts;
+            runDeliveries = recent.deliveries;
+          }
+        }
+        if (runPts === null) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_daily_run',
+            message: `No active or recent Daily Shift run matches dayKey ${msg.dayKey}.`,
+          });
+          break;
+        }
+
+        const trackVerdict = validateGhostPayload(msg.track);
+        if (!trackVerdict.ok) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_ghost_track',
+            message: `Daily ghost track rejected (${trackVerdict.reason}).`,
+          });
+          break;
+        }
+
+        if (!persistence.saveDailyGhostTrack) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'daily_ghost_unavailable',
+            message: 'Daily ghost persistence is unavailable on this shard.',
+          });
+          break;
+        }
+
+        try {
+          const result = await persistence.saveDailyGhostTrack(msg.dayKey, conn.clientId, {
+            publicId: toPublicId(conn.clientId),
+            name: dailyBoardName(conn.name),
+            pts: runPts,
+            deliveries: runDeliveries,
+            track: msg.track,
+            updatedAt: nowMs,
+          });
+          sendTo(conn.socket, {
+            type: 'commandEcho',
+            text: result.saved ? `Daily ghost saved (${msg.dayKey})` : `Daily ghost recorded (${msg.dayKey})`,
+            parsed: {
+              action: 'submitDailyGhost',
+              dayKey: msg.dayKey,
+              saved: result.saved,
+              score: runPts,
+            },
+            executed: true,
+          });
+        } catch (err) {
+          logAsyncError(siteId, 'daily ghost persist', err);
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'daily_ghost_unavailable',
+            message: 'Failed to persist Daily ghost track.',
+          });
+        }
         break;
       }
     }
@@ -1830,12 +2399,22 @@ export function createWsHandler(
               c.role === 'driver' &&
               c.vid,
           );
+          const stillConnected = Array.from(clients).some(
+            (c) => c.authenticated && c.clientId === conn.clientId,
+          );
+          let wave2Cleaned = false;
           if (!stillDriving) {
             const v = world.vehicles.find(
               (x) =>
                 x.ownerClientId === conn.clientId ||
                 x.controlledByClientId === conn.clientId,
             );
+            if (v) {
+              rememberDailyRun(conn.clientId, v, Date.now());
+              if (leaveHeatRoom(world, toPublicId(conn.clientId), v).ok) {
+                wave2Cleaned = true;
+              }
+            }
             if (v && (v.sPts > 0 || v.deliveries > 0)) {
               void lifecycle.persistVehicleStats(
                 conn.clientId,
@@ -1856,6 +2435,17 @@ export function createWsHandler(
             if (conn.externalAgent) {
               recentExternalDisconnects.set(conn.clientId, Date.now());
             }
+          }
+          if (!stillConnected) {
+            if (leaveHeatRoom(world, toPublicId(conn.clientId)).ok) {
+              wave2Cleaned = true;
+            }
+            if (cleanupCommanderRun(world, conn.clientId)) {
+              wave2Cleaned = true;
+            }
+          }
+          if (wave2Cleaned) {
+            delta.broadcastDelta(pendingEvents.splice(0), false, Date.now());
           }
           broadcast(delta.buildPresenceMessage());
           lifecycle.scheduleHeartbeatFlush();

@@ -56,7 +56,7 @@ import { buildSiteBayWindows } from './siteRules.js';
 // ---------- Shift / day rollover ----------
 export function leaderboard(w: World) {
   const activeRows = w.vehicles
-    .filter((v) => !v.isBot)
+    .filter((v) => !v.isBot && !v.isCommanderSquad)
     .map((v) => {
       const info = v.human ? parseDriverRunInfo(v.driver || v.id) : null;
       const shipped = v.human ? Math.max(v.runDeliveries ?? 0, v.sShipped ?? 0) : v.sShipped;
@@ -411,6 +411,10 @@ export function createWorld(
     activeCrisis: null,
     nextCrisisAt: undefined,
     bayWindows: buildSiteBayWindows({ siteId, map }),
+    coopWave: null,
+    coopVotes: {},
+    heatRooms: {},
+    commanderRuns: {},
   };
   w.rng = () => rng(w);
 
@@ -505,6 +509,10 @@ export function serialize(w: World): WorldSnapshotV5 {
     activeCrisis: w.activeCrisis ? structuredClone(w.activeCrisis) : null,
     nextCrisisAt: w.nextCrisisAt,
     bayWindows: w.bayWindows ? structuredClone(w.bayWindows) : undefined,
+    coopWave: w.coopWave ? structuredClone(w.coopWave) : null,
+    coopVotes: w.coopVotes ? { ...w.coopVotes } : {},
+    heatRooms: w.heatRooms ? structuredClone(w.heatRooms) : {},
+    commanderRuns: w.commanderRuns ? structuredClone(w.commanderRuns) : {},
   };
 }
 
@@ -614,6 +622,9 @@ export function restore(snap: WorldSnapshotV5): World {
       nearMissCooldowns: sv.nearMissCooldowns ? { ...sv.nearMissCooldowns } : {},
       buzzerGraceUntil: sv.buzzerGraceUntil,
       honkAt: sv.honkAt,
+      heatRoomCode: sv.heatRoomCode ?? null,
+      commanderId: sv.commanderId ?? null,
+      isCommanderSquad: Boolean(sv.isCommanderSquad),
       target: rawTarget
         ? {
             ...rawTarget,
@@ -748,6 +759,10 @@ export function restore(snap: WorldSnapshotV5): World {
     bayWindows: snap.bayWindows
       ? structuredClone(snap.bayWindows)
       : buildSiteBayWindows({ siteId, map }),
+    coopWave: snap.coopWave ? structuredClone(snap.coopWave) : null,
+    coopVotes: snap.coopVotes ? { ...snap.coopVotes } : {},
+    heatRooms: snap.heatRooms ? structuredClone(snap.heatRooms) : {},
+    commanderRuns: snap.commanderRuns ? structuredClone(snap.commanderRuns) : {},
   };
   w.rng = () => rng(w);
 

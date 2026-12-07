@@ -316,4 +316,78 @@ export {
   on,
 } from './engine/lifecycle.js';
 export type { CreateWorldOptions } from './engine/lifecycle.js';
+export {
+  COOP_BASE_QUOTA_W1,
+  COOP_QUOTA_STEP,
+  COOP_INTERMISSION_MIN,
+  COOP_MAX_ACTIVE_MUTATORS,
+  COOP_VOTE_OPTION_COUNT,
+  COOP_WAVE_CLEAR_BONUS_PER_WAVE,
+  COOP_MIN_WAVE_DURATION_MIN,
+  COOP_MAX_WAVE_DURATION_MIN,
+  COOP_WAVE_DURATION_STEP_MIN,
+  baseCoopQuota,
+  activeCoopHumanCount,
+  coopHumanScale,
+  computeCoopQuota,
+  waveDurationMin,
+  coopWaveClearBonus,
+  recomputeCoopVoteCounts,
+  pickCoopVoteOptions,
+  resolveCoopVoteWinner,
+  applyCoopMutatorFifo,
+  startCoopWave,
+  onCoopDelivery,
+  voteCoopPerk,
+  stepCoopWaves,
+  activeCoopModifiers,
+} from './engine/coopWaves.js';
+export type { CoopModifiers, VoteCoopPerkResult } from './engine/coopWaves.js';
+export {
+  HEAT_DURATION_MIN,
+  HEAT_COUNTDOWN_MIN,
+  HEAT_PUBLIC_INTERVAL_MS,
+  HEAT_PODIUM_TTL_MIN,
+  HEAT_DEFAULT_MAX_PLAYERS,
+  normalizeHeatRoomCode,
+  nextPublicHeatSlotMs,
+  heatDeckForSeed,
+  dealHeatHand,
+  computeHeatStandings,
+  createOrJoinHeatRoom,
+  leaveHeatRoom,
+  startHeatRoom,
+  stepHeatRooms,
+  heatRoomForVehicle,
+  heatRoomForPlayer,
+} from './engine/heats.js';
+export type {
+  CreateOrJoinHeatRoomOptions,
+  HeatRoomResult,
+  LeaveHeatRoomResult,
+} from './engine/heats.js';
+export {
+  COMMANDER_DURATION_MIN,
+  COMMANDER_SQUAD_SIZE,
+  MAX_ACTIVE_COMMANDERS_PER_SITE,
+  COMMANDER_ZERO_INCIDENT_BONUS,
+  COMMANDER_INCIDENT_PENALTY,
+  computeCommanderScore,
+  recomputeCommanderMetrics,
+  getCommanderRun,
+  getCommanderSquadVehicles,
+  countActiveCommanderRuns,
+  startCommanderRun,
+  issueCommanderOrder,
+  onCommanderDelivery,
+  onCommanderIncident,
+  stepCommanderRuns,
+  cleanupCommanderRun,
+} from './engine/commander.js';
+export type {
+  StartCommanderRunOptions,
+  StartCommanderRunResult,
+  IssueCommanderOrderResult,
+  CompletedCommanderRun,
+} from './engine/commander.js';
 export { tick } from './engine/tick.js';

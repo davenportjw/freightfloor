@@ -275,7 +275,9 @@ export function vehicleReach(w: World, v: Vehicle): number {
   if (hasRuleCard(w, v, RULE_CARD_TITLES.magnetForks, 'activeOrDone')) {
     bonus = Math.min(PERK_CAPS.reachBonus, Math.max(bonus, 0.5));
   }
-  return INTERACT_REACH + bonus;
+  const coopReachBonus =
+    w.coopWave?.active && w.coopWave.activeMutators.includes('extra_fork_reach') ? 0.35 : 0;
+  return INTERACT_REACH + bonus + coopReachBonus;
 }
 
 /** Value-series total for a vehicle: banked history plus the not-yet-banked shift score. */
@@ -419,7 +421,7 @@ export function assignRival(w: World, v: Vehicle): string | null {
   let best: Vehicle | null = null;
   let bd = Infinity;
   for (const x of w.vehicles) {
-    if (x === v || x.human) continue;
+    if (x === v || x.human || x.isCommanderSquad) continue;
     const d = Math.abs((x.sPts ?? 0) - (v.sPts ?? 0));
     if (d < bd || (d === bd && best && x.id < best.id)) {
       bd = d;

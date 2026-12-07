@@ -23,7 +23,13 @@ import {
   TokenBucketRateLimiter,
 } from './lobby/security.js';
 import { publicIdFor } from './lobby/resumeCodes.js';
-import { createTopPlayersCache, registerDailyBoardRoute } from './lobby/dailyBoard.js';
+import {
+  createTopPlayersCache,
+  registerDailyBoardRoute,
+  type DailyGhostStore,
+} from './lobby/dailyBoard.js';
+import { HeatRoomRegistry } from './lobby/heatRooms.js';
+import type { CommanderBoardStore } from './lobby/commanderBoard.js';
 import {
   createSiteUrlResolver,
   publicLobbyWsUrl,
@@ -33,7 +39,9 @@ import {
 import {
   createQueueCoordinator,
   FirestoreLobbyStore,
+  InMemoryLobbyStore,
   QueueStoreUnavailableError,
+  type CoopHallReadStore,
 } from './lobby/queueStore.js';
 import { createShardScaler } from './lobby/placement.js';
 import { registerCoreLobbyRoutes } from './lobby/routes.js';
@@ -103,11 +111,50 @@ export {
   wsUrlToInternalHttpUrl,
 } from './lobby/wsProxy.js';
 export {
+  FirestoreCoopHallReadStore,
   FirestoreLobbyStore,
   InMemoryLobbyStore,
+  MemoryCoopHallReadStore,
   QueueStoreUnavailableError,
   runBufferedQueueTxn,
+  type CoopHallReadStore,
 } from './lobby/queueStore.js';
+export {
+  DEFAULT_HEAT_ROOM_TTL_MS,
+  generateHeatRoomCode,
+  HEAT_PUBLIC_SLOT_INTERVAL_MS,
+  HEAT_ROOM_CODE_ALPHABET,
+  HEAT_ROOM_CODE_LEN,
+  HeatRoomRegistry,
+  nextPublicHeatSlot,
+  normalizeHeatRoomCode,
+  registerHeatRoomRoutes,
+  type HeatRoomRecord,
+} from './lobby/heatRooms.js';
+export {
+  DAILY_GHOST_MAX_BYTES,
+  DAILY_GHOST_MAX_SAMPLES,
+  DAILY_GHOST_MAX_STEP,
+  FirestoreDailyGhostStore,
+  getDailyGhosts,
+  InMemoryDailyGhostStore,
+  registerDailyGhostRoutes,
+  saveDailyGhostTrack,
+  validateDailyGhostTrack,
+  type DailyGhostStore,
+  type StoredDailyGhostRecord,
+} from './lobby/dailyBoard.js';
+export {
+  COMMANDER_SCORES_COLLECTION,
+  CommanderBoardError,
+  compareCommanderEntries,
+  FirestoreCommanderBoardStore,
+  getCommanderLeaderboard,
+  MemoryCommanderBoardStore,
+  recordCommanderScore,
+  registerCommanderBoardRoutes,
+  type CommanderBoardStore,
+} from './lobby/commanderBoard.js';
 export {
   defaultWsUrlForSite,
   selectSiteForJoin,
@@ -136,6 +183,14 @@ export interface LobbyServerOptions {
   agentRegisterRatePerMin?: number;
   /** Per-IP rate limit for `POST /api/agents/join` (req/min). */
   agentJoinRatePerMin?: number;
+  /** Optional Synced Blitz Heat room registry (defaults to fresh in-memory `HeatRoomRegistry`). */
+  heatRooms?: HeatRoomRegistry;
+  /** Optional Daily Shift ghost store override (defaults to `store.dailyGhosts`). */
+  dailyGhosts?: DailyGhostStore | null;
+  /** Optional Shift Commander leaderboard store override (defaults to `store.commanderBoard`). */
+  commanderBoard?: CommanderBoardStore | null;
+  /** Optional Co-Op Hall of Fame store override (defaults to `store.coopHall`). */
+  coopHall?: CoopHallReadStore | null;
 }
 
 export type LobbyOptions = LobbyServerOptions;
@@ -288,7 +343,29 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     );
   });
 
-  // ---- Core lobby routes: join, FIFO seat queue, callsigns, and network status ----
+  const heatRooms = opts.heatRooms ?? new HeatRoomRegistry();
+  const storeWave2 = store as LobbyStore & {
+    dailyGhosts?: DailyGhostStore;
+    commanderBoard?: CommanderBoardStore;
+    coopHall?: CoopHallReadStore;
+  };
+  const dailyGhosts: DailyGhostStore | null =
+    opts.dailyGhosts !== undefined
+      ? opts.dailyGhosts
+      : (storeWave2.dailyGhosts ??
+        (store instanceof InMemoryLobbyStore ? store.dailyGhosts : null));
+  const commanderBoard: CommanderBoardStore | null =
+    opts.commanderBoard !== undefined
+      ? opts.commanderBoard
+      : (storeWave2.commanderBoard ??
+        (store instanceof InMemoryLobbyStore ? store.commanderBoard : null));
+  const coopHall: CoopHallReadStore | null =
+    opts.coopHall !== undefined
+      ? opts.coopHall
+      : (storeWave2.coopHall ??
+        (store instanceof InMemoryLobbyStore ? store.coopHall : null));
+
+  // ---- Core lobby routes: join, FIFO seat queue, callsigns, network status, and Wave 2 APIs ----
   registerCoreLobbyRoutes(app, {
     store,
     secret,
@@ -300,6 +377,10 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     scaler,
     recordInternalSiteUrls: siteUrls.recordInternalSiteUrls,
     getCachedTopPlayers,
+    heatRooms,
+    dailyGhosts,
+    commanderBoard,
+    coopHall,
   });
 
   // ---- Daily Shift leaderboard (best run per player per UTC day, written by the site) ----
