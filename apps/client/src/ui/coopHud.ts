@@ -14,11 +14,45 @@ import {
   getCoopMutator,
   type CoopMutatorId,
   type CoopWaveState,
+  type RunMode,
 } from '@warehouse/protocol';
 import { KeyedView, button, el, kbd, setText } from './dom.js';
 
 /** Default intermission duration (game-min = real seconds) used for the countdown ring fraction. */
 export const COOP_INTERMISSION_DURATION_SEC = 8;
+
+/** Seconds after a wave failure that the Co-Op gameover card remains visible to Co-Op players. */
+export const COOP_GAMEOVER_TTL_SEC = 15;
+
+export interface CoopVisibilityContext {
+  runMode?: RunMode | null;
+  inHeatRoom?: boolean;
+  commanderActive?: boolean;
+}
+
+/**
+ * Scope shard-level `coopWave` state to the current player's active mode:
+ * - Never intrudes on active Blitz Heat rooms or active Shift Commander runs.
+ * - Failed / completed wave banners (`!wave.active`) show ONLY to `runMode === 'coop'` players
+ *   and auto-hide after `COOP_GAMEOVER_TTL_SEC` (15 s) so stale cards never linger across modes.
+ */
+export function filterCoopWaveForPlayer(
+  wave: CoopWaveState | null | undefined,
+  nowT: number,
+  ctx: CoopVisibilityContext = {},
+): CoopWaveState | null {
+  if (!wave) return null;
+  if (ctx.inHeatRoom || ctx.commanderActive) return null;
+  if (wave.active) {
+    if (ctx.runMode === 'daily' || ctx.runMode === 'heat' || ctx.runMode === 'commander') return null;
+    return wave;
+  }
+  if (ctx.runMode !== 'coop') return null;
+  if (wave.failedAt != null && Number.isFinite(nowT) && nowT - wave.failedAt > COOP_GAMEOVER_TTL_SEC) {
+    return null;
+  }
+  return wave;
+}
 
 /** Threshold (seconds) below which the active wave clock highlights urgently. */
 export const COOP_URGENT_SECONDS = 15;

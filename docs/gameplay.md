@@ -561,8 +561,8 @@ Team up with every active human driver on the shard to clear escalating pallet q
 ### Daily Shift Ghost Racing (`daily`)
 
 While driving a **Daily Shift**, race translucent ghost trucks recorded from real runs on the same UTC day:
-- On entering Daily Shift, the client fetches Today's **#1** and your **My Best** ghost tracks via `GET /api/daily/ghosts?dayKey=YYYY-MM-DD&clientId=...` (surfacing real errors cleanly and never fabricating placeholder ghosts).
-- Your own run is sampled at **5 Hz** (`apps/client/src/dailyGhostRecorder.ts`) and uploaded on run finish when it sets or matches your personal best (`submitDailyGhost` WS + `POST /api/daily/ghosts`).
+- On entering Daily Shift, the client fetches Today's **#1** and your **My Best** ghost tracks via `GET /api/daily/ghosts?dayKey=YYYY-MM-DD&publicId=...` (surfacing real errors cleanly and never fabricating placeholder ghosts).
+- Your own run is sampled at **5 Hz** (`apps/client/src/dailyGhostRecorder.ts`) and uploaded on run finish when it sets or matches your personal best via authoritative WebSocket `submitDailyGhost` (scored strictly server-side).
 - Press **`O`** (or click the Daily Ghost pill in `#dailyGhostSlot` / **☰ → View → Daily Ghost**) to cycle **`#1` → `My Best` → `Off`** across Isometric, Chase, and Cab views.
 
 ### Synchronized 3-Min Blitz Heats (`heat`)

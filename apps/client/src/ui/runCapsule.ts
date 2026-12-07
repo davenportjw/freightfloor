@@ -66,7 +66,7 @@ export function formatCrisisPill(crisis: ActiveCrisis | null | undefined, nowT: 
 }
 
 export interface RunCapsuleView {
-  mode: 'blitz' | 'freerange' | 'daily';
+  mode: 'blitz' | 'freerange' | 'daily' | 'coop' | 'heat' | 'commander';
   /** Big text of the first segment: "04:12" (Blitz) or "3.4" (PPM). */
   clock: string;
   clockSub: string;
@@ -98,8 +98,19 @@ export function runCapsuleView(
   rows: ReadonlyArray<{ id: string }>,
   startRank: number | null,
 ): RunCapsuleView {
-  const mode = me.runMode === 'freerange' ? 'freerange' : me.runMode === 'daily' ? 'daily' : 'blitz';
-  const timed = mode !== 'freerange';
+  const mode: RunCapsuleView['mode'] =
+    me.runMode === 'freerange'
+      ? 'freerange'
+      : me.runMode === 'daily'
+        ? 'daily'
+        : me.runMode === 'coop'
+          ? 'coop'
+          : me.runMode === 'heat'
+            ? 'heat'
+            : me.runMode === 'commander'
+              ? 'commander'
+              : 'blitz';
+  const timed = mode === 'blitz' || mode === 'daily' || mode === 'heat';
   const daily = mode === 'daily' ? dailyOf(me) : null;
   const rem = me.runEndsAt != null ? Math.max(0, me.runEndsAt - w.t) : null;
   const buzzerGrace =
@@ -122,13 +133,23 @@ export function runCapsuleView(
           ? `Daily #${daily.number} · Last Truck`
           : dailyTitle(daily)
         : `Daily #${daily.number} · starts on move`
-      : timed
+      : mode === 'heat'
         ? me.runEndsAt != null
           ? lastTruck
-            ? 'Last Truck · +50% closer'
-            : 'Blitz'
-          : 'Blitz · starts on move'
-        : 'PPM · Free Range';
+            ? 'Blitz Heat · Last Truck'
+            : 'Blitz Heat'
+          : 'Blitz Heat · waiting'
+        : mode === 'coop'
+          ? 'PPM · Co-Op Waves'
+          : mode === 'commander'
+            ? 'Shift Commander'
+            : timed
+              ? me.runEndsAt != null
+                ? lastTruck
+                  ? 'Last Truck · +50% closer'
+                  : 'Blitz'
+                : 'Blitz · starts on move'
+              : 'PPM · Free Range';
   return {
     mode,
     clock: buzzerGrace
@@ -171,7 +192,9 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
       const v = runCapsuleView(me, store.world, rows, start);
       // Run 1 (drive-first onboarding) keeps the timed mode it started in (Blitz, or the Daily
       // Shift when picked on the intro): the mode toggle is locked until Run 2.
-      const modeLocked = Boolean(store.driveFirst);
+      // Dedicated modes (Co-Op Waves, Blitz Heat, Shift Commander) also lock the quick toggle.
+      const modeLocked =
+        Boolean(store.driveFirst) || v.mode === 'coop' || v.mode === 'heat' || v.mode === 'commander';
       view.render(JSON.stringify([v, modeLocked]), () => {
         const modeSeg = el(
           'button',
@@ -179,11 +202,17 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
             class: `seg seg-mode ${v.mode}${v.overdrive ? ' overdrive' : ''}${v.lastTruck ? ' last-truck' : ''}${v.buzzerGrace ? ' buzzer-grace' : ''}`,
             title: v.dailyTip
               ? `${v.dailyTip}${modeLocked ? '' : ' — click to switch to a regular 3-Minute Blitz'}`
-              : modeLocked
-                ? '3-Minute Blitz — Free Range unlocks after your first run'
-                : v.mode === 'blitz'
-                  ? '3-Minute Blitz — click to switch to open-ended Free Range'
-                  : 'Free Range (no timer, scored by pallets per minute) — click to start a 3-Minute Blitz',
+              : v.mode === 'coop'
+                ? 'Co-Op Shift Quota Waves — clear shared wave quotas with the floor'
+                : v.mode === 'heat'
+                  ? 'Synced 3-Minute Blitz Heat — competing in a synchronized heat room'
+                  : v.mode === 'commander'
+                    ? 'Shift Commander — directing a 3-truck AI squad'
+                    : modeLocked
+                      ? '3-Minute Blitz — Free Range unlocks after your first run'
+                      : v.mode === 'blitz'
+                        ? '3-Minute Blitz — click to switch to open-ended Free Range'
+                        : 'Free Range (no timer, scored by pallets per minute) — click to start a 3-Minute Blitz',
             attrs: { type: 'button', 'data-role': 'run-mode-pill', ...(modeLocked ? { disabled: '' } : {}) },
             onClick: () => {
               if (!modeLocked) actions.setRunMode(v.mode === 'blitz' ? 'freerange' : 'blitz');

@@ -69,8 +69,8 @@ export const GAME_MODE_CATALOG: readonly ModeCardSpec[] = [
   {
     id: 'commander',
     title: 'Shift Commander',
-    meta: '4-Truck AI Squad',
-    blurb: 'Dispatch a 4-truck AI squad with live strategies and zones.',
+    meta: '3-Truck AI Squad',
+    blurb: 'Dispatch a 3-truck AI squad with live strategies and zones.',
     accent: 'commander',
   },
 ] as const;

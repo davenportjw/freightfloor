@@ -73,9 +73,10 @@
   }
   /* Main intro: pinned head/tabs/footer; only .intro-body scrolls. */
   .help-card.intro-main {
+    max-height: 95vh;
     overflow: hidden;
-    gap: 10px;
-    padding: 14px 24px 14px;
+    gap: 7px;
+    padding: 12px 22px 12px;
   }
   .intro-main > * { flex-shrink: 0; }
   .intro-main > .intro-body {
@@ -86,14 +87,19 @@
     margin: 0 -8px;
     padding: 1px 8px;
   }
-  .intro-main .intro-logo-banner { width: min(100% - 88px, 340px); }
-  .help-card.intro-main .intro-pane { gap: 9px; }
-  .intro-main .intro-step { padding: 10px 10px 10px; }
-  .intro-main .intro-step__icon { font-size: 28px; }
-  .intro-main .intro-step__title { margin: 6px 0 2px; font-size: 16px; }
-  .intro-main .intro-step__body { font-size: 13.5px; }
-  .intro-main .intro-footer { padding-top: 12px; }
-  .intro-main .intro-spinup { padding: 8px 12px; gap: 3px; }
+  .intro-main .intro-logo-banner { width: min(100% - 88px, 280px); }
+  .help-card.intro-main .intro-pane { gap: 6px; }
+  .intro-main .intro-steps { gap: 8px; }
+  .intro-main .intro-step { padding: 7px 9px 7px; border-radius: 11px; }
+  .intro-main .intro-step__icon { font-size: 22px; }
+  .intro-main .intro-step__num { top: 7px; left: 9px; width: 20px; height: 20px; font-size: 11px; line-height: 20px; }
+  .intro-main .intro-step__title { margin: 3px 0 2px; font-size: 14.5px; }
+  .intro-main .intro-step__body { font-size: 12.5px; line-height: 1.32; }
+  .intro-main .intro-chips { gap: 5px; }
+  .intro-main .intro-chip { padding: 2px 9px; font-size: 12px; }
+  .intro-main .intro-tagline { margin: 0; font-size: 13px; }
+  .intro-main .intro-footer { padding-top: 8px; }
+  .intro-main .intro-spinup { padding: 6px 11px; gap: 2px; font-size: 12.5px; }
   .intro-options {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
