@@ -19,6 +19,7 @@ import {
   encodeGhost,
   recordGhost,
   sampleGhost,
+  trialLevel,
   trialRev,
   validateGhostRun,
   type GhostRecorder,
@@ -311,7 +312,14 @@ export interface TrialGhostsOptions {
   fetchFn?: FetchLike;
 }
 
-type BoardState = { kind: 'loading' } | { kind: 'ok'; data: TrialGhostsResponse } | { kind: 'error'; message: string };
+type BoardState =
+  | { kind: 'loading' }
+  | { kind: 'custom' }
+  | { kind: 'ok'; data: TrialGhostsResponse }
+  | { kind: 'error'; message: string };
+
+const isCustomTrialLevel = (level: TrialLevel): boolean =>
+  level.packId === 'custom' || !trialLevel(level.id);
 
 export class TrialGhosts {
   private rec: GhostRecorder | null = null;
@@ -362,10 +370,16 @@ export class TrialGhosts {
     this.level = tr.level;
     if (!sameLevel) {
       this.note = '';
-      this.board = { kind: 'loading' };
-      this.refreshShown();
-      void this.load(fallbackBest);
-      void this.resubmitPending();
+      if (isCustomTrialLevel(tr.level)) {
+        this.loadSeq++;
+        this.board = { kind: 'custom' };
+        this.refreshShown();
+      } else {
+        this.board = { kind: 'loading' };
+        this.refreshShown();
+        void this.load(fallbackBest);
+        void this.resubmitPending();
+      }
     }
   }
 
@@ -387,6 +401,13 @@ export class TrialGhosts {
       strikes: tr.state.strikes,
       track: encodeGhost(rec.track),
     };
+    if (isCustomTrialLevel(tr.level)) {
+      if (saveLocalBest(this.opts.storage, tr.level, run)) {
+        this.note = 'Saved locally (custom trial).';
+        this.refreshShown();
+      }
+      return;
+    }
     const verdict = validateGhostRun(run);
     if (!verdict.ok) {
       // Should never happen for a real run; surface it rather than posting a bad ghost.
@@ -497,6 +518,7 @@ export class TrialGhosts {
     if (this.mode === 'off') text = 'Ghosts hidden.';
     else if (this.board.kind === 'loading') text = 'Loading ghosts…';
     else if (sel) text = `${MODE_LABEL[this.mode]}: ${sel.name} · ${sel.time.toFixed(1)}s`;
+    else if (this.board.kind === 'custom') text = 'Custom trial · local best ghost only.';
     else if (this.mode === 'mine') text = 'No best run yet. Clear the level to record one.';
     else if (this.board.kind === 'error') text = `Shared ghosts unavailable: ${this.board.message}`;
     else if (this.mode === 'next') text = this.shown.some((g) => g.slot === 'mine') ? "You're the fastest. Nobody to chase." : 'Clear the level first.';

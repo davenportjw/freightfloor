@@ -20,6 +20,7 @@
  * Everything here is deterministic and pure TypeScript so the client can run it locally at
  * a fixed 10 Hz and the same rules stay unit-testable.
  */
+import type { BaseSiteId, TrialMedal, TrialPackId } from '@warehouse/protocol';
 import { createWorld, spawnPlayerVehicle, stepHuman } from './engine.js';
 import { buildMap, findPath, isBlocked } from './map.js';
 import {
@@ -37,10 +38,28 @@ import {
   type TrialBattery,
 } from './trialMechanics.js';
 import { CHALLENGE_LEVELS } from './trialChallenges.js';
+import {
+  ABQ_TRIAL_LEVELS,
+  PHX_TRIAL_LEVELS,
+  REGIONAL_SITE_PACKS,
+  SITE_PACK_TRIAL_LEVELS,
+  SLC_TRIAL_LEVELS,
+  TRIAL_PACK_CATALOG,
+  type TrialPackMeta,
+} from './trialSitePacks.js';
 import type { TrialLevel, TrialPallet } from './trialTypes.js';
 import type { DriverInput, Order, Point, Slot, Vehicle, World } from './types.js';
 
 export * from './trialMechanics.js';
+export {
+  ABQ_TRIAL_LEVELS,
+  PHX_TRIAL_LEVELS,
+  REGIONAL_SITE_PACKS,
+  SITE_PACK_TRIAL_LEVELS,
+  SLC_TRIAL_LEVELS,
+  TRIAL_PACK_CATALOG,
+  type TrialPackMeta,
+};
 export type { TrialLevel, TrialPallet } from './trialTypes.js';
 
 /** Level-select section: 1–6 teach the basics, 7–18 add one twist at a time. */
@@ -94,6 +113,8 @@ export interface TrialState {
   /** Reference time (game-min) for an efficient clean run; star thresholds scale it. */
   par: number;
   stars: 0 | 1 | 2 | 3;
+  /** Medal earned on completion (`'platinum'` when 0 strikes and time <= par * 0.85). */
+  medal: TrialMedal;
   rackHits: Record<string, number>;
   fallenRacks: string[];
   debris: Array<{ key: string; until: number }>;
@@ -167,6 +188,8 @@ export const TRIAL_PAR_SPEED = 3.15;
 /** Star thresholds as multiples of par. */
 export const STAR_3 = 1.25;
 export const STAR_2 = 1.7;
+/** Author / Platinum medal threshold as a multiple of par (requires 0 strikes). */
+export const PLATINUM_MULT = 0.85;
 /** Guide: another inbound pallet from the same dock tops up the stack only within this range (tiles). */
 export const DOCK_STACK_RANGE = 4;
 
@@ -270,8 +293,38 @@ export const TRIAL_LEVELS: readonly TrialLevel[] = [
   ...CHALLENGE_LEVELS,
 ];
 
+/** All 36 built-in Floor Trials across DEN-1 (18), SLC-2 (6), PHX-3 (6), and ABQ-4 (6). */
+export const ALL_TRIAL_LEVELS: readonly TrialLevel[] = [...TRIAL_LEVELS, ...SITE_PACK_TRIAL_LEVELS];
+
+/** Regional site map id for a trial level (defaults to `'den-1'`). */
+export function trialSiteId(level: Pick<TrialLevel, 'siteId'>): BaseSiteId {
+  return level.siteId ?? 'den-1';
+}
+
+/** Pack tab id for a trial level (defaults to its site id, `'den-1'`). */
+export function trialPackId(level: Pick<TrialLevel, 'packId' | 'siteId'>): TrialPackId {
+  return level.packId ?? level.siteId ?? 'den-1';
+}
+
+/** Built-in trial levels belonging to a given pack tab. */
+export function trialLevelsForPack(packId: TrialPackId): readonly TrialLevel[] {
+  switch (packId) {
+    case 'den-1':
+      return TRIAL_LEVELS;
+    case 'slc-2':
+      return SLC_TRIAL_LEVELS;
+    case 'phx-3':
+      return PHX_TRIAL_LEVELS;
+    case 'abq-4':
+      return ABQ_TRIAL_LEVELS;
+    case 'custom':
+    default:
+      return [];
+  }
+}
+
 export function trialLevel(id: string): TrialLevel | null {
-  return TRIAL_LEVELS.find((l) => l.id === id) ?? null;
+  return ALL_TRIAL_LEVELS.find((l) => l.id === id) ?? null;
 }
 
 /** A tile where a level's pallets can be delivered, with the reach `trialInteract` allows. */
@@ -288,7 +341,7 @@ export interface TrialDropTarget extends Point {
  * and the access tile of each putaway rack slot (reach TRIAL_REACH). Pure; for replay validators.
  */
 export function trialDropTargets(level: TrialLevel): TrialDropTarget[] {
-  const map = buildMap(0, 'den-1');
+  const map = buildMap(0, level.siteId ?? 'den-1');
   const out: TrialDropTarget[] = [];
   const seen = new Set<string>();
   for (const p of level.pallets) {
@@ -355,6 +408,71 @@ export function starsFor(time: number, par: number, strikes: number): 0 | 1 | 2 
   const byTime = time <= par * STAR_3 ? 3 : time <= par * STAR_2 ? 2 : 1;
   const cap = 3 - strikes;
   return Math.max(1, Math.min(byTime, cap)) as 1 | 2 | 3;
+}
+
+/**
+ * Medal earned on a finished trial run:
+ * - `'platinum'` when `strikes === 0 && time <= par * 0.85` (Author / Platinum medal)
+ * - `'gold'` = 3★, `'silver'` = 2★, `'bronze'` = 1★, `'none'` = failed/invalid.
+ */
+export function computeTrialMedal(time: number, par: number, strikes: number): TrialMedal {
+  if (!Number.isFinite(time) || !Number.isFinite(par) || time <= 0 || par <= 0) return 'none';
+  if (!Number.isFinite(strikes) || strikes < 0 || strikes >= TRIAL_MAX_STRIKES) return 'none';
+  if (strikes === 0 && time <= par * PLATINUM_MULT) return 'platinum';
+  const stars = starsFor(time, par, strikes);
+  if (stars === 3) return 'gold';
+  if (stars === 2) return 'silver';
+  if (stars === 1) return 'bronze';
+  return 'none';
+}
+
+export interface WeeklyFeaturedTrial {
+  /** UTC ISO-8601 week key (`YYYY-Www`, e.g. `2026-W50`). */
+  weekKey: string;
+  levelId: string;
+  level: TrialLevel;
+  siteId: BaseSiteId;
+  label: string;
+  /** UTC epoch ms at Monday 00:00:00.000 of this ISO week. */
+  startsAtMs: number;
+  /** UTC epoch ms at Monday 00:00:00.000 of the next ISO week. */
+  endsAtMs: number;
+}
+
+const DAY_MS = 86_400_000;
+const WEEK_MS = 7 * DAY_MS;
+/** First Monday after Unix epoch: 1970-01-05T00:00:00.000Z. */
+const MONDAY_EPOCH_MS = Date.UTC(1970, 0, 5);
+
+/**
+ * Deterministic UTC ISO-week featured trial rotation across all 36 built-in levels.
+ * Advances by exactly 1 level every Monday 00:00 UTC across year boundaries.
+ */
+export function weeklyFeaturedTrialFor(nowMs: number = Date.now()): WeeklyFeaturedTrial {
+  const safeMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const d = new Date(safeMs);
+  const dow = (d.getUTCDay() + 6) % 7; // Monday = 0 .. Sunday = 6
+  const mondayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - dow);
+  const thu = new Date(mondayMs + 3 * DAY_MS);
+  const isoYear = thu.getUTCFullYear();
+  const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+  const jan4Dow = (jan4.getUTCDay() + 6) % 7;
+  const week1MondayMs = Date.UTC(isoYear, 0, 4 - jan4Dow);
+  const isoWeek = Math.floor((mondayMs - week1MondayMs) / WEEK_MS) + 1;
+  const weekKey = `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+  const weekIndex = Math.floor((mondayMs - MONDAY_EPOCH_MS) / WEEK_MS);
+  const n = ALL_TRIAL_LEVELS.length;
+  const level = ALL_TRIAL_LEVELS[((weekIndex % n) + n) % n];
+  const siteId = trialSiteId(level);
+  return {
+    weekKey,
+    levelId: level.id,
+    level,
+    siteId,
+    label: `${siteId.toUpperCase()} · ${level.name}`,
+    startsAtMs: mondayMs,
+    endsAtMs: mondayMs + WEEK_MS,
+  };
 }
 
 function bayTiles(w: World, bayId: string): Point[] {
@@ -537,11 +655,11 @@ function insertChargeStop(w: World, bat: TrialBattery, start: Point, stops: ParS
   legs.splice(best.k, 1, best.toC, best.fromC);
 }
 
-/** Builds a fresh, deterministic trial for `levelId`. */
-export function createTrial(levelId: string): Trial {
-  const level = trialLevel(levelId);
-  if (!level) throw new Error(`Floor Trials: unknown level ${levelId}`);
-  const w = createWorld({ agents: 0, siteId: 'den-1' });
+/** Builds a fresh, deterministic trial for a built-in `levelId` or custom `TrialLevel`. */
+export function createTrial(levelOrId: string | TrialLevel): Trial {
+  const level = typeof levelOrId === 'string' ? trialLevel(levelOrId) : levelOrId;
+  if (!level) throw new Error(`Floor Trials: unknown level ${String(levelOrId)}`);
+  const w = createWorld({ agents: 0, siteId: level.siteId ?? 'den-1' });
   w.orders.length = 0;
   w.spills.length = 0;
   w.markers.length = 0;
@@ -599,6 +717,7 @@ export function createTrial(levelId: string): Trial {
     total: level.pallets.length,
     par: trialPar(w, level),
     stars: 0,
+    medal: 'none',
     rackHits: {},
     fallenRacks: [],
     debris: [],
@@ -888,6 +1007,7 @@ function deliver(tr: Trial, load: Order[], kind: 'drop' | 'stow', text: string, 
     st.status = 'won';
     v.speedNow = 0;
     st.stars = starsFor(st.t, st.par, st.strikes);
+    st.medal = computeTrialMedal(st.t, st.par, st.strikes);
     emit(tr, 'won', `Level clear in ${st.t.toFixed(1)}s.`);
   }
   return ev;

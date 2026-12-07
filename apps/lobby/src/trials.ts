@@ -11,11 +11,22 @@ import type { FastifyInstance } from 'fastify';
 import {
   TrialLevelIdSchema,
   TrialRunSubmitSchema,
+  WeeklyTrialResponseSchema,
   type TrialGhost,
   type TrialGhostsResponse,
   type TrialRunSubmitResponse,
+  type WeeklyTrialLeaderboardEntry,
+  type WeeklyTrialResponse,
 } from '@warehouse/protocol';
-import { TRIAL_LEVELS, trialLevel, trialRev, validateGhostRun } from '@warehouse/sim';
+import {
+  ALL_TRIAL_LEVELS,
+  computeTrialMedal,
+  ghostLevelPar,
+  trialLevel,
+  trialRev,
+  validateGhostRun,
+  weeklyFeaturedTrialFor,
+} from '@warehouse/sim';
 
 /** A stored best run (Firestore doc fields; `clientId` is the doc id and never served). */
 export interface StoredTrialRun {
@@ -112,7 +123,7 @@ export class FirestoreTrialGhostStore implements TrialGhostStore {
   }
 
   async getPlayerTrialStars(clientId: string): Promise<number> {
-    const refs = TRIAL_LEVELS.map((level) =>
+    const refs = ALL_TRIAL_LEVELS.map((level) =>
       this.runs(trialBoardKey(level.id, trialRev(level))).doc(clientId),
     );
     if (refs.length === 0) return 0;
@@ -173,7 +184,7 @@ export class InMemoryTrialGhostStore implements TrialGhostStore {
 
   async getPlayerTrialStars(clientId: string): Promise<number> {
     let total = 0;
-    for (const level of TRIAL_LEVELS) {
+    for (const level of ALL_TRIAL_LEVELS) {
       const run = this.boards.get(trialBoardKey(level.id, trialRev(level)))?.get(clientId);
       if (run && Number.isFinite(run.stars) && run.stars > 0) {
         total += Math.min(3, Math.floor(run.stars));
@@ -206,6 +217,42 @@ export interface TrialRouteDeps {
 
 function toGhost(r: StoredTrialRun, rank: number): TrialGhost {
   return { rank, publicId: r.publicId, name: r.name, time: r.time, stars: r.stars, strikes: r.strikes, track: r.track };
+}
+
+/** Default leaderboard size for the Weekly Featured Trial board. */
+export const WEEKLY_TRIAL_BOARD_LIMIT = 10;
+
+/**
+ * Fetches the current UTC ISO-week Weekly Featured Trial metadata and ranked leaderboard
+ * (with computed Platinum/Gold/Silver/Bronze medals). Ready for mounting at `GET /api/trials/weekly`.
+ * Propagates store errors directly (never fabricates leaderboard entries).
+ */
+export async function getWeeklyTrialBoard(
+  store: TrialGhostStore,
+  nowMs?: number,
+  limit = WEEKLY_TRIAL_BOARD_LIMIT,
+): Promise<WeeklyTrialResponse> {
+  const featured = weeklyFeaturedTrialFor(nowMs);
+  const rev = trialRev(featured.level);
+  const board = trialBoardKey(featured.level.id, rev);
+  const capped = Math.max(1, Math.min(50, Math.floor(limit)));
+  const { top } = await store.getTrialTop(board, capped);
+  const par = ghostLevelPar(featured.level.id) ?? 0;
+  const leaderboard: WeeklyTrialLeaderboardEntry[] = top.map((r) => ({
+    publicId: r.publicId,
+    name: r.name,
+    time: r.time,
+    stars: r.stars,
+    medal: computeTrialMedal(r.time, par, r.strikes),
+    strikes: r.strikes,
+  }));
+  return WeeklyTrialResponseSchema.parse({
+    weekKey: featured.weekKey,
+    levelId: featured.level.id,
+    siteId: featured.siteId,
+    label: featured.label,
+    leaderboard,
+  });
 }
 
 export function registerTrialRoutes(app: FastifyInstance, deps: TrialRouteDeps): void {

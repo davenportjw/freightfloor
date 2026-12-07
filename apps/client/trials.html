@@ -6,7 +6,7 @@
     <title>Floor Trials · Freight Floor</title>
     <meta
       name="description"
-      content="Play 18 solo forklift precision challenges in Floor Trials on Freight Floor. Stack pallets, manage load sway, beat par times, and race shared ghosts in your browser."
+      content="Play 36 solo forklift precision challenges across 4 regional warehouses in Floor Trials on Freight Floor. Earn Platinum medals, race the Weekly Featured Trial, and share custom trial codes."
     />
     <link rel="canonical" href="https://freightfloor.com/trials.html" />
     <meta name="robots" content="index, follow, max-image-preview:large" />
@@ -18,7 +18,7 @@
     <meta property="og:title" content="Floor Trials · Freight Floor" />
     <meta
       property="og:description"
-      content="18 solo forklift precision challenges right in your browser. Stack pallets, manage load sway, beat par times, and race shared ghosts."
+      content="36 solo forklift precision challenges across Denver, Salt Lake, Phoenix, and Albuquerque warehouses. Earn Platinum medals, race shared ghosts, and import custom trial codes."
     />
     <meta property="og:image" content="https://freightfloor.com/og-image.jpg" />
     <meta property="og:image:width" content="1200" />
@@ -28,19 +28,20 @@
     <meta name="twitter:title" content="Floor Trials · Freight Floor" />
     <meta
       name="twitter:description"
-      content="18 solo forklift precision challenges right in your browser. Stack pallets, beat par times, and race shared ghosts."
+      content="36 solo forklift precision challenges across 4 regional sites. Earn Platinum medals, race the Weekly Trial, and share custom codes."
     />
     <meta name="twitter:image" content="https://freightfloor.com/og-image.jpg" />
     <link rel="stylesheet" href="/src/trials/trials.css" />
   </head>
-  <body>
+  <body data-site="den-1">
     <noscript>
       <main style="max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; font: 16px/1.55 system-ui, sans-serif; color: #0f172a">
         <h1>Floor Trials — Freight Floor</h1>
         <p>
-          Floor Trials is the solo precision challenge mode of Freight Floor. Complete 18 short
-          warehouse delivery puzzles across Getting Started and Challenge levels, stack pallets,
-          manage load sway, beat par times for three stars, and race shared ghosts.
+          Floor Trials is the solo precision challenge mode of Freight Floor. Complete 36 short
+          warehouse delivery puzzles across Denver (DEN-1), Salt Lake (SLC-2), Phoenix (PHX-3),
+          and Albuquerque (ABQ-4), earn Platinum medals, race the Weekly Featured Trial, and import
+          or share custom trial codes.
         </p>
         <p><strong>Floor Trials needs JavaScript to play.</strong> Turn on JavaScript and reload this page.</p>
         <p>
@@ -53,11 +54,56 @@
       <aside class="tr-rail" aria-label="Levels">
         <header class="tr-brand">
           <a href="/" class="tr-back" title="Back to Freight Floor">←</a>
-          <div>
+          <div class="tr-brand__copy">
             <div class="tr-title">FLOOR <em>TRIALS</em></div>
-            <div class="tr-sub" id="trTotal">0 / 54 ★</div>
+            <div class="tr-sub" id="trTotal">0 / 108 ★</div>
           </div>
+          <button
+            type="button"
+            class="tr-share-trigger"
+            id="trShareBtn"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            aria-controls="trSharePopover"
+            title="Share or import a custom trial code"
+          >
+            Share
+          </button>
         </header>
+
+        <div class="tr-share-pop" id="trSharePopover" role="dialog" aria-label="Share or import trial code" hidden>
+          <div class="tr-share-pop__head">
+            <strong>Trial Code</strong>
+            <button type="button" class="tr-share-pop__close" id="trShareClose" aria-label="Close">×</button>
+          </div>
+          <label class="tr-share-pop__label" for="trShareOut">Current level code</label>
+          <div class="tr-share-pop__row">
+            <input type="text" id="trShareOut" class="tr-share-pop__input" readonly />
+            <button type="button" id="trCopyCode" class="tr-share-pop__btn">Copy</button>
+          </div>
+          <div class="tr-share-pop__actions">
+            <button type="button" id="trCopyLink" class="tr-share-pop__btn tr-share-pop__btn--soft">Copy link</button>
+            <span class="tr-share-pop__status" id="trShareStatus" aria-live="polite"></span>
+          </div>
+          <hr class="tr-share-pop__rule" />
+          <label class="tr-share-pop__label" for="trImportIn">Import trial code</label>
+          <div class="tr-share-pop__row">
+            <input
+              type="text"
+              id="trImportIn"
+              class="tr-share-pop__input"
+              placeholder="Paste ff-t1_… code"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="trImportBtn" class="tr-share-pop__btn tr-share-pop__btn--primary">Play</button>
+          </div>
+          <div class="tr-share-pop__err" id="trImportErr" role="alert"></div>
+        </div>
+
+        <nav class="tr-packs" id="trPackTabs" role="tablist" aria-label="Site packs"></nav>
+        <div class="tr-weekly" id="trWeekly"></div>
+        <div class="tr-pack-head" id="trPackHead"></div>
         <ol id="trLevels" class="tr-levels"></ol>
         <footer class="tr-keys">
           <span><kbd>W A S D</kbd> drive</span>
@@ -70,6 +116,7 @@
       <main class="tr-stage">
         <canvas id="trCanvas" aria-label="Trial floor"></canvas>
         <div class="tr-hud" id="trHud">
+          <div class="tr-pill tr-pill--site" id="trSiteBadge">DEN-1</div>
           <div class="tr-pill tr-pill--level" id="trLevelName"></div>
           <div class="tr-pill" id="trTimer">0.0s</div>
           <div class="tr-pill tr-strikes" id="trStrikes" aria-label="Strikes"></div>
@@ -96,6 +143,7 @@
         </div>
         <section class="tr-result" id="trResult" hidden>
           <div class="tr-result__stars" id="trResStars"></div>
+          <div class="tr-result__medal" id="trResMedal" hidden></div>
           <h2 id="trResTitle"></h2>
           <p id="trResLine"></p>
           <div class="tr-result__actions">

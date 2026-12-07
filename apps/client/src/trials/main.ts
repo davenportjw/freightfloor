@@ -1,23 +1,38 @@
 /// <reference types="vite/client" />
 /**
- * Floor Trials: Flarts-style level select + gameplay in one pane.
+ * Floor Trials: multi-site level select + gameplay in one pane.
  *
- * Runs the deterministic trial sim (`@warehouse/sim` trials.ts) locally at a fixed 10 Hz and
- * renders with the main game's WarehouseRenderer. Progress (best stars / time per level) is
- * kept in localStorage. Ghost runs (ghosts.ts) record every attempt, keep your fastest locally and
- * share / fetch other players' runs through the lobby's `/api/trials/:levelId/*` endpoints.
+ * Runs the deterministic trial sim (`@warehouse/sim` trials.ts) locally at a fixed 10 Hz across
+ * all 4 regional warehouse maps (`den-1`, `slc-2`, `phx-3`, `abq-4`) plus Custom share-code
+ * trials, rendering through `UnifiedWebGLRenderer` (with Canvas2D fallback).
+ *
+ * Progress (best stars, time, Platinum medal) is kept in `ff.trials.v1`. Ghost runs (ghosts.ts)
+ * record every attempt, keep your fastest locally, and share / fetch other players' runs for all
+ * 36 built-in levels through `/api/trials/:levelId/*`.
  */
+import type { TrialPackId } from '@warehouse/protocol';
 import {
+  ALL_TRIAL_LEVELS,
   IMPACT_DROP,
   IMPACT_REST,
+  PLATINUM_MULT,
   TRIAL_LEVELS,
   TRIAL_MAX_STRIKES,
+  TRIAL_PACK_CATALOG,
   TRIAL_SECTIONS,
+  computeTrialMedal,
   createTrial,
+  decodeTrialShareCode,
+  encodeTrialShareCode,
   stepTrial,
   trialGuide,
   trialInteract,
+  trialLevel,
+  trialLevelsForPack,
+  trialPackId,
   trialSection,
+  trialSiteId,
+  weeklyFeaturedTrialFor,
   type DriverInput,
   type Trial,
   type TrialEvent,
@@ -40,33 +55,27 @@ import type { UnifiedRenderOptions, UnifiedWebGLRenderer } from '../webgl/unifie
 import { StackWhip, TrialFx } from './fx.js';
 import { batteryHud, challengeIntent, drawChallengeWorld, drawFog, mechanicTags, stackSummary } from './challenges.js';
 import { TrialGhosts } from './ghosts.js';
+import {
+  bestMedalFor,
+  loadSavedCustomTrials,
+  loadTrialProgress,
+  mergeTrialWin,
+  removeCustomTrialCode,
+  saveCustomTrialCode,
+  saveTrialProgress,
+  summarizeTrialProgress,
+  type SavedCustomTrial,
+} from './progress.js';
 
 const STEP_MS = 100; // 1 tick = 0.1 game-min = 100 ms real time (matches TICK_MIN)
-const STORE_KEY = 'ff.trials.v1';
 
-interface Best {
-  stars: number;
-  time: number;
-}
-type Progress = Record<string, Best>;
-
-function loadProgress(): Progress {
+const storage = (() => {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
-    const parsed = raw ? (JSON.parse(raw) as Progress) : {};
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return window.localStorage;
   } catch {
-    return {};
+    return null;
   }
-}
-
-function saveProgress(p: Progress): void {
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(p));
-  } catch {
-    // Private mode / quota: progress just isn't persisted this session.
-  }
-}
+})();
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
@@ -76,8 +85,22 @@ const $ = <T extends HTMLElement>(id: string): T => {
 
 const els = {
   canvas: $<HTMLCanvasElement>('trCanvas'),
+  packTabs: $('trPackTabs'),
+  weekly: $('trWeekly'),
+  packHead: $('trPackHead'),
   levels: $<HTMLOListElement>('trLevels'),
   total: $('trTotal'),
+  shareBtn: $<HTMLButtonElement>('trShareBtn'),
+  sharePopover: $('trSharePopover'),
+  shareClose: $<HTMLButtonElement>('trShareClose'),
+  shareOut: $<HTMLInputElement>('trShareOut'),
+  copyCode: $<HTMLButtonElement>('trCopyCode'),
+  copyLink: $<HTMLButtonElement>('trCopyLink'),
+  shareStatus: $('trShareStatus'),
+  importIn: $<HTMLInputElement>('trImportIn'),
+  importBtn: $<HTMLButtonElement>('trImportBtn'),
+  importErr: $('trImportErr'),
+  siteBadge: $('trSiteBadge'),
   levelName: $('trLevelName'),
   timer: $('trTimer'),
   strikes: $('trStrikes'),
@@ -89,13 +112,18 @@ const els = {
   toasts: $('trToasts'),
   result: $('trResult'),
   resStars: $('trResStars'),
+  resMedal: $('trResMedal'),
   resTitle: $('trResTitle'),
   resLine: $('trResLine'),
   retry: $<HTMLButtonElement>('trRetry'),
   next: $<HTMLButtonElement>('trNext'),
 };
 
-let progress = loadProgress();
+let progress = loadTrialProgress(storage);
+let customTrials: SavedCustomTrial[] = loadSavedCustomTrials(storage);
+let activePack: TrialPackId = 'den-1';
+const weeklyFeatured = weeklyFeaturedTrialFor();
+
 let trial: Trial = createTrial(TRIAL_LEVELS[0].id);
 let prevPose: Pose = poseOf(trial);
 let acc = 0;
@@ -111,13 +139,7 @@ const whip = new StackWhip();
 const fx = new TrialFx(reducedMotion);
 const ghosts = new TrialGhosts({
   stage: els.canvas.parentElement ?? document.body,
-  storage: (() => {
-    try {
-      return window.localStorage;
-    } catch {
-      return null;
-    }
-  })(),
+  storage,
   reducedMotion,
 });
 /** Ghost opacity factor under Lights Out fog (still visible: they are the teaching aid). */
@@ -187,52 +209,257 @@ function poseOf(tr: Trial): Pose {
   return { x: tr.vehicle.px, y: tr.vehicle.py, a: tr.vehicle.angle };
 }
 
+function packLevels(pack: TrialPackId): readonly TrialLevel[] {
+  if (pack === 'custom') return customTrials.map((entry) => entry.level);
+  return trialLevelsForPack(pack);
+}
+
 function unlocked(level: TrialLevel): boolean {
-  if (level.num === 1) return true;
-  const prev = TRIAL_LEVELS.find((l) => l.num === level.num - 1);
+  const pack = trialPackId(level);
+  if (pack === 'custom') return true;
+  if (level.id === weeklyFeatured.levelId) return true;
+  if (level.num <= 1) return true;
+  const levels = trialLevelsForPack(pack);
+  const prev = levels.find((l) => l.num === level.num - 1);
   return !!prev && (progress[prev.id]?.stars ?? 0) > 0;
 }
 
-const starRow = (n: number): string => `<b>${'★'.repeat(n)}</b>${'★'.repeat(Math.max(0, 3 - n))}`;
-
-function renderLevels(): void {
-  els.levels.innerHTML = '';
-  let total = 0;
-  for (const section of TRIAL_SECTIONS) {
-    const head = document.createElement('li');
-    head.className = 'tr-levels__section';
-    head.textContent = section.title;
-    els.levels.appendChild(head);
-    for (const level of TRIAL_LEVELS.filter((l) => trialSection(l) === section.id)) {
-      const best = progress[level.id];
-      total += best?.stars ?? 0;
-      const li = document.createElement('li');
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'tr-level';
-      btn.disabled = !unlocked(level);
-      btn.setAttribute('aria-current', String(level.id === trial.level.id));
-      const tags = section.id === 'challenge' && !btn.disabled ? mechanicTags(level) : [];
-      btn.innerHTML = `
-        <span class="tr-level__num">${level.num}</span>
-        <span>
-          <div class="tr-level__name">${level.name}</div>
-          <div class="tr-level__blurb">${btn.disabled ? 'Clear the previous level to unlock.' : level.blurb}</div>
-          ${tags.length ? `<div class="tr-level__tags">${tags.map((t) => `<span>${t}</span>`).join('')}</div>` : ''}
-          <div class="tr-level__stars">${starRow(best?.stars ?? 0)}${
-            best ? `<span class="tr-level__best">${best.time.toFixed(1)}s</span>` : ''
-          }</div>
-        </span>`;
-      btn.addEventListener('click', () => startLevel(level.id));
-      li.appendChild(btn);
-      els.levels.appendChild(li);
-    }
+function nextLevelAfter(level: TrialLevel): TrialLevel | null {
+  const pack = trialPackId(level);
+  if (pack === 'custom') {
+    const idx = customTrials.findIndex((c) => c.level.id === level.id);
+    return idx >= 0 && idx + 1 < customTrials.length ? customTrials[idx + 1].level : null;
   }
-  els.total.textContent = `${total} / ${TRIAL_LEVELS.length * 3} ★`;
+  const levels = trialLevelsForPack(pack);
+  return levels.find((l) => l.num === level.num + 1) ?? null;
 }
 
-function startLevel(id: string): void {
-  trial = createTrial(id);
+function buildStarsEl(stars: number, bestTime?: number, isPlatinum = false): HTMLDivElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'tr-level__stars';
+  const earned = document.createElement('b');
+  earned.textContent = '★'.repeat(Math.max(0, Math.min(3, stars)));
+  wrap.appendChild(earned);
+  const empty = Math.max(0, 3 - stars);
+  if (empty > 0) wrap.appendChild(document.createTextNode('★'.repeat(empty)));
+  if (isPlatinum) {
+    const plat = document.createElement('span');
+    plat.className = 'tr-medal-badge';
+    plat.textContent = '◆ Platinum';
+    wrap.appendChild(plat);
+  }
+  if (bestTime !== undefined && bestTime > 0) {
+    const t = document.createElement('span');
+    t.className = 'tr-level__best';
+    t.textContent = `${bestTime.toFixed(1)}s`;
+    wrap.appendChild(t);
+  }
+  return wrap;
+}
+
+function renderPackTabs(): void {
+  const summary = summarizeTrialProgress(storage);
+  els.packTabs.innerHTML = '';
+  for (const meta of TRIAL_PACK_CATALOG) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tr-pack-tab';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(activePack === meta.id));
+    btn.title = `${meta.title} — ${meta.subtitle}`;
+    const codeSpan = document.createElement('span');
+    codeSpan.textContent = meta.shortCode;
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'tr-pack-tab__meta';
+    if (meta.siteId) {
+      const p = summary.byPack[meta.siteId];
+      metaSpan.textContent = `${p.earnedStars}/${p.totalStars}★`;
+    } else {
+      metaSpan.textContent = String(customTrials.length);
+    }
+    btn.append(codeSpan, metaSpan);
+    btn.addEventListener('click', () => {
+      activePack = meta.id;
+      renderRail();
+    });
+    els.packTabs.appendChild(btn);
+  }
+  const platPart = summary.platinumCount > 0 ? ` · ${summary.platinumCount} ◆` : '';
+  els.total.textContent = `${summary.earnedStars} / ${summary.totalStars} ★${platPart}`;
+}
+
+function renderWeeklyBanner(): void {
+  els.weekly.innerHTML = '';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'tr-weekly__btn';
+  const left = document.createElement('div');
+  const kicker = document.createElement('div');
+  kicker.className = 'tr-weekly__kicker';
+  kicker.textContent = `Weekly · ${weeklyFeatured.weekKey}`;
+  const title = document.createElement('div');
+  title.className = 'tr-weekly__title';
+  title.textContent = weeklyFeatured.label;
+  left.append(kicker, title);
+
+  const cta = document.createElement('span');
+  cta.className = 'tr-weekly__cta';
+  cta.textContent = trial.level.id === weeklyFeatured.levelId ? 'Playing' : 'Play';
+  btn.append(left, cta);
+  btn.addEventListener('click', () => {
+    activePack = trialPackId(weeklyFeatured.level);
+    startLevel(weeklyFeatured.level);
+  });
+  els.weekly.appendChild(btn);
+}
+
+function appendLevelItem(level: TrialLevel, showTags: boolean, removable = false): void {
+  const best = progress[level.id];
+  const medal = bestMedalFor(best);
+  const li = document.createElement('li');
+  li.className = 'tr-level-row';
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'tr-level';
+  const isUnlocked = unlocked(level);
+  btn.disabled = !isUnlocked;
+  btn.setAttribute('aria-current', String(level.id === trial.level.id));
+
+  const numEl = document.createElement('span');
+  numEl.className = 'tr-level__num';
+  numEl.textContent = trialPackId(level) === 'custom' ? trialSiteId(level).slice(0, 3).toUpperCase() : String(level.num);
+
+  const body = document.createElement('span');
+  const top = document.createElement('div');
+  top.className = 'tr-level__top';
+  const nameEl = document.createElement('div');
+  nameEl.className = 'tr-level__name';
+  nameEl.textContent = level.name;
+  top.appendChild(nameEl);
+
+  if (level.id === weeklyFeatured.levelId) {
+    const wk = document.createElement('span');
+    wk.className = 'tr-level__weekly';
+    wk.textContent = 'Weekly';
+    top.appendChild(wk);
+  }
+  body.appendChild(top);
+
+  const blurbEl = document.createElement('div');
+  blurbEl.className = 'tr-level__blurb';
+  blurbEl.textContent = isUnlocked ? level.blurb : 'Clear the previous level to unlock.';
+  body.appendChild(blurbEl);
+
+  const tags = showTags && isUnlocked ? mechanicTags(level) : [];
+  if (tags.length) {
+    const tagRow = document.createElement('div');
+    tagRow.className = 'tr-level__tags';
+    for (const tagText of tags) {
+      const sp = document.createElement('span');
+      sp.textContent = tagText;
+      tagRow.appendChild(sp);
+    }
+    body.appendChild(tagRow);
+  }
+
+  body.appendChild(buildStarsEl(best?.stars ?? 0, best?.time, medal === 'platinum'));
+  btn.append(numEl, body);
+  btn.addEventListener('click', () => startLevel(level));
+  li.appendChild(btn);
+
+  if (removable) {
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'tr-level__remove';
+    rm.title = 'Remove custom trial';
+    rm.setAttribute('aria-label', `Remove ${level.name}`);
+    rm.textContent = '×';
+    rm.addEventListener('click', () => {
+      customTrials = removeCustomTrialCode(storage, level.id);
+      renderRail();
+    });
+    li.appendChild(rm);
+  }
+
+  els.levels.appendChild(li);
+}
+
+function renderRail(): void {
+  renderPackTabs();
+  renderWeeklyBanner();
+
+  const packMeta = TRIAL_PACK_CATALOG.find((p) => p.id === activePack) ?? TRIAL_PACK_CATALOG[0];
+  els.packHead.innerHTML = '';
+  const phTitle = document.createElement('span');
+  phTitle.className = 'tr-pack-head__title';
+  phTitle.textContent = packMeta.title;
+  const phSub = document.createElement('span');
+  phSub.className = 'tr-pack-head__sub';
+  phSub.textContent = packMeta.subtitle;
+  els.packHead.append(phTitle, phSub);
+
+  els.levels.innerHTML = '';
+  if (activePack === 'den-1') {
+    for (const section of TRIAL_SECTIONS) {
+      const head = document.createElement('li');
+      head.className = 'tr-levels__section';
+      head.textContent = section.title;
+      els.levels.appendChild(head);
+      for (const level of TRIAL_LEVELS.filter((l) => trialSection(l) === section.id)) {
+        appendLevelItem(level, section.id === 'challenge');
+      }
+    }
+  } else if (activePack === 'custom') {
+    if (customTrials.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'tr-custom-empty';
+      const p = document.createElement('p');
+      p.textContent = 'No custom trials yet. Paste a share code (ff-t1_…) or copy a code from any built-in level.';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tr-share-pop__btn tr-share-pop__btn--primary';
+      btn.textContent = 'Import code';
+      btn.addEventListener('click', () => setSharePopoverOpen(true, true));
+      empty.append(p, btn);
+      els.levels.appendChild(empty);
+    } else {
+      for (const entry of customTrials) {
+        appendLevelItem(entry.level, true, true);
+      }
+    }
+  } else {
+    for (const level of trialLevelsForPack(activePack)) {
+      appendLevelItem(level, true);
+    }
+  }
+}
+
+function refreshShareCodeField(): void {
+  try {
+    els.shareOut.value = encodeTrialShareCode(trial.level);
+  } catch {
+    els.shareOut.value = '';
+  }
+}
+
+function setSharePopoverOpen(open: boolean, focusImport = false): void {
+  els.sharePopover.hidden = !open;
+  els.shareBtn.setAttribute('aria-expanded', String(open));
+  els.importErr.textContent = '';
+  els.shareStatus.textContent = '';
+  if (open) {
+    refreshShareCodeField();
+    if (focusImport) els.importIn.focus();
+  }
+}
+
+function startLevel(levelOrId: string | TrialLevel): void {
+  trial = createTrial(levelOrId);
+  activePack = trialPackId(trial.level);
+  const siteId = trialSiteId(trial.level);
+  document.body.dataset.site = siteId;
+
   prevPose = poseOf(trial);
   acc = 0;
   seenSeq = 0;
@@ -245,10 +472,13 @@ function startLevel(id: string): void {
   unified?.onMapRebuilt();
   els.toasts.innerHTML = '';
   els.result.hidden = true;
-  els.levelName.textContent = `${trial.level.num}. ${trial.level.name}`;
+  els.siteBadge.textContent = siteId.toUpperCase();
+  els.levelName.textContent =
+    activePack === 'custom' ? trial.level.name : `${trial.level.num}. ${trial.level.name}`;
   ghostT = 0;
-  ghosts.startLevel(trial, progress[id]?.time ?? null);
-  renderLevels();
+  ghosts.startLevel(trial, progress[trial.level.id]?.time ?? null);
+  refreshShareCodeField();
+  renderRail();
   toast({ seq: 0, t: 0, kind: 'hint', text: trial.level.tip });
 }
 
@@ -384,24 +614,39 @@ function failReason(tr: Trial): { title: string; advice: string } {
 function finish(): void {
   const st = trial.state;
   const won = st.status === 'won';
+  const medal = won ? computeTrialMedal(st.t, st.par, st.strikes) : 'none';
   ghosts.finish(trial);
   if (won) {
-    const best = progress[trial.level.id];
-    if (!best || st.stars > best.stars || (st.stars === best.stars && st.t < best.time)) {
-      progress = { ...progress, [trial.level.id]: { stars: st.stars, time: st.t } };
-      saveProgress(progress);
+    const merged = mergeTrialWin(progress, trial.level.id, st.stars, st.t, medal);
+    if (merged.improved) {
+      progress = merged.next;
+      saveTrialProgress(storage, progress);
     }
   }
-  els.resStars.innerHTML = starRow(won ? st.stars : 0);
+  els.resStars.innerHTML = '';
+  const earnedB = document.createElement('b');
+  earnedB.textContent = '★'.repeat(won ? st.stars : 0);
+  els.resStars.append(earnedB, document.createTextNode('★'.repeat(Math.max(0, 3 - (won ? st.stars : 0)))));
+
+  const platTarget = (st.par * PLATINUM_MULT).toFixed(1);
+  if (won && medal === 'platinum') {
+    els.resMedal.hidden = false;
+    els.resMedal.textContent = '◆ Platinum Medal';
+  } else {
+    els.resMedal.hidden = true;
+    els.resMedal.textContent = '';
+  }
+
   const why = failReason(trial);
   els.resTitle.textContent = won ? `${trial.level.name} clear` : why.title;
+  const platHint = won && medal === 'gold' ? ` · Platinum ≤ ${platTarget}s` : '';
   els.resLine.textContent = won
-    ? `${st.t.toFixed(1)}s · par ${st.par.toFixed(1)}s · ${st.strikes} strike${st.strikes === 1 ? '' : 's'}`
+    ? `${st.t.toFixed(1)}s · par ${st.par.toFixed(1)}s · ${st.strikes} strike${st.strikes === 1 ? '' : 's'}${platHint}`
     : `${st.delivered}/${st.total} delivered. ${why.advice}`;
-  const next = TRIAL_LEVELS.find((l) => l.num === trial.level.num + 1);
+  const next = nextLevelAfter(trial.level);
   els.next.disabled = !next || !unlocked(next);
   els.result.hidden = false;
-  renderLevels();
+  renderRail();
 }
 
 function updateHud(): void {
@@ -517,7 +762,19 @@ const DRIVE_KEYS = new Set([
   'ShiftLeft', 'ShiftRight', 'Space',
 ]);
 
+function isTextInputFocused(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+}
+
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'Escape' && !els.sharePopover.hidden) {
+    setSharePopoverOpen(false);
+    e.preventDefault();
+    return;
+  }
+  if (isTextInputFocused(e.target)) return;
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (DRIVE_KEYS.has(e.code)) {
     keys.add(e.code);
@@ -533,16 +790,65 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'KeyG') {
     ghosts.cycle();
   } else if (e.code === 'KeyR') {
-    startLevel(trial.level.id);
+    startLevel(trial.level);
   } else if (e.code === 'Enter' && !els.result.hidden && !els.next.disabled) {
     els.next.click();
   } else if (/^Digit[1-9]$/.test(e.code)) {
-    const level = TRIAL_LEVELS.find((l) => l.num === Number(e.code.slice(5)));
-    if (level && unlocked(level)) startLevel(level.id);
+    const level = packLevels(activePack).find((l) => l.num === Number(e.code.slice(5)));
+    if (level && unlocked(level)) startLevel(level);
   }
 });
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
+
+// Share / Import popover wiring
+els.shareBtn.addEventListener('click', () => setSharePopoverOpen(els.sharePopover.hidden));
+els.shareClose.addEventListener('click', () => setSharePopoverOpen(false));
+
+async function copyText(text: string, label: string): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    els.shareStatus.textContent = label;
+  } catch {
+    els.shareOut.select();
+    els.shareStatus.textContent = 'Select & copy';
+  }
+}
+
+els.copyCode.addEventListener('click', () => {
+  void copyText(els.shareOut.value, 'Code copied!');
+});
+
+els.copyLink.addEventListener('click', () => {
+  const code = els.shareOut.value;
+  if (!code) return;
+  const url = `${window.location.origin}${window.location.pathname}?code=${encodeURIComponent(code)}`;
+  void copyText(url, 'Link copied!');
+});
+
+function handleImportSubmit(): void {
+  const raw = els.importIn.value.trim();
+  const res = decodeTrialShareCode(raw);
+  if (!res.ok) {
+    els.importErr.textContent = res.error;
+    return;
+  }
+  els.importErr.textContent = '';
+  customTrials = saveCustomTrialCode(storage, raw);
+  els.importIn.value = '';
+  setSharePopoverOpen(false);
+  activePack = 'custom';
+  startLevel(res.level);
+}
+
+els.importBtn.addEventListener('click', handleImportSubmit);
+els.importIn.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    handleImportSubmit();
+  }
+});
 
 // Touch controls: hold a pad button = hold its key; E taps interact.
 for (const btn of document.querySelectorAll<HTMLButtonElement>('#trTouch button')) {
@@ -567,15 +873,46 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('#trTouch button'
   btn.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 
-els.retry.addEventListener('click', () => startLevel(trial.level.id));
+els.retry.addEventListener('click', () => startLevel(trial.level));
 els.next.addEventListener('click', () => {
-  const next = TRIAL_LEVELS.find((l) => l.num === trial.level.num + 1);
-  if (next && unlocked(next)) startLevel(next.id);
+  const next = nextLevelAfter(trial.level);
+  if (next && unlocked(next)) startLevel(next);
 });
 
-// Resume at the first level without stars (or the last unlocked one).
-const resume = TRIAL_LEVELS.find((l) => unlocked(l) && !progress[l.id]) ?? TRIAL_LEVELS[TRIAL_LEVELS.length - 1];
-startLevel(resume.id);
+// Deep-link boot (?code=ff-t1_… | ?level=<id> | ?pack=<packId>) or resume first uncleared level.
+function pickInitialLevel(): TrialLevel {
+  const params = new URLSearchParams(window.location.search);
+  const codeParam = params.get('code');
+  if (codeParam) {
+    const dec = decodeTrialShareCode(codeParam);
+    if (dec.ok) {
+      customTrials = saveCustomTrialCode(storage, codeParam);
+      activePack = 'custom';
+      return dec.level;
+    }
+  }
+  const levelParam = params.get('level');
+  if (levelParam) {
+    const found = trialLevel(levelParam);
+    if (found && unlocked(found)) {
+      activePack = trialPackId(found);
+      return found;
+    }
+  }
+  const packParam = params.get('pack') as TrialPackId | null;
+  if (packParam && TRIAL_PACK_CATALOG.some((p) => p.id === packParam)) {
+    activePack = packParam;
+    const list = packLevels(packParam);
+    const first = list.find((l) => unlocked(l) && !progress[l.id]) ?? list[0];
+    if (first) return first;
+  }
+  const resume =
+    ALL_TRIAL_LEVELS.find((l) => unlocked(l) && !progress[l.id]) ?? TRIAL_LEVELS[TRIAL_LEVELS.length - 1];
+  activePack = trialPackId(resume);
+  return resume;
+}
+
+startLevel(pickInitialLevel());
 requestAnimationFrame(frame);
 
 // Dev server only (stripped from production builds): lets the Playwright visual check stage a loaded stack.

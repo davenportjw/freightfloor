@@ -1,8 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { TrialGhostsResponseSchema, TrialRunSubmitResponseSchema } from '@warehouse/protocol';
-import { createTrial, decodeGhost, TRIAL_LEVELS, type GhostRun } from '@warehouse/sim';
+import { TrialGhostsResponseSchema, TrialRunSubmitResponseSchema, WeeklyTrialResponseSchema } from '@warehouse/protocol';
+import {
+  TRIAL_LEVELS,
+  createTrial,
+  decodeGhost,
+  ghostLevelPar,
+  trialRev,
+  weeklyFeaturedTrialFor,
+  type GhostRun,
+} from '@warehouse/sim';
 import { drive, recordGuided, runOf } from '../../../packages/sim/test/trialDriver.js';
-import { buildLobbyServer, InMemoryLobbyStore, publicIdFor, TRIAL_RUN_RATE_PER_MIN, type StoredSiteDoc } from '../src/index.js';
+import {
+  buildLobbyServer,
+  getWeeklyTrialBoard,
+  InMemoryLobbyStore,
+  publicIdFor,
+  trialBoardKey,
+  TRIAL_RUN_RATE_PER_MIN,
+  type StoredSiteDoc,
+} from '../src/index.js';
 
 const TEST_SECRET = 'test-hmac-secret-key-for-warehouse-lobby-2026';
 const NOW = 1_700_000_000_000;
@@ -174,5 +190,72 @@ describe('Floor Trials shared ghosts API', () => {
     expect(res.statusCode).toBe(503);
     expect(res.json()).toMatchObject({ error: 'ghosts_unavailable' });
     await app.close();
+  });
+
+  it('accepts genuine regional site pack clears (SLC-2, PHX-3, ABQ-4) and sums cross-site stars', async () => {
+    const store = new InMemoryLobbyStore([site]);
+    const { app } = await makeApp(store);
+    let expectedStars = 0;
+    for (const id of ['slc-1', 'phx-3', 'abq-6']) {
+      const tr = createTrial(id);
+      const { rec } = recordGuided(tr);
+      expect(tr.state.status).toBe('won');
+      expectedStars += tr.state.stars;
+      const res = await submit(app, 'client-regional', runOf(tr, rec), `10.2.0.${id.length}`);
+      expect(res.statusCode, `${id}: ${res.body}`).toBe(200);
+      const g = TrialGhostsResponseSchema.parse((await app.inject({ method: 'GET', url: `/api/trials/${id}/ghosts` })).json());
+      expect(g.top[0].time).toBe(tr.state.t);
+    }
+    expect(await store.trialGhosts.getPlayerTrialStars('client-regional')).toBe(expectedStars);
+    await app.close();
+  });
+
+  it('getWeeklyTrialBoard returns deterministic UTC ISO-week featured trial with Platinum/Gold/Silver medals', async () => {
+    const weekMs = Date.UTC(2026, 4, 13, 12, 0, 0); // 2026-W20
+    const featured = weeklyFeaturedTrialFor(weekMs);
+    const par = ghostLevelPar(featured.level.id)!;
+    const store = new InMemoryLobbyStore([site]);
+    const board = trialBoardKey(featured.level.id, trialRev(featured.level));
+
+    await store.trialGhosts.submitTrialRun(board, 'secret-client-plat', {
+      publicId: 'p1_plat',
+      name: 'AuthorAce',
+      time: Math.round(par * 0.8 * 10) / 10,
+      stars: 3,
+      strikes: 0,
+      track: 'AAAA',
+      updatedAt: weekMs,
+    });
+    await store.trialGhosts.submitTrialRun(board, 'secret-client-gold', {
+      publicId: 'p1_gold',
+      name: 'GoldDriver',
+      time: Math.round(par * 1.1 * 10) / 10,
+      stars: 3,
+      strikes: 0,
+      track: 'AAAA',
+      updatedAt: weekMs + 1000,
+    });
+    await store.trialGhosts.submitTrialRun(board, 'secret-client-silver', {
+      publicId: 'p1_silver',
+      name: 'SilverDriver',
+      time: Math.round(par * 0.8 * 10) / 10,
+      stars: 2,
+      strikes: 1,
+      track: 'AAAA',
+      updatedAt: weekMs + 2000,
+    });
+
+    const weekly = WeeklyTrialResponseSchema.parse(await getWeeklyTrialBoard(store.trialGhosts, weekMs));
+    expect(weekly.weekKey).toBe(featured.weekKey);
+    expect(weekly.levelId).toBe(featured.level.id);
+    expect(weekly.siteId).toBe(featured.siteId);
+    expect(weekly.label).toBe(featured.label);
+    expect(weekly.leaderboard).toHaveLength(3);
+    expect(weekly.leaderboard.map((r) => [r.name, r.medal])).toEqual([
+      ['AuthorAce', 'platinum'],
+      ['SilverDriver', 'silver'],
+      ['GoldDriver', 'gold'],
+    ]);
+    expect(JSON.stringify(weekly)).not.toContain('secret-client');
   });
 });

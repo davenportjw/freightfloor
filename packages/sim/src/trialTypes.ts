@@ -1,3 +1,4 @@
+import type { BaseSiteId, TrialPackId } from '@warehouse/protocol';
 import type { TrialBattery, TrialTraffic, TrialWindow } from './trialMechanics.js';
 import type { Point } from './types.js';
 
@@ -58,4 +59,8 @@ export interface TrialLevel {
    * par) would make old runs incomparable; shared ghost runs are keyed by `trialRev(level)`.
    */
   rev?: number;
+  /** Regional warehouse map this level runs on (defaults to `'den-1'`). */
+  siteId?: BaseSiteId;
+  /** Trial pack tab this level belongs to (defaults to `siteId ?? 'den-1'`). */
+  packId?: TrialPackId;
 }
