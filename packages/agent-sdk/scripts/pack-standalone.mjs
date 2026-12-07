@@ -71,7 +71,8 @@ try {
       if (!entry.endsWith('.ts') && !entry.endsWith('.js')) continue;
       const content = readFileSync(join(examplesSrc, entry), 'utf8')
         .replaceAll("'../src/index.js'", "'@warehouse/agent-sdk'")
-        .replaceAll('"../src/index.js"', '"@warehouse/agent-sdk"');
+        .replaceAll('"../src/index.js"', '"@warehouse/agent-sdk"')
+        .replaceAll('packages/agent-sdk/examples/', 'node_modules/@warehouse/agent-sdk/examples/');
       writeFileSync(join(stageExamples, entry), content, 'utf8');
     }
   }

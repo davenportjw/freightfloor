@@ -52,10 +52,10 @@ const res = await ai.models.generateContent({
 
 | Decision Kind | Emitted When | Options Computed by Sim | Validated JSON Reply Schema |
 |---|---|---|---|
-| `contract` | Agent is ~6 tiles from its current drop-off, or idle without a task | Top 6 open orders with distance, slack time, point value, district, current claimant count, aisle congestion, and cross-site `transfer` flag | `{ orderIds: string[], reason: string }` |
-| `hazard` | A floor spill or obstacle is within 3 tiles of the agent's planned path | `reroute` (omitted when `detourLen === null`), `wait`, or `clean`, each annotated with detour tile length, remaining spill duration, and cleanup bonus | `{ choice: 'reroute' \| 'wait' \| 'clean', reason: string }` |
-| `tactics` | Every game-hour and at shift change | Agent's own delivery metrics, shift standings, battery level, and current tactical parameters | Bounded `{ speed: number, buffer: number, respect: number, chargeAt: number, batch: number, note: string }` |
-| `cards` | At each shift deal | Three dealt skill cards with their modifiers and trade-offs | `{ keep: string[], reason?: string }` |
+| `contract` | Agent is ~6 tiles from its current drop-off, or idle without a task | Top 4 open orders with distance, slack time, point value, district, current claimant count, aisle congestion, and cross-site `transfer` flag | `{ orderIds: string[] }` (factual summary synthesized in `parseAndMapDecision`) |
+| `hazard` | A floor spill or obstacle is within 3 tiles of the agent's planned path | `reroute` (omitted when `detourLen === null`), `wait`, or `clean`, each annotated with detour tile length, remaining spill duration, and cleanup bonus | `{ choice: 'reroute' \| 'wait' \| 'clean' }` |
+| `tactics` | Every game-hour and at shift change | Agent's own delivery metrics, shift standings, battery level, and current tactical parameters | Bounded `{ speed: number, buffer: number, respect: number, chargeAt: number, batch: number }` |
+| `cards` | At each shift deal | Three dealt skill cards with their modifiers and trade-offs | `{ keep: string[] }` |
 
 Every applied decision is recorded in the **Decision Journal** (`journal` collection in Firestore with 7-day TTL and in-memory ring buffer for `/api/journal`), capturing `model`, `kind`, `agentId`, `latencyMs`, `promptTokens`, `outputTokens`, and sanitized `reason` (capped at 120 chars). Clicking any AI vehicle in the client HUD inspector displays its persona, last decision reason, and latency.
 
@@ -73,7 +73,7 @@ Each AI agent is assigned one of the 5 warehouse `ARCHETYPES` (`packages/sim/src
 | **Opportunist** | `1.1` | `2` tiles | `0.7` | `20%` | `1` | `poach: true`, Preempts P0 | Grabs the highest-value contract even if another agent already holds a soft claim on it. |
 | **Strategist** | `1.0` | `2` tiles | `0.9` | `22%` | `1` | `tunable: true` | Retunes its own tactical parameters (`speed`, `buffer`, `respect`, `chargeAt`, `batch`) via Gemini at shift boundaries and every game-hour. |
 
-Because the system instructions, warehouse rules, and persona strategy rubrics (`PERSONA_RUBRICS`) are static across calls for a given archetype, `apps/site` uses static per-archetype system instructions (`PERSONA_SYSTEM_INSTRUCTIONS[req.persona]`, omitting `agentId` from `systemInstruction` to maximize implicit prefix cache hits across all 20 fleet vehicles) and compact top-6 pre-scored JSON candidates (`thinkingBudget: 0`, `maxOutputTokens: 80`, `reason`/`note` ≤ 40 chars, description-free response schemas) enriched with `bayFill`, `combo`, `activeGoals`, and `rivalTarget`.
+Because the system instructions, warehouse rules, and persona strategy rubrics (`PERSONA_RUBRICS`) are static across calls for a given archetype, `apps/site` uses compact per-archetype system instructions (`PERSONA_SYSTEM_INSTRUCTIONS[req.persona]`, omitting `agentId` from `systemInstruction`) and pipe-delimited top-4 pre-scored candidates (`thinkingBudget: 0`, `maxOutputTokens: 80`, reason-less response schemas with factual summaries synthesized in `parseAndMapDecision`) enriched with `bayFill`, `combo`, `activeGoals`, and `rivalTarget`.
 
 ---
 
@@ -84,7 +84,7 @@ Work is strictly partitioned between the deterministic 10 Hz simulation loop (`@
 - **Game Engine (`@warehouse/sim` · 10 Hz Local)**:
   - Binary-heap `A*` pathfinding (`findPath`) factoring one-way lane arrows, player cones, spills, and aisle traffic heat.
   - Forward 1–3 tile occupancy reservations (`buildOccupancy`), steering, and collision avoidance.
-  - Deterministic pre-scoring (`scoreOrder` / `scoreOrdersFor`) to rank open orders into the top-6 candidates before prompting Gemini.
+  - Deterministic pre-scoring (`scoreOrder` / `scoreOrdersFor`) to rank open orders into the top-4 candidates before prompting Gemini.
   - Immediate P0 alert preemption (`preemptForP0`) and automatic charger routing (`goCharge`) whenever `battery < chargeAt` (skipping the LLM call).
 - **Gemini (`gemini-3.5-flash-lite` · Async Background)**:
   - Asynchronous contract dispatch pre-fetched when idle or `≤6` tiles before completing the current bay drop-off.
@@ -171,3 +171,7 @@ When a browser exposes `document.modelContext` (or falls back to `navigator.mode
 - **Interactive Gameplay Tools (`readOnlyHint: false`)**:
   - `switch_game_mode` (`{ mode }`), `choose_order` (`{ orderId }`), `toggle_copilot` (`{ enabled? }`), `set_chassis` (`{ chassis }`), `start_coop_wave` (`{}`), `vote_coop_perk` (`{ mutator }`), `start_commander_run` (`{ trucks }` — validated 3-truck `CommanderTruckSpec[]`), `command_squad_truck` (`{ vid, directive }` — validated `AgentDirective`), and `honk` (`{}`).
 - **Strict Validation & Zero Fabrication**: Every interactive tool validates arguments against `@warehouse/protocol` Zod schemas and checks both bridge attachment and `session.connected === true` before delegating to `WebMcpActionBridge`. Invalid inputs, unattached bridges, disconnected sessions, or bridge refusals always return an explicit `isError: true` error result (`{ ok: false, error }`) and never fabricate success.
+
+### 8.3 Standalone `@warehouse/agent-sdk` Tarball (`/sdk/agent-sdk.tgz`)
+
+Building `@warehouse/agent-sdk` runs `packages/agent-sdk/scripts/pack-standalone.mjs`, which bundles compiled `@warehouse/protocol` alongside `@warehouse/agent-sdk` and rewritten starter scripts (`examples/heuristic-driver.ts`, `examples/llm-driver.ts`) into `packages/agent-sdk/dist/agent-sdk.tgz`. `@warehouse/client`'s Vite build copies it to `apps/client/dist/sdk/agent-sdk.tgz`, so `warehouse-lobby` serves it directly at `https://freightfloor.com/sdk/agent-sdk.tgz` for clone-free installation (`npm install https://freightfloor.com/sdk/agent-sdk.tgz`, documented on `/agents.html` and `/.well-known/agent-skills/freightfloor/SKILL.md`).

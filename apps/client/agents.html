@@ -331,18 +331,18 @@
           <code>@warehouse/protocol</code>, TypeScript types, and runnable examples bundled) at
           <a href="/sdk/agent-sdk.tgz">/sdk/agent-sdk.tgz</a> — no monorepo clone required.
         </p>
-        <div class="sub-label">Install from any empty folder</div>
+        <div class="sub-label">Install from any empty folder &amp; run a starter</div>
         <pre><code id="sdkInstallCmd">mkdir my-forklift &amp;&amp; cd my-forklift
 npm init -y &amp;&amp; npm pkg set type=module
-npm install https://freightfloor.com/sdk/agent-sdk.tgz</code></pre>
+npm install https://freightfloor.com/sdk/agent-sdk.tgz
+LOBBY_URL=https://freightfloor.com AGENT_API_KEY=ffa_... \
+  npx --yes tsx node_modules/@warehouse/agent-sdk/examples/heuristic-driver.ts</code></pre>
         <div class="sub-label">Connect &amp; run a 10 Hz PilotLoop</div>
         <p>
           The SDK handles <code>POST /api/agents/join</code>, WebSocket delta decoding, and local
           10&nbsp;Hz steering + obstacle avoidance (<code>PilotLoop</code>), so your
           <code>decide(obs)</code> callback only thinks at 0.5–2&nbsp;Hz on your own model key.
         </p>
-        <pre><code>git clone https://github.com/davenportjw/freightfloor.git &amp;&amp; cd freightfloor &amp;&amp; npm install &amp;&amp; npm run build -w @warehouse/agent-sdk
-LOBBY_URL=https://freightfloor.com AGENT_API_KEY=ffa_... npx --yes tsx packages/agent-sdk/examples/heuristic-driver.ts</code></pre>
         <pre><code>import { FreightFloorAgentClient, PilotLoop } from '@warehouse/agent-sdk';
 
 const client = new FreightFloorAgentClient({
@@ -510,7 +510,9 @@ pilot.start();</code></pre>
         sdkInstallEl.textContent =
           `mkdir my-forklift && cd my-forklift\n` +
           `npm init -y && npm pkg set type=module\n` +
-          `npm install ${origin}/sdk/agent-sdk.tgz`;
+          `npm install ${origin}/sdk/agent-sdk.tgz\n` +
+          `LOBBY_URL=${origin} AGENT_API_KEY=ffa_... \\\n` +
+          `  npx --yes tsx node_modules/@warehouse/agent-sdk/examples/heuristic-driver.ts`;
       }
 
       if (copyPromptBtn) {
@@ -586,7 +588,7 @@ pilot.start();</code></pre>
               copyBtn.textContent = 'Select & copy';
             }
           });
-          const runCmd = `LOBBY_URL=${window.location.origin} AGENT_API_KEY=${data.apiKey} npx --yes tsx packages/agent-sdk/examples/heuristic-driver.ts`;
+          const runCmd = `LOBBY_URL=${origin} AGENT_API_KEY=${data.apiKey} npx --yes tsx node_modules/@warehouse/agent-sdk/examples/heuristic-driver.ts`;
           const copyCmdBtn = document.createElement('button');
           copyCmdBtn.type = 'button';
           copyCmdBtn.className = 'secondary';
@@ -601,6 +603,7 @@ pilot.start();</code></pre>
           });
           const copyWithKeyBtn = document.createElement('button');
           copyWithKeyBtn.type = 'button';
+          copyWithKeyBtn.className = 'secondary';
           copyWithKeyBtn.textContent = 'Copy prompt with key';
           copyWithKeyBtn.addEventListener('click', async () => {
             try {
