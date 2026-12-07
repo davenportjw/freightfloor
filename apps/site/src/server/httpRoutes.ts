@@ -1,6 +1,6 @@
 import { isValidSiteId, signTicket, type SiteId } from '@warehouse/protocol';
 import { validateDisplayName } from '@warehouse/armor';
-import { setPhase } from '@warehouse/sim';
+import { normalizeHeatRoomCode, setPhase } from '@warehouse/sim';
 import { publicizeSnapshot } from '../public-id.js';
 import {
   countActiveDrivers,
@@ -9,7 +9,7 @@ import {
   type SiteServerContext,
 } from './constants.js';
 import { hasValidProxyHeader, verifyTransferPushRequest } from './auth.js';
-import { snapshotForRecipient, type DeltaEncoder } from './deltaEncoder.js';
+import { encodeHeatRoom, snapshotForRecipient, type DeltaEncoder } from './deltaEncoder.js';
 import type { SiteLifecycle } from './lifecycle.js';
 
 export function registerHttpRoutes(
@@ -172,6 +172,36 @@ export function registerHttpRoutes(
         nlPipeline.getArmorBlocks1h(nowMs),
       ),
     };
+  });
+
+  app.get<{ Params: { roomCode: string } }>('/api/heats/:roomCode', async (req, reply) => {
+    const query = (req.query || {}) as { site?: string };
+    const requestedSite =
+      query.site && isValidSiteId(query.site) ? query.site : siteId;
+    if (
+      requireProxyAuth &&
+      !hasValidProxyHeader(req.headers, siteId, ticketSecret, requestedSite)
+    ) {
+      return reply.code(403).send({
+        ok: false,
+        error: 'Direct backend access is forbidden; use warehouse-lobby gateway',
+      });
+    }
+    const targetWorld =
+      requestedSite !== siteId && annexServers.has(requestedSite)
+        ? annexServers.get(requestedSite)!.world
+        : world;
+    const normCode = normalizeHeatRoomCode(req.params.roomCode || '');
+    const room = targetWorld.heatRooms?.[normCode];
+    const encoded = encodeHeatRoom(room);
+    if (!encoded) {
+      return reply.code(404).send({
+        ok: false,
+        error: 'room_not_found',
+      });
+    }
+    reply.header('Cache-Control', 'no-store');
+    return { ok: true, room: encoded };
   });
 
   app.post('/api/ticket', async (req, reply) => {

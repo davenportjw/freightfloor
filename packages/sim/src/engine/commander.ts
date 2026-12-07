@@ -75,8 +75,12 @@ function normalizeFocusBay(raw: string | undefined | null): string | null {
 }
 
 function deriveShortTag(w: World, commanderPublicId: string, commanderId: string): string {
-  const source = (commanderPublicId || commanderId).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-  const stripped = source.replace(/^(PUB|USR|USER|CLI|CLIENT|CMD)/, '');
+  const raw = (commanderPublicId || commanderId).replace(
+    /^(p1_|pub_|usr_|user_|cli_|client_|cmd_)/i,
+    '',
+  );
+  const source = raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const stripped = source.replace(/^(P1|PUB|USR|USER|CLI|CLIENT|CMD)/, '');
   const base = (stripped.slice(0, 4) || source.slice(-4) || 'SQD').slice(0, 4);
 
   const inUse = (tag: string): boolean => {

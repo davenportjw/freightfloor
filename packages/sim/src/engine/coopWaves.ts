@@ -32,6 +32,12 @@ export const COOP_MIN_WAVE_DURATION_MIN = 90;
 export const COOP_MAX_WAVE_DURATION_MIN = 120;
 export const COOP_WAVE_DURATION_STEP_MIN = 10;
 
+/**
+ * Retention window (game-minutes) for a failed Co-Op wave summary before it auto-clears from
+ * `world.coopWave` so stale failure cards never linger permanently on the shard.
+ */
+export const COOP_FAILED_TTL_MIN = 15;
+
 const COOP_BAY_WINDOW_LABEL_PREFIX = 'Co-Op Wave ';
 
 /** Concrete gameplay modifiers produced by active Co-Op wave mutators. */
@@ -410,7 +416,14 @@ export function voteCoopPerk(
 export function stepCoopWaves(w: World): void {
   if (w.phase !== 'running') return;
   const cw = w.coopWave;
-  if (!cw || !cw.active) return;
+  if (!cw) return;
+  if (!cw.active) {
+    if (cw.failedAt != null && w.t - cw.failedAt >= COOP_FAILED_TTL_MIN) {
+      w.coopWave = undefined;
+      w.coopVotes = undefined;
+    }
+    return;
+  }
 
   if (cw.intermissionEndsAt !== null) {
     if (w.t < cw.intermissionEndsAt) return;

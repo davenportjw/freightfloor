@@ -8,6 +8,7 @@ import {
   type ServerMessage,
 } from '@warehouse/protocol';
 import {
+  COOP_FAILED_TTL_MIN,
   deliver,
   encodeGhost,
   getCommanderRun,
@@ -214,11 +215,24 @@ describe('Site Server Wave 2 WS Integration (all 8 messages, deltas, cleanup, pe
     server.world.t = server.world.coopWave!.waveEndsAt + 1;
     await server.stepTick(Date.now());
     expect(server.world.coopWave?.active).toBe(false);
+    const failedAt = server.world.coopWave!.failedAt!;
 
     const hall = await persistence.listCoopHall(10, 'den-1');
     expect(hall.length).toBeGreaterThanOrEqual(1);
     expect(hall[0]!.wave).toBe(1);
     expect(hall[0]!.score).toBeGreaterThan(0);
+
+    // B3: After COOP_FAILED_TTL_MIN, failed coopWave auto-clears and broadcasts `coopWave: null`
+    const beforeClearIdx = alice.msgs.length;
+    server.world.t = failedAt + COOP_FAILED_TTL_MIN + 0.2;
+    await server.stepTick(Date.now());
+    expect(server.world.coopWave).toBeUndefined();
+    const clearedDelta = await waitFor(() =>
+      alice.msgs
+        .slice(beforeClearIdx)
+        .find((m): m is DeltaMessage => m.type === 'delta' && m.coopWave === null),
+    );
+    expect(clearedDelta.coopWave).toBeNull();
 
     // Zero raw clientId leakage on any received WS frame
     for (const frame of alice.raw) {
@@ -277,6 +291,15 @@ describe('Site Server Wave 2 WS Integration (all 8 messages, deltas, cleanup, pe
       host.msgs.find((m) => m.type === 'delta' && m.heatRoom?.phase === 'countdown'),
     );
 
+    // Site HTTP endpoint exposes live Heat room state for Lobby GET /api/heats/:roomCode
+    const liveHttp = await server.app.inject({ method: 'GET', url: '/api/heats/K7M4P2' });
+    expect(liveHttp.statusCode).toBe(200);
+    const liveBody = liveHttp.json() as { ok: boolean; room: { phase: string; players: unknown[]; hostPublicId: string } };
+    expect(liveBody.ok).toBe(true);
+    expect(liveBody.room.phase).toBe('countdown');
+    expect(liveBody.room.players).toHaveLength(2);
+    expect(liveBody.room.hostPublicId).toBe(pid(hostId));
+
     // Guest leaves cleanly via leaveHeatRoom
     guest.send({ type: 'leaveHeatRoom' });
     await waitFor(() =>
@@ -324,9 +347,45 @@ describe('Site Server Wave 2 WS Integration (all 8 messages, deltas, cleanup, pe
 
     // Squad vehicles carry public commanderId and isCommanderSquad on deltas (NEVER raw clientId!)
     const squadVid = c1SquadDelta.commanderSquad!.squadVids[0]!;
+    expect(squadVid.startsWith('CMD-P1')).toBe(false);
     const squadVDelta = c1SquadDelta.vehicles.find((v) => v.id === squadVid);
     expect(squadVDelta?.isCommanderSquad).toBe(true);
     expect(squadVDelta?.commanderId).toBe(pid(c1Id));
+
+    // B2: Commander isolation regressions
+    // 1. Player B (c2) CANNOT hijack Player A's (c1) CMD-* squad truck via takeWheel
+    c2.send({ type: 'takeWheel', vid: squadVid });
+    await waitFor(() =>
+      c2.msgs.find((m) => m.type === 'error' && m.code === 'commander_squad_protected'),
+    );
+    expect(server.world.vehicles.find((v) => v.id === squadVid)?.human).toBe(false);
+
+    // 2. Active Commander A (c1) CANNOT claim a regular floor truck (FL-01) via takeWheel
+    const aiFloorTruck = server.world.vehicles.find((v) => !v.isCommanderSquad && !v.human)!;
+    c1.send({ type: 'takeWheel', vid: aiFloorTruck.id });
+    await waitFor(() =>
+      c1.msgs.find((m) => m.type === 'error' && m.code === 'commander_active'),
+    );
+    expect(aiFloorTruck.human).toBe(false);
+    expect(server.world.vehicles.some((v) => v.ownerClientId === c1Id || v.controlledByClientId === c1Id)).toBe(false);
+
+    // 3. Active Commander A (c1) CANNOT switch into a driving mode via setRunMode
+    const c1ErrBefore = c1.msgs.length;
+    c1.send({ type: 'setRunMode', mode: 'blitz' });
+    await waitFor(() =>
+      c1.msgs.slice(c1ErrBefore).find((m) => m.type === 'error' && m.code === 'commander_active'),
+    );
+
+    // 4. Active Commander A opening a second driver tab stays spectator (never double-dips driver seat!)
+    const c1SecondTab = await connectClient(wsUrl, c1Id, 'CmdAlpha');
+    const secondWelcome = c1SecondTab.msgs.find((m) => m.type === 'welcome') as
+      | { you?: { role?: string; vid?: string | null } }
+      | undefined;
+    expect(secondWelcome?.you?.role).toBe('spectator');
+    expect(secondWelcome?.you?.vid).toBeNull();
+    expect(server.world.vehicles.some((v) => v.ownerClientId === c1Id)).toBe(false);
+    c1SecondTab.ws.close();
+    await sleep(30);
 
     // c2 does NOT receive c1's commanderSquad
     await server.stepTick(Date.now());

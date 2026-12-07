@@ -8,6 +8,7 @@ import {
   HeatRoomResponseSchema,
   verifyTicket,
   WeeklyTrialResponseSchema,
+  type HeatRoomState,
 } from '@warehouse/protocol';
 import { encodeGhost, trialRev, weeklyFeaturedTrialFor } from '@warehouse/sim';
 import {
@@ -40,18 +41,6 @@ function makeValidTrack(samples = 20): string {
   return encodeGhost({ x, y, a, fork, sway, stack, events: [] });
 }
 
-function makeTeleportTrack(): string {
-  return encodeGhost({
-    x: [5, 25, 45],
-    y: [5, 5, 5],
-    a: [0, 0, 0],
-    fork: [0, 0, 0],
-    sway: [0, 0, 0],
-    stack: [0, 0, 0],
-    events: [],
-  });
-}
-
 describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
   const apps: FastifyInstance[] = [];
 
@@ -61,17 +50,19 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
     }
   });
 
-  it('registers Blitz Heat routes and pins every friend joining with roomCode to the exact same shard', async () => {
-    const nowMs = Date.UTC(2026, 11, 7, 15, 1, 0);
+  it('registers Blitz Heat routes, merges live shard state + TTL expiry, and pins roomCode joins to the same shard', async () => {
+    let nowMs = Date.UTC(2026, 11, 7, 15, 1, 0);
     const store = new InMemoryLobbyStore([
       { id: 'den-1', state: 'live', phase: 'running', drivers: 12, spectators: 0, tier: 0, shipped: 40, updatedAt: nowMs },
       { id: 'slc-2', state: 'break', phase: 'break', drivers: 0, spectators: 0, tier: 0, shipped: 10, updatedAt: nowMs },
     ]);
+    let liveRoomOverride: Partial<HeatRoomState> | null = null;
     const app = await buildLobbyServer({
       store,
       ticketSecret: SECRET,
       now: () => nowMs,
       rateLimitPerMin: 120,
+      fetchLiveHeatRoom: async () => liveRoomOverride,
     });
     apps.push(app);
 
@@ -88,11 +79,28 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
     expect(created.room.hostPublicId).toBe(publicIdFor('host-client', SECRET));
     expect(created.joinUrl).toContain(`?room=${created.room.roomCode}`);
 
-    // Lookup room by code
+    // Lookup room by code (lobby-time fallback when shard has not materialized room yet)
     const getRes = await app.inject({ method: 'GET', url: `/api/heats/${created.room.roomCode}` });
     expect(getRes.statusCode).toBe(200);
     expect(getRes.headers['cache-control']).toBe('no-store');
     expect(HeatRoomResponseSchema.parse(getRes.json()).room.roomCode).toBe(created.room.roomCode);
+
+    // When shard reports live state (mid-race + host reassignment), GET /api/heats/:code merges it
+    const newHostPub = publicIdFor('friend-1', SECRET);
+    liveRoomOverride = {
+      phase: 'live',
+      hostPublicId: newHostPub,
+      players: [
+        { publicId: newHostPub, name: 'Friend 1', pts: 140, deliveries: 3, rank: 1, finished: false },
+      ],
+    };
+    const liveGetRes = await app.inject({ method: 'GET', url: `/api/heats/${created.room.roomCode}` });
+    expect(liveGetRes.statusCode).toBe(200);
+    const liveParsed = HeatRoomResponseSchema.parse(liveGetRes.json());
+    expect(liveParsed.room.phase).toBe('live');
+    expect(liveParsed.room.hostPublicId).toBe(newHostPub);
+    expect(liveParsed.room.players).toHaveLength(1);
+    liveRoomOverride = null;
 
     // Unknown room returns 404
     const missRes = await app.inject({ method: 'GET', url: '/api/heats/NOPE99' });
@@ -135,9 +143,14 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
     expect(t1.ok && t1.payload.roomCode).toBe(created.room.roomCode);
     expect(t2.ok && t2.payload.roomCode).toBe(created.room.roomCode);
     expect(t1.ok && t1.payload.runMode).toBe('heat');
+
+    // Expired room is pruned and returns 404
+    nowMs += 31 * 60 * 1000;
+    const expiredRes = await app.inject({ method: 'GET', url: `/api/heats/${created.room.roomCode}` });
+    expect(expiredRes.statusCode).toBe(404);
   });
 
-  it('serves GET/POST /api/daily/ghosts with validation, no-store, zero fake ghosts, and real 503 on store failure', async () => {
+  it('serves GET /api/daily/ghosts by publicId (and clientId), rejects unauthenticated POST /api/daily/ghosts (B1), and surfaces 503 on store error', async () => {
     const nowMs = Date.UTC(2026, 11, 7, 16, 0, 0);
     const store = new InMemoryLobbyStore();
     const app = await buildLobbyServer({
@@ -158,48 +171,66 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
       myBest: null,
     });
 
-    // Rejects teleporting track with 422
-    const badRes = await app.inject({
+    // B1 regression: unauthenticated POST /api/daily/ghosts MUST be rejected (404) so attackers
+    // cannot forge Daily leaderboard scores or #1 ghosts outside authoritative site WS `submitDailyGhost`.
+    const trackA = makeValidTrack(25);
+    const trackB = makeValidTrack(30);
+    const forgedRes = await app.inject({
       method: 'POST',
       url: '/api/daily/ghosts',
       payload: {
-        clientId: 'cheater-1',
+        clientId: 'forged-attacker-0001',
         dayKey: '2026-12-07',
-        score: 999,
-        deliveries: 10,
-        track: makeTeleportTrack(),
+        name: 'FORGED',
+        score: 999999,
+        deliveries: 999,
+        track: trackA,
       },
     });
-    expect(badRes.statusCode).toBe(422);
-    expect(badRes.json().reason).toBe('implausible_step');
+    expect([404, 405]).toContain(forgedRes.statusCode);
+    const afterForge = await app.inject({ method: 'GET', url: '/api/daily/ghosts?dayKey=2026-12-07' });
+    expect(DailyGhostsResponseSchema.parse(afterForge.json()).leader).toBeNull();
 
-    // Accepts valid ghost submissions and serves leader + myBest
-    const trackA = makeValidTrack(25);
-    const trackB = makeValidTrack(30);
-    const p1 = await app.inject({
-      method: 'POST',
-      url: '/api/daily/ghosts',
-      payload: { clientId: 'daily-a', dayKey: '2026-12-07', score: 420, deliveries: 7, name: 'Alpha', track: trackA },
+    // Server-authoritative ghost docs (persisted by site WS `submitDailyGhost`) are served cleanly
+    const pubA = publicIdFor('daily-a', SECRET);
+    const pubB = publicIdFor('daily-b', SECRET);
+    await store.dailyGhosts.upsertDailyGhostDoc('2026-12-07', 'daily-a', {
+      publicId: pubA,
+      name: 'Alpha',
+      pts: 420,
+      deliveries: 7,
+      track: trackA,
+      updatedAt: nowMs - 2000,
     });
-    const p2 = await app.inject({
-      method: 'POST',
-      url: '/api/daily/ghosts',
-      payload: { clientId: 'daily-b', dayKey: '2026-12-07', score: 290, deliveries: 5, name: 'Bravo', track: trackB },
+    await store.dailyGhosts.upsertDailyGhostDoc('2026-12-07', 'daily-b', {
+      publicId: pubB,
+      name: 'Bravo',
+      pts: 290,
+      deliveries: 5,
+      track: trackB,
+      updatedAt: nowMs - 1000,
     });
-    expect(p1.statusCode).toBe(200);
-    expect(p2.statusCode).toBe(200);
 
-    const readRes = await app.inject({
+    // NB #7: Lookup by opaque `publicId` resolves `myBest` without putting raw clientId in URL logs
+    const readByPub = await app.inject({
+      method: 'GET',
+      url: `/api/daily/ghosts?dayKey=2026-12-07&publicId=${encodeURIComponent(pubB)}`,
+    });
+    expect(readByPub.statusCode).toBe(200);
+    expect(readByPub.headers['cache-control']).toBe('no-store');
+    const bodyPub = DailyGhostsResponseSchema.parse(readByPub.json());
+    expect(bodyPub.leader?.name).toBe('Alpha');
+    expect(bodyPub.leader?.score).toBe(420);
+    expect(bodyPub.myBest?.name).toBe('Bravo');
+    expect(bodyPub.myBest?.publicId).toBe(pubB);
+
+    // Backwards-compatible lookup by `clientId` still works
+    const readByCid = await app.inject({
       method: 'GET',
       url: '/api/daily/ghosts?dayKey=2026-12-07&clientId=daily-b',
     });
-    expect(readRes.statusCode).toBe(200);
-    expect(readRes.headers['cache-control']).toBe('no-store');
-    const body = DailyGhostsResponseSchema.parse(readRes.json());
-    expect(body.leader?.name).toBe('Alpha');
-    expect(body.leader?.score).toBe(420);
-    expect(body.myBest?.name).toBe('Bravo');
-    expect(body.myBest?.publicId).toBe(publicIdFor('daily-b', SECRET));
+    expect(readByCid.statusCode).toBe(200);
+    expect(DailyGhostsResponseSchema.parse(readByCid.json()).myBest?.publicId).toBe(pubB);
 
     // Real 503 when dailyGhosts store fails
     const brokenGhostStore: DailyGhostStore = {
@@ -216,12 +247,6 @@ describe('Lobby Wave 2 HTTP Routes & Room Affinity Integration', () => {
     apps.push(brokenApp);
     const errGet = await brokenApp.inject({ method: 'GET', url: '/api/daily/ghosts?dayKey=2026-12-07' });
     expect(errGet.statusCode).toBe(503);
-    const errPost = await brokenApp.inject({
-      method: 'POST',
-      url: '/api/daily/ghosts',
-      payload: { clientId: 'daily-a', dayKey: '2026-12-07', score: 100, deliveries: 2, track: trackA },
-    });
-    expect(errPost.statusCode).toBe(503);
   });
 
   it('serves GET /api/commander/leaderboard, GET /api/trials/weekly, and GET /api/coop/hall with real 503 error handling', async () => {
