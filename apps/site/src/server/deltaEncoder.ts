@@ -10,6 +10,7 @@ import {
   dayKeyToMs,
   quantiseCoord,
   type ActiveCrisis,
+  type BayWindow,
   type DailyScoreDoc,
   type DeltaMessage,
   type DeltaStats,
@@ -128,6 +129,9 @@ export function snapshotForRecipient(
       players: [],
       heat: [],
       activeCrisis: encodeActiveCrisis(world.activeCrisis),
+      ...(encodeBayWindows(world.bayWindows)
+        ? { bayWindows: encodeBayWindows(world.bayWindows) }
+        : {}),
     };
   }
 
@@ -148,6 +152,8 @@ export function snapshotForRecipient(
   }
   snap.cards = filteredCards;
   snap.activeCrisis = encodeActiveCrisis(world.activeCrisis);
+  const bayWindows = encodeBayWindows(world.bayWindows);
+  if (bayWindows) snap.bayWindows = bayWindows;
   return snap;
 }
 
@@ -181,6 +187,20 @@ export function encodeActiveCrisis(
     targetBays: crisis.targetBays.slice(),
     multiplier: round2(crisis.multiplier),
   };
+}
+
+/** Compact wire encoder for `world.bayWindows` (omitted when empty/unwindowed). */
+export function encodeBayWindows(
+  bayWindows: Record<string, BayWindow> | null | undefined,
+): Record<string, BayWindow> | undefined {
+  if (!bayWindows) return undefined;
+  const entries = Object.entries(bayWindows);
+  if (entries.length === 0) return undefined;
+  const out: Record<string, BayWindow> = {};
+  for (const [bayId, win] of entries) {
+    out[bayId] = { ...win };
+  }
+  return out;
 }
 
 /**
@@ -812,6 +832,8 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       };
     }
 
+    const bayWindowsPayload = encodeBayWindows(world.bayWindows);
+
     return {
       type: 'delta',
       t: world.t,
@@ -826,6 +848,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       difficulty: world.difficulty,
       tier: world.tier,
       activeCrisis: crisisPayload,
+      ...(bayWindowsPayload ? { bayWindows: bayWindowsPayload } : {}),
       stats: {
         totals: world.totals,
         day: world.day,

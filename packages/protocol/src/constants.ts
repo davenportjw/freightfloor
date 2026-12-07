@@ -218,3 +218,14 @@ export const ActiveCrisisSchema = z.object({
   multiplier: z.number().positive(),
 });
 export type ActiveCrisis = z.infer<typeof ActiveCrisisSchema>;
+
+export const BayWindowSchema = z.object({
+  openAt: z.number().optional(),
+  closesAt: z.number().optional(),
+  period: z.number().positive().optional(),
+  open: z.number().nonnegative().optional(),
+  offset: z.number().optional(),
+  multiplier: z.number().positive().optional(),
+  label: z.string().optional(),
+});
+export type BayWindow = z.infer<typeof BayWindowSchema>;

@@ -391,7 +391,7 @@ export function isBayWindowOpen(win: BayWindow | null | undefined, t: number): b
     Number.isFinite(win.open)
   ) {
     const offset = typeof win.offset === 'number' && Number.isFinite(win.offset) ? win.offset : 0;
-    const phase = (((t - offset) % win.period) + win.period) % win.period;
+    const phase = (((t + offset) % win.period) + win.period) % win.period;
     if (phase >= win.open) return false;
   }
   return true;

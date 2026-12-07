@@ -167,6 +167,7 @@ describe('own-event popups', () => {
     expect(routeSimEvent(ev('scrape', { vid: ME }), 'driving', ME, KEY)).toBe('popup');
     expect(routeSimEvent(ev('honk', { vid: ME, horn: 'airhorn' }), 'driving', ME, KEY)).toBe('popup');
     expect(routeSimEvent(ev('crisis_start', { text: 'Express Convoy started' }), 'driving', ME, KEY)).toBe('alert');
+    expect(routeSimEvent(ev('crisis_end', { text: 'Express Convoy ended' }), 'driving', ME, KEY)).toBe('alert');
 
     // Other vehicles' Wave 1 events stay quiet in Drive.
     expect(routeSimEvent(ev('near_miss_boost', { vid: 'TU-02' }), 'driving', ME, KEY)).toBe('drop');

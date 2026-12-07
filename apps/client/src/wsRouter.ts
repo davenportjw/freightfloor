@@ -99,6 +99,17 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
     onSimEvent,
   } = deps;
 
+  function applySavedChassisIfEligible(): void {
+    const me = store.myVehicle();
+    if (!me || me.runFinished) return;
+    if (me.runMode !== 'freerange' && me.runStartedAt != null) return;
+    const wantedChassis = typeof store.chassis === 'function' ? store.chassis() : store.ui.chassis;
+    if (!wantedChassis || wantedChassis === (me.chassis ?? 'counterbalance')) return;
+    const cargoCount = me.cargo?.length ?? 0;
+    if (wantedChassis === 'speedster' && cargoCount > 1) return;
+    send({ type: 'setChassis', chassis: wantedChassis }, true);
+  }
+
   return function onMessage(msg: ServerMessage): void {
     const now = performance.now();
     analytics.track(eventForServerMessage(msg));
@@ -142,16 +153,7 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
           send({ type: 'dispatchersCallPref', enabled: false }, true);
         }
         // Apply persisted forklift chassis preference when pre-run (before Blitz clock starts) or Free Range.
-        if (
-          welcomedMe &&
-          !welcomedMe.runFinished &&
-          (welcomedMe.runMode === 'freerange' || welcomedMe.runStartedAt == null)
-        ) {
-          const wantedChassis = typeof store.chassis === 'function' ? store.chassis() : store.ui.chassis;
-          if (wantedChassis && wantedChassis !== (welcomedMe.chassis ?? 'counterbalance')) {
-            send({ type: 'setChassis', chassis: wantedChassis }, true);
-          }
-        }
+        applySavedChassisIfEligible();
         const sw = store.network.switching;
         if (sw?.status === 'pending') {
           setSwitching({
@@ -239,7 +241,11 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
       case 'presence': {
         const before = store.you?.vid ?? null;
         store.applyPresence(msg.players);
-        if ((store.you?.vid ?? null) !== before) input.reset();
+        const after = store.you?.vid ?? null;
+        if (after !== before) {
+          input.reset();
+          if (after !== null) applySavedChassisIfEligible();
+        }
         break;
       }
       case 'brainHealth':

@@ -19,7 +19,7 @@ import {
   type ProfileCosmeticsResponse,
 } from '@warehouse/protocol';
 import { createWorld, type Vehicle } from '@warehouse/sim';
-import { applyActiveCrisisDelta, applyOrdersDelta, applyQuantisedDelta, ClientStore } from '../../src/state.js';
+import { applyActiveCrisisDelta, applyBayWindowsDelta, applyOrdersDelta, applyQuantisedDelta, ClientStore } from '../../src/state.js';
 import { CHASSIS_OPTIONS } from '../../src/ui/contractPick.js';
 import { dashView } from '../../src/ui/dash.js';
 import { formatCrisisPill, LAST_TRUCK_SEC, runCapsuleView } from '../../src/ui/runCapsule.js';
@@ -393,15 +393,27 @@ describe('Wave 1 state/delta.ts merging', () => {
       orders: [{ id: 99, sku: 'S-1', bay: 'E2', trait: 'perishable', freshness: 0.82 } as never],
       events: [],
       activeCrisis: crisis,
+      bayWindows: {
+        E2: { period: 40, open: 30, offset: 0, multiplier: 1.15, label: 'Cleanroom Airlock' },
+      },
     };
     store.applyDelta(delta);
     expect(store.world.orders[0]?.trait).toBe('perishable');
     expect(store.world.orders[0]?.freshness).toBeCloseTo(0.82, 5);
     expect(store.world.activeCrisis).toEqual(crisis);
+    expect(store.world.bayWindows?.E2).toEqual({
+      period: 40,
+      open: 30,
+      offset: 0,
+      multiplier: 1.15,
+      label: 'Cleanroom Airlock',
+    });
 
-    // Explicit null clears activeCrisis.
+    // Explicit null clears activeCrisis and bayWindows.
     applyActiveCrisisDelta(store.world, null);
     expect(store.world.activeCrisis).toBeNull();
+    applyBayWindowsDelta(store.world, null);
+    expect(store.world.bayWindows).toBeUndefined();
 
     // Direct helper check for applyOrdersDelta
     applyOrdersDelta(store.world, [{ id: 100, trait: 'fragile' }]);

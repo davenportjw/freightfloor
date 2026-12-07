@@ -42,10 +42,13 @@ describe('Wave 1 Procedural Horns & Event Audio Cues', () => {
     expect(scrape?.kind).toBe('scrape');
     expect(scrape?.noise).toBeDefined();
 
-    // crisis_start is floor-wide (audible with or without vid / myVid)
+    // crisis_start and crisis_end are floor-wide (audible with or without vid / myVid)
     const crisis = eventCue({ t: 100, type: 'crisis_start', text: 'Brownout!' }, null);
     expect(crisis?.kind).toBe('crisis_start');
     expect(crisis!.tones.length).toBeGreaterThanOrEqual(4);
+    const crisisEnd = eventCue({ t: 140, type: 'crisis_end', text: 'Brownout ended' }, null);
+    expect(crisisEnd?.kind).toBe('crisis_end');
+    expect(crisisEnd!.tones.length).toBeGreaterThanOrEqual(3);
 
     const buzzer = eventCue(mk('buzzer_beater'), 'H1');
     expect(buzzer?.kind).toBe('buzzer_beater');

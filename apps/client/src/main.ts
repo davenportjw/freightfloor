@@ -95,22 +95,9 @@ export { reconcilePredictedVehicle } from './input.js';
 
 export const CLIENT_VERSION = 1;
 
-/**
- * Bridge contract with Lane 1B (`unifiedRenderer.ts` + `soundscape.ts`):
- * Lane 1B widens `ViewMode` to `'iso' | 'chase' | 'cab'`, adds `postFx` to `VisualSettings`,
- * and adds `playHorn` to `Soundscape`. These helpers compile strictly against current types
- * while forwarding the widened values seamlessly once Lane 1B merges.
- */
-interface UnifiedRendererBridge {
-  getViewMode(): CameraViewMode;
-  setViewMode(mode: CameraViewMode, nowMs: number): void;
-  setVisualSettings(settings: { shiftLighting?: boolean; visualFx?: boolean; postFx?: boolean }): void;
-}
-
 function applyUnifiedViewMode(engine: UnifiedWebGLRenderer, mode: CameraViewMode, nowMs: number): void {
-  const bridged = engine as unknown as UnifiedRendererBridge;
-  if (bridged.getViewMode() !== mode) {
-    bridged.setViewMode(mode, nowMs);
+  if (engine.getViewMode() !== mode) {
+    engine.setViewMode(mode, nowMs);
   }
 }
 
@@ -119,12 +106,7 @@ function applyUnifiedVisualSettings(
   settings: { shiftLighting: boolean; visualFx: boolean; postFx: boolean },
 ): void {
   if (!engine) return;
-  (engine as unknown as UnifiedRendererBridge).setVisualSettings(settings);
-}
-
-function playHornSafe(sound: Soundscape, hornId: string): void {
-  const bridged = sound as Soundscape & { playHorn?: (horn?: string) => void };
-  bridged.playHorn?.(hornId);
+  engine.setVisualSettings(settings);
 }
 
 const DISPLAY_NAME_REGEX = /^[A-Za-z0-9 _.-]{2,18}$/;
@@ -351,6 +333,7 @@ function boot(): void {
     visualSettings: {
       shiftLighting: store.isShiftLightingEnabled(),
       visualFx: store.isVisualFxEnabled(),
+      postFx: store.isPostFxEnabled(),
     },
   });
   const soundscape = new Soundscape({
@@ -503,10 +486,11 @@ function boot(): void {
           container: canvas.parentElement ?? document.body,
           anchorCanvas: canvas,
           presentation,
-          initialViewMode: (initMode === 'cab' ? 'cab' : 'iso'),
+          initialViewMode: initMode,
           visualSettings: {
             shiftLighting: store.isShiftLightingEnabled(),
             visualFx: store.isVisualFxEnabled(),
+            postFx: store.isPostFxEnabled(),
           },
           onSelectVehicle,
           onClickTile,
@@ -518,9 +502,7 @@ function boot(): void {
           visualFx: store.isVisualFxEnabled(),
           postFx: store.isPostFxEnabled(),
         });
-        if (initMode !== 'iso') {
-          applyUnifiedViewMode(engine, initMode, performance.now());
-        }
+        applyUnifiedViewMode(engine, initMode, performance.now());
         const snap = renderer.cameraSnapshot();
         if (snap.x !== 0 || snap.y !== 0) {
           const w = store.world;
@@ -579,7 +561,7 @@ function boot(): void {
     onPreviewHorn: (hornId) => {
       if (store.isSoundEnabled()) {
         soundscape.unlock();
-        playHornSafe(soundscape, hornId);
+        soundscape.playHorn(hornId);
       } else {
         notify('hint', 'Turn Sound FX ON in Settings to preview horns.');
       }
@@ -683,9 +665,10 @@ function boot(): void {
     const visSettings = {
       shiftLighting: store.isShiftLightingEnabled(),
       visualFx: store.isVisualFxEnabled(),
+      postFx: store.isPostFxEnabled(),
     };
     presentation.setVisualSettings(visSettings);
-    applyUnifiedVisualSettings(unified, { ...visSettings, postFx: store.isPostFxEnabled() });
+    applyUnifiedVisualSettings(unified, visSettings);
     document.body.dataset.mode = mode;
     document.body.classList.toggle('hud-minimal', store.ui.hudMinimal);
     scrim.hidden = !(ov === 'pick' || ov === 'standings' || ov === 'results');

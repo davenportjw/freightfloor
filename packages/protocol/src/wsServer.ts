@@ -5,6 +5,7 @@ import {
 } from './a2ui.js';
 import {
   ActiveCrisisSchema,
+  BayWindowSchema,
   CargoTraitSchema,
   DecisionKindSchema,
   ForkliftClassSchema,
@@ -293,10 +294,11 @@ export const OrderDeltaSchema = z
   .passthrough();
 export type OrderDelta = z.infer<typeof OrderDeltaSchema>;
 
-/** Backwards-compatible world snapshot envelope validating typed world extensions such as `activeCrisis`. */
+/** Backwards-compatible world snapshot envelope validating typed world extensions such as `activeCrisis` & `bayWindows`. */
 export const WorldSnapshotDeltaSchema = z
   .object({
     activeCrisis: ActiveCrisisSchema.nullable().optional(),
+    bayWindows: z.record(BayWindowSchema).nullable().optional(),
   })
   .passthrough();
 export type WorldSnapshotDelta = z.infer<typeof WorldSnapshotDeltaSchema>;
@@ -528,6 +530,8 @@ export const DeltaMessageSchema = z.object({
   tier: z.number().optional(),
   /** Active floor-wide crisis event (null when cleared). */
   activeCrisis: ActiveCrisisSchema.nullable().optional(),
+  /** Timed dock bay windows (e.g. PHX-3 cleanroom airlock cycles) keyed by bay id. */
+  bayWindows: z.record(BayWindowSchema).nullable().optional(),
 });
 export type DeltaMessage = z.infer<typeof DeltaMessageSchema>;
 

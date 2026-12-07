@@ -84,6 +84,7 @@ import {
 import {
   appendSeries,
   applyActiveCrisisDelta,
+  applyBayWindowsDelta,
   applyOrdersDelta,
   applyQuantisedDelta,
   ARCHETYPES,
@@ -188,6 +189,7 @@ export {
 export {
   appendSeries,
   applyActiveCrisisDelta,
+  applyBayWindowsDelta,
   applyOrdersDelta,
   applyQuantisedDelta,
   BRAIN_LOG_CAP,
@@ -1032,6 +1034,9 @@ export class ClientStore {
     if (msg.snapshot && 'activeCrisis' in msg.snapshot) {
       applyActiveCrisisDelta(restored, msg.snapshot.activeCrisis);
     }
+    if (msg.snapshot && 'bayWindows' in msg.snapshot) {
+      applyBayWindowsDelta(restored, msg.snapshot.bayWindows);
+    }
     this.world = restored;
     this.you = msg.you;
     this.myVid = msg.you.vid;
@@ -1121,6 +1126,7 @@ export class ClientStore {
 
     if (Array.isArray(msg.orders)) applyOrdersDelta(w, msg.orders);
     if (msg.activeCrisis !== undefined) applyActiveCrisisDelta(w, msg.activeCrisis);
+    if (msg.bayWindows !== undefined) applyBayWindowsDelta(w, msg.bayWindows);
     if (Array.isArray(msg.hazards)) {
       w.spills = msg.hazards;
       w.hazards = msg.hazards;

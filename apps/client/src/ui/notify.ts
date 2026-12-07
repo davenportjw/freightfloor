@@ -120,7 +120,7 @@ export function routeSimEvent(
   const vid = typeof ev.vid === 'string' ? ev.vid : null;
   if (mode === 'driving') {
     if (ev.type === 'hint') return vid !== null && vid === myVid ? 'alert' : 'drop';
-    if (ev.type === 'crisis_start') return 'alert';
+    if (ev.type === 'crisis_start' || ev.type === 'crisis_end') return 'alert';
     return calloutFor(ev, myVid, myKey) || eventCalloutFor(ev, myVid) ? 'popup' : 'drop';
   }
   if (ev.type === 'hint') return vid === null ? 'orderLine' : 'drop';

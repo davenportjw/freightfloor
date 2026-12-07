@@ -220,6 +220,9 @@ describe('Wave 1 Animated Roll-Up Dock Doors & Bay Windows', () => {
     expect(isBayWindowOpen({ period: 10, open: 4, offset: 0 }, 2)).toBe(true);
     expect(isBayWindowOpen({ period: 10, open: 4, offset: 0 }, 6)).toBe(false);
     expect(isBayWindowOpen({ period: 10, open: 4, offset: 0 }, 12)).toBe(true);
+    // Asymmetric offset matches sim `(t + offset) % period < open`
+    expect(isBayWindowOpen({ period: 10, open: 4, offset: 3 }, 2)).toBe(false);
+    expect(isBayWindowOpen({ period: 10, open: 4, offset: 3 }, 8)).toBe(true);
   });
 
   it('rolls east doors shut during departUntil swaps & closed windows with red/green emissive dock-lock lamps', () => {
@@ -332,6 +335,23 @@ describe('Wave 1 Live Juice: Server Sway, 160ms Tweens, Impact Shake, Hitstop, 3
       maxParticles = Math.max(maxParticles, f.particles.length);
     }
     expect(maxParticles).toBeGreaterThan(0);
+
+    // Wave 1 buzzer_beater, crisis_start, and honk trigger shake/hitstop/particle feedback cleanly
+    const presWave1 = new PresentationState({ reducedMotion: false });
+    presWave1.step(world, { myVid: me.id, myPose: { x: me.px, y: me.py, a: me.angle } }, 1000);
+    presWave1.onSimEvent({ t: world.t, type: 'buzzer_beater', text: 'Buzzer beater!', vid: me.id }, world, me.id, 1020);
+    const fBuzzer = presWave1.step(world, { myVid: me.id, myPose: { x: me.px, y: me.py, a: me.angle } }, 1030);
+    expect(fBuzzer.hitstopActive).toBe(true);
+    expect(Math.hypot(fBuzzer.shakeOffset!.x, fBuzzer.shakeOffset!.y)).toBeGreaterThan(0.5);
+    expect(fBuzzer.particles.length).toBeGreaterThan(0);
+
+    presWave1.onSimEvent({ t: world.t, type: 'honk', text: 'Honk!', vid: me.id, horn: 'airhorn' }, world, me.id, 1500);
+    const fHonk = presWave1.step(world, { myVid: me.id, myPose: { x: me.px, y: me.py, a: me.angle } }, 1510);
+    expect(fHonk.particles.length).toBeGreaterThan(0);
+
+    const presCrisis = new PresentationState({ reducedMotion: false });
+    presCrisis.onSimEvent({ t: world.t, type: 'crisis_start', text: 'Brownout!' }, world, me.id, 2000);
+    expect(Math.hypot(presCrisis.shakeOffset(2010).x, presCrisis.shakeOffset(2010).y)).toBeGreaterThan(0.5);
 
     // reducedMotion suppresses shake, hitstop, tweens, tumbles, and ambient particles completely.
     const presRM = new PresentationState({ reducedMotion: true });

@@ -10,6 +10,7 @@ import {
   FORKLIFT_CLASSES,
   isTimedRun,
   type ActiveCrisis,
+  type BayWindow,
   type ForkliftClass,
   type HeatLayer,
   type OrderDelta,
@@ -270,6 +271,23 @@ export function applyActiveCrisisDelta(w: World, activeCrisis: ActiveCrisis | nu
   w.activeCrisis = activeCrisis
     ? { ...activeCrisis, targetBays: [...activeCrisis.targetBays] }
     : null;
+}
+
+/** Merge incoming `bayWindows` (`null` clears; `undefined` leaves current value unchanged). */
+export function applyBayWindowsDelta(
+  w: World,
+  bayWindows: Record<string, BayWindow> | null | undefined,
+): void {
+  if (bayWindows === undefined) return;
+  if (bayWindows === null) {
+    w.bayWindows = undefined;
+    return;
+  }
+  const next: Record<string, BayWindow> = {};
+  for (const [bayId, win] of Object.entries(bayWindows)) {
+    next[bayId] = { ...win };
+  }
+  w.bayWindows = next;
 }
 
 /**

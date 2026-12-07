@@ -79,6 +79,7 @@ export type CueKind =
   | 'near_miss_boost'
   | 'scrape'
   | 'crisis_start'
+  | 'crisis_end'
   | 'buzzer_beater'
   | 'horn_beep'
   | 'horn_airhorn'
@@ -370,6 +371,18 @@ export function eventCue(ev: SimEvent | RackLiftGrade, myVid: string | null): Sy
         { delaySec: 0.18, durationSec: 0.18, freqHz: 587.33, wave: 'triangle', gain: 0.19, attackSec: 0.008, filterHz: 2100 },
         { delaySec: 0.38, durationSec: 0.16, freqHz: 440, wave: 'triangle', gain: 0.17, attackSec: 0.008, filterHz: 1900 },
         { delaySec: 0.56, durationSec: 0.22, freqHz: 587.33, wave: 'triangle', gain: 0.2, attackSec: 0.008, filterHz: 2100 },
+      ],
+    };
+  }
+
+  // Floor-wide crisis all-clear resolution chime (audible regardless of vid).
+  if (ev.type === 'crisis_end') {
+    return {
+      kind: 'crisis_end',
+      tones: [
+        { delaySec: 0, durationSec: 0.14, freqHz: 523.25, wave: 'triangle', gain: 0.14, attackSec: 0.008, filterHz: 2600 },
+        { delaySec: 0.09, durationSec: 0.16, freqHz: 659.25, wave: 'triangle', gain: 0.15, attackSec: 0.008, filterHz: 2800 },
+        { delaySec: 0.18, durationSec: 0.24, freqHz: 783.99, wave: 'sine', gain: 0.16, attackSec: 0.008 },
       ],
     };
   }

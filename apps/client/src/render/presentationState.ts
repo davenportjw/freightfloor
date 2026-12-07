@@ -408,7 +408,9 @@ export class PresentationState {
     const isMyEvent = Boolean(myVid && vid === myVid);
     const isMyVictim = Boolean(myVid && victim === myVid);
 
-    if (ev.type === 'incident') {
+    if (ev.type === 'crisis_start') {
+      this.kickShake(2.6, nowMs, 0, 1);
+    } else if (ev.type === 'incident') {
       if (vid) this.recentIncidentAt.set(vid, nowMs);
       if (victim) this.recentIncidentAt.set(victim, nowMs);
       if (isMyEvent || isMyVictim) {
@@ -419,6 +421,7 @@ export class PresentationState {
     } else if (isMyEvent) {
       switch (ev.type) {
         case 'trailer_closer':
+        case 'buzzer_beater':
           this.kickShake(4.2, nowMs, dirX, dirY);
           this.triggerHitstop(HITSTOP_CLOSER_MS, nowMs);
           break;
@@ -459,10 +462,14 @@ export class PresentationState {
       }
       case 'trailer_closer':
       case 'precision_stop':
+      case 'buzzer_beater':
         this.particles.emitBurst('combo', gx, gy, 1.0);
         break;
       case 'near_miss_boost':
         this.particles.emitBurst('delivery', gx, gy, 0.75, { color: '#38BDF8', scale: 0.9 });
+        break;
+      case 'honk':
+        this.particles.emitBurst('delivery', gx, gy, 1.35, { color: '#FACC15', scale: 0.65 });
         break;
       case 'rack_lift':
       case 'lift': {
@@ -540,10 +547,14 @@ export class PresentationState {
       if (!reducedMotion) wheelMotion.set(v.id, wm);
 
       const cargoCount = v.cargo?.length ?? 0;
-      const serverSway =
-        v.human && typeof v.sway === 'number' && Number.isFinite(v.sway) ? v.sway : undefined;
+      const hasActiveServerSway =
+        v.human &&
+        typeof v.sway === 'number' &&
+        Number.isFinite(v.sway) &&
+        (Math.abs(v.sway) > 1e-4 || (typeof v.swayWarn === 'number' && v.swayWarn > 1e-4));
+      const serverSway = hasActiveServerSway ? v.sway : undefined;
       const serverSwayWarn =
-        v.human && typeof v.swayWarn === 'number' && Number.isFinite(v.swayWarn)
+        hasActiveServerSway && typeof v.swayWarn === 'number' && Number.isFinite(v.swayWarn)
           ? v.swayWarn
           : undefined;
       if (opts.cargoLean && opts.myVid && v.id === opts.myVid) {

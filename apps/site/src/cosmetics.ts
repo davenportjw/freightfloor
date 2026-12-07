@@ -218,6 +218,15 @@ export class RunMasteryTracker {
       return;
     }
     if (
+      kind === 'rack_lift' &&
+      vid &&
+      typeof ev.grade === 'string' &&
+      ev.grade.toLowerCase() === 'perfect'
+    ) {
+      this.entry(vid).perfectLifts += 1;
+      return;
+    }
+    if (
       kind === 'hint' &&
       vid &&
       typeof ev.text === 'string' &&

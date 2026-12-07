@@ -22,11 +22,13 @@ import {
   applyClientInputSlice,
   chooseOrder,
   extractRunNumber,
+  getVehicleSlipVel,
   humanInteract,
   keepCards,
   release,
   releaseWheel,
   removePlayerVehicle,
+  setDriverChassis,
   setDriverRunMode,
   setPhase,
   setVehicleAutopilot,
@@ -41,7 +43,6 @@ import { SITE_TICK_MS } from '../governance.js';
 import { buildA2uiScreen } from '../armor-pipeline.js';
 import {
   HONK_COOLDOWN_MS,
-  chassisToVehicleType,
   persistEquippedCosmetics,
   resolvePlayerCosmetics,
   validateAndSanitizeCosmetics,
@@ -291,12 +292,20 @@ export function createWsHandler(
       const v = world.vehicles.find((x) => x.id === c.vid && x.human);
       // Client-timed streams are acked on every input (pose only changes on input arrival).
       if (!v || v.autopilot || v.clientTimed) continue;
+      const slip = getVehicleSlipVel(v);
+      const hasSlip = Math.abs(slip) > 1e-3;
       sendTo(c.socket, {
         type: 'ack',
         seq: c.lastInputSeq,
         t: ackT,
         x: Math.round(v.px * 10000) / 10000,
         y: Math.round(v.py * 10000) / 10000,
+        ...(hasSlip
+          ? {
+              vx: Math.round((Math.cos(v.angle) * v.speedNow - Math.sin(v.angle) * slip) * 10000) / 10000,
+              vy: Math.round((Math.sin(v.angle) * v.speedNow + Math.cos(v.angle) * slip) * 10000) / 10000,
+            }
+          : {}),
         angle: Math.round(v.angle * 10000) / 10000,
         speedNow: Math.round(v.speedNow * 10000) / 10000,
       });
@@ -835,12 +844,20 @@ export function createWsHandler(
             }
           }
         }
+        const slip = v ? getVehicleSlipVel(v) : 0;
+        const hasSlip = Boolean(v && Math.abs(slip) > 1e-3);
         sendTo(conn.socket, {
           type: 'ack',
           seq: msg.seq,
           t: Math.round(world.t * 100) / 100,
           x: v ? Math.round(v.px * 10000) / 10000 : undefined,
           y: v ? Math.round(v.py * 10000) / 10000 : undefined,
+          ...(hasSlip && v
+            ? {
+                vx: Math.round((Math.cos(v.angle) * v.speedNow - Math.sin(v.angle) * slip) * 10000) / 10000,
+                vy: Math.round((Math.sin(v.angle) * v.speedNow + Math.cos(v.angle) * slip) * 10000) / 10000,
+              }
+            : {}),
           angle: v ? Math.round(v.angle * 10000) / 10000 : undefined,
           speedNow: v ? Math.round(v.speedNow * 10000) / 10000 : undefined,
         });
@@ -1034,9 +1051,16 @@ export function createWsHandler(
           });
           break;
         }
+        const chassisErr = setDriverChassis(world, v, parsed.data.chassis);
+        if (chassisErr) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'chassis_change_refused',
+            message: chassisErr,
+          });
+          break;
+        }
         conn.lastHumanActivityAt = nowMs;
-        v.chassis = parsed.data.chassis;
-        v.type = chassisToVehicleType(parsed.data.chassis);
         delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
         break;
       }

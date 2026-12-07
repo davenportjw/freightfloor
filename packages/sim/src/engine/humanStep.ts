@@ -73,6 +73,19 @@ function feelStateOf(v: Vehicle): DrivingFeelState {
   return st;
 }
 
+/** Read transient rear-steer lateral slip velocity (used by client prediction reconciliation). */
+export function getVehicleSlipVel(v: Vehicle): number {
+  return drivingFeelByVehicle.get(v)?.slipVel ?? 0;
+}
+
+/** Restore transient rear-steer lateral slip velocity (used when rewinding to an ack pose). */
+export function setVehicleSlipVel(v: Vehicle, slipVel: number): void {
+  const clean = Number.isFinite(slipVel) ? slipVel : 0;
+  const st = drivingFeelByVehicle.get(v);
+  if (!st && clean === 0) return;
+  feelStateOf(v).slipVel = clean;
+}
+
 /** Floor Trials run their own sway & wall physics in `trials.ts`; preserve bit-for-bit replay. */
 function isTrialVehicle(v: Vehicle): boolean {
   return v.ownerClientId === 'trial';
@@ -533,6 +546,7 @@ function stepHumanSingle(
   }
   const yawRate = Math.max(-4.5, Math.min(4.5, wrapAngleRad(v.angle - prevAngle) / dt));
   // Rear-steer lateral slip (tail-swing on hard cornering or drift-braking into corners).
+  // Exact exponential integration keeps 60 Hz client prediction and 20 Hz server slices in lockstep.
   if (feel) {
     if (Math.abs(v.speedNow) > 1.8 && Math.abs(yawRate) > 0.5) {
       const slipDrive =
@@ -540,9 +554,9 @@ function stepHumanSingle(
         Math.min(1.6, (Math.abs(v.speedNow) - 1.5) * Math.abs(yawRate) * 0.14) *
         (v.braking ? 1.45 : 1.0) *
         siteRules.slipMul;
-      feel.slipVel += (slipDrive - feel.slipVel) * Math.min(1, dt * 8);
+      feel.slipVel += (slipDrive - feel.slipVel) * (1 - Math.exp(-8 * dt));
     } else {
-      feel.slipVel *= Math.max(0, 1 - 10 * dt);
+      feel.slipVel *= Math.exp(-10 * dt);
       if (Math.abs(feel.slipVel) < 0.015) feel.slipVel = 0;
     }
   }

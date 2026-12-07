@@ -262,6 +262,8 @@ export {
   cargoWeightSwayFactor,
   cargoHeavyAccelMul,
   isDraftingBehindTruck,
+  getVehicleSlipVel,
+  setVehicleSlipVel,
   stepHuman,
   stepHumanTick,
   STREAM_STALE_DT,

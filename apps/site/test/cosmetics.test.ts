@@ -395,6 +395,19 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     await sleep(40);
     expect(frV.chassis).toBe('reach');
     expect(frV.type).toBe('reach');
+
+    // Enforces sim setDriverChassis stack cap: carrying 2 pallets blocks switching to 1-stack speedster.
+    const o1 = postOrder(server.world, { force: true })!;
+    const o2 = postOrder(server.world, { force: true })!;
+    frV.cargo = [o1, o2];
+    fr.client.send({ type: 'setChassis', chassis: 'speedster' });
+    const capErr = await fr.client.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'error' }> =>
+        m.type === 'error' && m.code === 'chassis_change_refused',
+    );
+    expect(capErr.message).toContain('Drop cargo');
+    expect(frV.chassis).toBe('reach');
+    expect(frV.type).toBe('reach');
   });
 
   it('setCosmetics sanitizes against server unlocks, persists asynchronously, and surfaces real store errors', async () => {
@@ -530,6 +543,15 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     const fragileOrder = postOrder(server.world, { force: true })!;
     fragileOrder.trait = 'fragile';
 
+    // Load 2 pallets onto the forklift so live sim sway physics stays active across stepTick.
+    const carriedA = postOrder(server.world, { force: true })!;
+    const carriedB = postOrder(server.world, { force: true })!;
+    carriedA.state = 'picked';
+    carriedA.claimant = v.id;
+    carriedB.state = 'picked';
+    carriedB.claimant = v.id;
+    v.cargo = [carriedA, carriedB];
+
     const crisis: ActiveCrisis = {
       kind: 'express_convoy',
       label: 'Express Convoy',
@@ -607,8 +629,10 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     const wireV = fullDelta.vehicles.find((x) => x.id === v.id)!;
     expect(wireV.chassis).toBe('reach');
     expect(wireV.cosmetics).toEqual(DEFAULT_COSMETIC_LOADOUT);
-    expect(wireV.sway).toBe(0.43);
-    expect(wireV.swayWarn).toBe(0.78);
+    expect(wireV.sway).toBe(Math.round((v.sway ?? 0) * 100) / 100);
+    expect(wireV.sway).toBeGreaterThan(0);
+    expect(wireV.swayWarn).toBe(Math.round((v.swayWarn ?? 0) * 100) / 100);
+    expect(wireV.swayWarn).toBeGreaterThan(0);
     expect(wireV.nearMissStreak).toBe(3);
     expect(wireV.buzzerGraceUntil).toBe(44.12);
     expect(wireV.honkAt).toBe(39.26);
@@ -652,6 +676,8 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     for (const fn of server.world.listeners) {
       fn({ t: server.world.t, type: 'xdock', text: 'Cross-dock!', vid: v.id });
       fn({ t: server.world.t, type: 'near_miss_boost', kind: 'near_miss_boost', text: 'Near miss!', vid: v.id });
+      fn({ t: server.world.t, type: 'rack_lift', grade: 'perfect', text: 'Perfect Lift L2!', vid: v.id });
+      fn({ t: server.world.t, type: 'crisis_end', kind: 'crisis_end', text: 'Express Convoy ended' });
     }
     v.runStartedAt = server.world.t - 180;
     v.runEndsAt = server.world.t;
@@ -674,6 +700,30 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     expect(doc?.sitesCompleted).toEqual(['den-1']); // den-2 canonicalizes to den-1
     expect(doc?.crossDocks).toBe(1);
     expect(doc?.nearMisses).toBe(1);
+    expect(doc?.perfectLifts).toBe(1);
+    expect(doc?.crisesCompleted).toBe(1);
     expect(doc?.bestStreak).toBe(5);
+  });
+
+  it('transmits PHX-3 bayWindows on welcome snapshots and full deltas', async () => {
+    const { server, wsUrl } = await boot({ siteId: 'phx-3' });
+    const { client, welcome } = await connectWs(wsUrl, 'driver-phx-win', 'Cleanroom', {
+      siteId: 'phx-3',
+    });
+    clients.push(client);
+
+    expect(WelcomeMessageSchema.safeParse(welcome).success).toBe(true);
+    expect(welcome.snapshot.bayWindows).toBeDefined();
+    expect(Object.keys(welcome.snapshot.bayWindows).length).toBeGreaterThanOrEqual(1);
+
+    const beforeCount = client.messages.filter((m) => m.type === 'delta').length;
+    await server.stepTick(Date.now(), false);
+    const fullDelta = await client.waitFor(
+      (m): m is DeltaMessage =>
+        m.type === 'delta' &&
+        client.messages.filter((x) => x.type === 'delta').length > beforeCount,
+    );
+    expect(DeltaMessageSchema.safeParse(fullDelta).success).toBe(true);
+    expect(fullDelta.bayWindows).toEqual(server.world.bayWindows);
   });
 });

@@ -16,7 +16,9 @@
  */
 import type { AckMessage, InputMessage } from '@warehouse/protocol';
 import {
+  getVehicleSlipVel,
   MAX_HUMAN_STEP_DT,
+  setVehicleSlipVel,
   stepHuman,
   TICK_MIN,
   type DriverInput,
@@ -63,6 +65,8 @@ export interface PendingInputFrame {
   input: DriverInput;
   /** Interval length in game-minutes. */
   dt: number;
+  /** Predicted rear-steer lateral slip velocity at the end of this frame (for ack rewind). */
+  endSlipVel?: number;
 }
 
 export function emptyInput(): DriverInput {
@@ -107,8 +111,20 @@ export function reconcilePredictedVehicle(
   if (typeof ack.angle === 'number') v.angle = ack.angle;
   if (typeof ack.speedNow === 'number') v.speedNow = ack.speedNow;
 
+  // Rewind transient rear-steer lateral slip to the acked frame before replaying unacked slices.
+  if (typeof ack.vx === 'number' && typeof ack.vy === 'number') {
+    const slip = -Math.sin(v.angle) * ack.vx + Math.cos(v.angle) * ack.vy;
+    setVehicleSlipVel(v, slip);
+  } else {
+    const ackedFrame = pendingInputs.find((frame) => frame.seq === ack.seq);
+    setVehicleSlipVel(v, typeof ackedFrame?.endSlipVel === 'number' ? ackedFrame.endSlipVel : 0);
+  }
+
   const remaining = pendingInputs.filter((frame) => frame.seq > ack.seq);
-  for (const frame of remaining) stepInChunks(w, v, frame.input, frame.dt);
+  for (const frame of remaining) {
+    stepInChunks(w, v, frame.input, frame.dt);
+    frame.endSlipVel = getVehicleSlipVel(v);
+  }
   if (tail && tail.dt > 0) stepInChunks(w, v, tail.input, tail.dt);
   return remaining;
 }
@@ -209,6 +225,7 @@ export class InputController {
   tail: PendingInputFrame = { seq: 0, input: emptyInput(), dt: 0 };
   lastSendMs: number | null = null;
   lastAckT: number | null = null;
+  private lastPredictedSlipVel = 0;
   errorX = 0;
   errorY = 0;
   errorAngle = 0;
@@ -378,6 +395,7 @@ export class InputController {
     this.tail = { seq: this.seq, input: emptyInput(), dt: 0 };
     this.lastSendMs = null;
     this.lastAckT = null;
+    this.lastPredictedSlipVel = 0;
     this.errorX = 0;
     this.errorY = 0;
     this.errorAngle = 0;
@@ -450,6 +468,7 @@ export class InputController {
     const dt = clampedMs * SIM_MIN_PER_MS;
     this.tail.dt += dt;
     stepInChunks(w, v, this.tail.input, dt);
+    this.lastPredictedSlipVel = getVehicleSlipVel(v);
   }
 
   /** Smooth visual pose combining physical prediction with exponentially decaying ack error. */
@@ -466,6 +485,7 @@ export class InputController {
     this.frames = [];
     this.tail.dt = 0;
     this.lastAckT = typeof worldT === 'number' ? Math.round(worldT * 100) / 100 : null;
+    this.lastPredictedSlipVel = 0;
     this.errorX = 0;
     this.errorY = 0;
     this.errorAngle = 0;
@@ -489,6 +509,7 @@ export class InputController {
     const prevVisAngle = wrapAngleDelta((v.angle || 0) + this.errorAngle);
 
     this.frames = reconcilePredictedVehicle(w, v, ack, this.frames, this.tail);
+    this.lastPredictedSlipVel = getVehicleSlipVel(v);
 
     const dx = prevVisX - v.px;
     const dy = prevVisY - v.py;
@@ -509,7 +530,7 @@ export class InputController {
     const seq = ++this.seq;
     // The open slice ends with this send: `dt` is exactly how long its input was predicted.
     const dt = Math.min(MAX_SLICE_DT, Math.max(0, Math.round(this.tail.dt * 10000) / 10000));
-    this.frames.push({ seq, input: { ...this.tail.input }, dt });
+    this.frames.push({ seq, input: { ...this.tail.input }, dt, endSlipVel: this.lastPredictedSlipVel });
     if (this.frames.length > MAX_PENDING_FRAMES) this.frames.shift();
     const hasAngle =
       typeof this.held.moveAngle === 'number' && Number.isFinite(this.held.moveAngle);
