@@ -13,6 +13,19 @@
 import * as THREE from 'three';
 import type { MaterialFinish } from '../render/types.js';
 
+/** Default floor bump scale when a procedural grayscale bump texture is attached. */
+export const FLOOR_BUMP_SCALE = 0.018;
+
+/**
+ * Base self-lit emissive intensity calibrated cleanly above the selective bloom threshold (`1.05`)
+ * so bright headlights, laser guides, P0 rings, and PHX cleanroom strips catch crisp bloom while
+ * diffuse daylight surfaces stay safely below threshold.
+ */
+export const BASE_EMISSIVE_INTENSITY = 1.12;
+
+/** Additional twilight/dark-trial emissive boost scaled by `nightFactor` (`0..1`). */
+export const TWILIGHT_EMISSIVE_GAIN = 1.48;
+
 interface PatchedMaterialOptions {
   edges: boolean;
   roughness: number;
@@ -48,7 +61,7 @@ function createPatchedStandardMaterial(o: PatchedMaterialOptions): THREE.MeshSta
     ...(emissiveTint
       ? {
           emissive: new THREE.Color(0xffffff),
-          emissiveIntensity: o.emissiveIntensity ?? 0.55,
+          emissiveIntensity: o.emissiveIntensity ?? BASE_EMISSIVE_INTENSITY,
         }
       : {}),
   });
@@ -123,20 +136,23 @@ function createPatchedStandardMaterial(o: PatchedMaterialOptions): THREE.MeshSta
 
 /**
  * Create a PBR warehouse floor `MeshStandardMaterial` that receives real directional shadows
- * and reads the procedural regional roughness map (`paintWarehouseFloor`) for subtle concrete /
- * cleanroom sheen while keeping the painted site floor palette crisp and readable.
+ * and reads the procedural regional roughness & optional grayscale bump maps (`paintWarehouseFloor`)
+ * for subtle concrete / cleanroom sheen and tactile expansion-joint / grate / hazard-edge relief.
  *
  * Caller owns disposal of the returned material and supplied textures.
  */
 export function createFloorMaterial(
   colorTex: THREE.Texture,
   roughnessTex?: THREE.Texture | null,
+  bumpTex?: THREE.Texture | null,
 ): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
     color: 0xeef2f7,
     map: colorTex,
     roughnessMap: roughnessTex ?? null,
     roughness: roughnessTex ? 0.96 : 0.82,
+    bumpMap: bumpTex ?? null,
+    bumpScale: bumpTex ? FLOOR_BUMP_SCALE : 0,
     metalness: 0.02,
     envMapIntensity: 0.15,
   });
@@ -203,7 +219,7 @@ export class MaterialSuite {
       metalness: 0.08,
       envMapIntensity: 0.25,
       emissiveTint: true,
-      emissiveIntensity: 0.55,
+      emissiveIntensity: BASE_EMISSIVE_INTENSITY,
     });
 
     this.roundMatte = createPatchedStandardMaterial({
@@ -230,7 +246,7 @@ export class MaterialSuite {
       metalness: 0.08,
       envMapIntensity: 0.25,
       emissiveTint: true,
-      emissiveIntensity: 0.55,
+      emissiveIntensity: BASE_EMISSIVE_INTENSITY,
     });
 
     this.glass = createPatchedStandardMaterial({
@@ -290,11 +306,11 @@ export class MaterialSuite {
     return rounded ? this.roundByFinish[finish] : this.byFinish[finish];
   }
 
-  /** Smoothly boost self-lit emissive materials (lamps, beacons, LEDs) as twilight deepens. */
+  /** Smoothly boost self-lit emissive materials (lamps, beacons, LEDs) above bloom threshold as twilight deepens. */
   setNightFactor(n: number): void {
     const nf = clamp01(n);
     this.nightFactor = nf;
-    const boost = 0.55 + nf * 1.25;
+    const boost = BASE_EMISSIVE_INTENSITY + nf * TWILIGHT_EMISSIVE_GAIN;
     this.emissive.emissiveIntensity = boost;
     this.roundEmissive.emissiveIntensity = boost;
   }
@@ -322,8 +338,9 @@ export class MaterialSuite {
   createFloorMaterial(
     colorTex: THREE.Texture,
     roughnessTex?: THREE.Texture | null,
+    bumpTex?: THREE.Texture | null,
   ): THREE.MeshStandardMaterial {
-    return createFloorMaterial(colorTex, roughnessTex);
+    return createFloorMaterial(colorTex, roughnessTex, bumpTex);
   }
 
   dispose(): void {

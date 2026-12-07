@@ -1,6 +1,6 @@
 /**
- * Procedural top-down warehouse floor painter producing paired color + PBR roughness canvases
- * (up to 64 px/tile, capped at 4096 px) shared by Cab View and Wave 3 Three.js PBR rendering.
+ * Procedural top-down warehouse floor painter producing paired color + PBR roughness + grayscale
+ * bump canvases (up to 64 px/tile, capped at 4096 px) shared by Cab View and Three.js PBR rendering.
  *
  * Includes:
  * - Site-specific regional floor character (`den-1` industrial concrete, `slc-2` greenhouse slate
@@ -12,6 +12,8 @@
  * - Baked soft ambient occlusion halos under racks & structures
  * - Matching grayscale roughness map (smooth glossy highways & PHX cleanroom vs matte concrete
  *   joints & hazard paint) for `THREE.MeshStandardMaterial.roughnessMap`
+ * - Matching grayscale height/bump map embossing concrete slab expansion joints, SLC-2 drainage
+ *   grates, PHX-3 ESD micro-grid seams, and hazard-stripe edges for `THREE.MeshStandardMaterial.bumpMap`
  */
 import { getCanonicalBaseSiteId } from '@warehouse/protocol';
 import { getSiteTheme, laneDir, type WorldMap } from '@warehouse/sim';
@@ -32,6 +34,7 @@ export interface FloorCanvasOptions {
 export interface WarehouseFloorTextures {
   colorCanvas: HTMLCanvasElement;
   roughnessCanvas: HTMLCanvasElement;
+  bumpCanvas: HTMLCanvasElement;
   pxPerTile: number;
 }
 
@@ -85,6 +88,7 @@ function makeCanvas(
 function paintHazardHatch(
   cg: CanvasRenderingContext2D,
   rg: CanvasRenderingContext2D,
+  bg: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
@@ -121,12 +125,39 @@ function paintHazardHatch(
   // Hazard paint is visibly matte on the roughness map.
   rg.fillStyle = roughPaint;
   rg.fillRect(x, y, w, h);
+
+  // Emboss painted hazard-stripe edges & diagonal safety tape ribs onto bump map.
+  bg.save();
+  bg.beginPath();
+  bg.rect(x, y, w, h);
+  bg.clip();
+  bg.fillStyle = gray(148);
+  bg.fillRect(x, y, w, h);
+  bg.strokeStyle = gray(110);
+  bg.lineWidth = Math.max(1, stripe * 0.46);
+  bg.beginPath();
+  for (let d = -h; d < span; d += stripe * 1.45) {
+    bg.moveTo(x + d, y);
+    bg.lineTo(x + d - h, y + h);
+  }
+  bg.stroke();
+  bg.restore();
+
+  bg.save();
+  bg.strokeStyle = gray(192);
+  bg.lineWidth = Math.max(1.2, S * 0.05);
+  bg.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+  bg.strokeStyle = gray(86);
+  bg.lineWidth = Math.max(0.8, S * 0.025);
+  bg.strokeRect(x - 0.5, y - 0.5, Math.max(0, w + 1), Math.max(0, h + 1));
+  bg.restore();
 }
 
 /** Paint the top-down `FREIGHT FLOOR` apron stencil (matching `renderer.ts`'s `drawFloorBrandStencil`). */
 function paintFloorBrandStencil(
   cg: CanvasRenderingContext2D,
   rg: CanvasRenderingContext2D,
+  bg: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   S: number,
@@ -175,10 +206,19 @@ function paintFloorBrandStencil(
 
   rg.fillStyle = roughPaint;
   rg.fillRect(x0, y0, w, h);
+
+  // Subtle painted epoxy pad coat + border lip on bump map.
+  bg.save();
+  bg.fillStyle = gray(136);
+  bg.fillRect(x0, y0, w, h);
+  bg.strokeStyle = gray(162);
+  bg.lineWidth = Math.max(1.2, 1.8 * scale);
+  bg.strokeRect(x0, y0, w, h);
+  bg.restore();
 }
 
 /**
- * Paint paired top-down diffuse color & grayscale PBR roughness canvases for `map`.
+ * Paint paired top-down diffuse color, grayscale PBR roughness, and grayscale bump canvases for `map`.
  * Resolution scales up to 64 px/tile while keeping both dimensions <= 4096 px.
  */
 export function paintWarehouseFloor(
@@ -200,9 +240,11 @@ export function paintWarehouseFloor(
 
   const colorCanvas = makeCanvas(W * S, H * S, opts.createCanvas);
   const roughnessCanvas = makeCanvas(W * S, H * S, opts.createCanvas);
+  const bumpCanvas = makeCanvas(W * S, H * S, opts.createCanvas);
   const cg = colorCanvas.getContext('2d');
   const rg = roughnessCanvas.getContext('2d');
-  if (!cg || !rg) {
+  const bg = bumpCanvas.getContext('2d');
+  if (!cg || !rg || !bg) {
     throw new Error('paintWarehouseFloor: Canvas2D context unavailable');
   }
 
@@ -214,10 +256,15 @@ export function paintWarehouseFloor(
     rg.fillStyle = col;
     rg.fillRect(x0 * S, y0 * S, (x1 - x0) * S, (y1 - y0) * S);
   };
+  const rectBump = (x0: number, y0: number, x1: number, y1: number, col: string) => {
+    bg.fillStyle = col;
+    bg.fillRect(x0 * S, y0 * S, (x1 - x0) * S, (y1 - y0) * S);
+  };
 
-  // 1. Base border, ambient floor, district regions, and highways (color + roughness).
+  // 1. Base border, ambient floor, district regions, and highways (color + roughness + bump).
   rectColor(0, 0, W, H, vis.floorBorder);
   rectRough(0, 0, W, H, gray(228));
+  rectBump(0, 0, W, H, gray(120));
 
   const hwyRough = gray(rough.highway);
   const ambRough = gray(rough.ambient);
@@ -228,6 +275,7 @@ export function paintWarehouseFloor(
   if (W > 2 && H > 2) {
     rectColor(1, 1, W - 1, H - 1, vis.kfloor.ambient);
     rectRough(1, 1, W - 1, H - 1, ambRough);
+    rectBump(1, 1, W - 1, H - 1, gray(128));
 
     for (const a of map.areas) {
       const x0 = Math.max(1, a.x);
@@ -310,10 +358,14 @@ export function paintWarehouseFloor(
           }
         }
 
-        // Subtle roughness jitter per tile so PBR specular reflections break up naturally.
+        // Subtle roughness & bump relief jitter per tile so PBR reflections break up naturally.
         if (Math.abs(m - 0.5) > 0.18) {
           rg.fillStyle = m > 0.5 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.045)';
           rg.fillRect(x * S, y * S, S, S);
+          if (baseSite !== 'phx-3') {
+            bg.fillStyle = m > 0.5 ? gray(133) : gray(123);
+            bg.fillRect(x * S, y * S, S, S);
+          }
         }
       }
     }
@@ -344,9 +396,34 @@ export function paintWarehouseFloor(
         }
       }
       cg.restore();
+
+      // Emboss PHX-3 ESD micro-grid seams (recessed lines) and slightly raised grounding nodes on bump map.
+      bg.save();
+      bg.strokeStyle = gray(84);
+      bg.lineWidth = Math.max(1, S * 0.028);
+      bg.beginPath();
+      for (let x = 1; x < W - 1; x++) {
+        const mx = (x + 0.5) * S;
+        bg.moveTo(mx, S);
+        bg.lineTo(mx, (H - 1) * S);
+      }
+      for (let y = 1; y < H - 1; y++) {
+        const my = (y + 0.5) * S;
+        bg.moveTo(S, my);
+        bg.lineTo((W - 1) * S, my);
+      }
+      bg.stroke();
+      bg.fillStyle = gray(172);
+      for (let y = 2; y < H - 1; y += 2) {
+        for (let x = 2; x < W - 1; x += 2) {
+          bg.fillRect(x * S - rNode, y * S - rNode, rNode * 2, rNode * 2);
+        }
+      }
+      bg.restore();
     } else if (baseSite === 'slc-2') {
       // Greenhouse metallic floor drainage grates along highway margins.
       cg.save();
+      bg.save();
       const slatStep = Math.max(2, S * 0.11);
       for (const h of map.hwyY) {
         if (h < 1 || h + 2 > H - 1) continue;
@@ -358,13 +435,24 @@ export function paintWarehouseFloor(
           cg.fillStyle = '#334155';
           cg.fillRect(gx, gy, gw, gh);
           cg.fillStyle = '#94A3B8';
+          // Deep recessed drain channel + raised metallic grate slats on bump map.
+          bg.fillStyle = gray(34);
+          bg.fillRect(gx, gy, gw, gh);
+          bg.fillStyle = gray(212);
           for (let sx = gx + slatStep * 0.5; sx < gx + gw - 1; sx += slatStep) {
-            cg.fillRect(sx, gy + 1, Math.max(1, slatStep * 0.42), Math.max(1, gh - 2));
+            const slatW = Math.max(1, slatStep * 0.42);
+            const slatH = Math.max(1, gh - 2);
+            cg.fillRect(sx, gy + 1, slatW, slatH);
+            bg.fillRect(sx, gy + 1, slatW, slatH);
           }
+          bg.strokeStyle = gray(176);
+          bg.lineWidth = Math.max(1, S * 0.025);
+          bg.strokeRect(gx, gy, gw, gh);
           rg.fillStyle = gray(rough.glossAccent);
           rg.fillRect(gx, gy, gw, gh);
         }
       }
+      bg.restore();
       cg.restore();
     } else if (baseSite === 'abq-4') {
       // Adobe terracotta trim strip framing the interior warehouse perimeter.
@@ -373,6 +461,12 @@ export function paintWarehouseFloor(
       cg.lineWidth = Math.max(2, S * 0.12);
       cg.strokeRect(1.12 * S, 1.12 * S, (W - 2.24) * S, (H - 2.24) * S);
       cg.restore();
+
+      bg.save();
+      bg.strokeStyle = gray(152);
+      bg.lineWidth = Math.max(2, S * 0.12);
+      bg.strokeRect(1.12 * S, 1.12 * S, (W - 2.24) * S, (H - 2.24) * S);
+      bg.restore();
     }
   }
 
@@ -414,7 +508,7 @@ export function paintWarehouseFloor(
   cg.stroke();
   cg.restore();
 
-  // Mirror expansion joints onto roughness map as matte grooves.
+  // Mirror expansion joints onto roughness map as matte grooves and onto bump map as embossed channels.
   rg.save();
   rg.strokeStyle = jointRough;
   rg.lineWidth = Math.max(1.5, jointWidth * 1.25);
@@ -429,6 +523,50 @@ export function paintWarehouseFloor(
   }
   rg.stroke();
   rg.restore();
+
+  bg.save();
+  // Subtle per-tile floor seam hairline
+  bg.strokeStyle = gray(112);
+  bg.lineWidth = Math.max(0.75, S * 0.02);
+  bg.beginPath();
+  for (let x = 1; x < W; x++) {
+    bg.moveTo(x * S + 0.5, S);
+    bg.lineTo(x * S + 0.5, (H - 1) * S);
+  }
+  for (let y = 1; y < H; y++) {
+    bg.moveTo(S, y * S + 0.5);
+    bg.lineTo((W - 1) * S, y * S + 0.5);
+  }
+  bg.stroke();
+
+  // Raised chamfer shoulder + deep recessed concrete expansion joint groove
+  const shoulderOff = Math.max(1, jointWidth * 0.7);
+  bg.strokeStyle = gray(148);
+  bg.lineWidth = Math.max(1, jointWidth * 0.65);
+  bg.beginPath();
+  for (let x = slabStep; x < W; x += slabStep) {
+    bg.moveTo(x * S + shoulderOff, S);
+    bg.lineTo(x * S + shoulderOff, (H - 1) * S);
+  }
+  for (let y = slabStep; y < H; y += slabStep) {
+    bg.moveTo(S, y * S + shoulderOff);
+    bg.lineTo((W - 1) * S, y * S + shoulderOff);
+  }
+  bg.stroke();
+
+  bg.strokeStyle = gray(44);
+  bg.lineWidth = Math.max(1.5, jointWidth * 1.2);
+  bg.beginPath();
+  for (let x = slabStep; x < W; x += slabStep) {
+    bg.moveTo(x * S, S);
+    bg.lineTo(x * S, (H - 1) * S);
+  }
+  for (let y = slabStep; y < H; y += slabStep) {
+    bg.moveTo(S, y * S);
+    bg.lineTo((W - 1) * S, y * S);
+  }
+  bg.stroke();
+  bg.restore();
 
   // 4. Subtle rubber tyre-wear streaks along horizontal and vertical highways.
   if (W > 2 && H > 2) {
@@ -485,8 +623,8 @@ export function paintWarehouseFloor(
 
   // 6. Painted FREIGHT FLOOR apron stencils (matching `renderer.ts`'s `drawFloorBrandStencil`).
   if (W >= 20 && H >= 20) {
-    paintFloorBrandStencil(cg, rg, 2.5, 2.7, S, paintRough);
-    paintFloorBrandStencil(cg, rg, 2.5, 11.2, S, paintRough);
+    paintFloorBrandStencil(cg, rg, bg, 2.5, 2.7, S, paintRough);
+    paintFloorBrandStencil(cg, rg, bg, 2.5, 11.2, S, paintRough);
   }
 
   // 7. One-way lane chevrons.
@@ -540,7 +678,7 @@ export function paintWarehouseFloor(
   // 9. Safety-yellow hazard hatching around west docks, east shipping bays, and charger pads.
   const hatchBand = 0.2 * S;
   for (const dk of map.westDocks) {
-    paintHazardHatch(cg, rg, 1.0 * S, (dk.y - 0.15) * S, 0.28 * S, 1.3 * S, S, paintRough);
+    paintHazardHatch(cg, rg, bg, 1.0 * S, (dk.y - 0.15) * S, 0.28 * S, 1.3 * S, S, paintRough);
   }
 
   for (const b of map.bays) {
@@ -558,6 +696,7 @@ export function paintWarehouseFloor(
     paintHazardHatch(
       cg,
       rg,
+      bg,
       minX * S - hatchBand,
       minY * S - hatchBand,
       (maxX - minX) * S + hatchBand * 2,
@@ -579,6 +718,11 @@ export function paintWarehouseFloor(
       cg.strokeRect(t.x * S + 1, t.y * S + 1, S - 2, S - 2);
       rg.fillStyle = gray(Math.max(100, rough.ambient - 18));
       rg.fillRect(t.x * S, t.y * S, S, S);
+      bg.fillStyle = gray(132);
+      bg.fillRect(t.x * S, t.y * S, S, S);
+      bg.strokeStyle = gray(162);
+      bg.lineWidth = Math.max(1.2, S * 0.04);
+      bg.strokeRect(t.x * S + 1, t.y * S + 1, S - 2, S - 2);
     }
   }
 
@@ -591,6 +735,7 @@ export function paintWarehouseFloor(
     paintHazardHatch(
       cg,
       rg,
+      bg,
       c.x * S - hatchBand * 0.85,
       c.y * S - hatchBand * 0.85,
       S + hatchBand * 1.7,
@@ -607,8 +752,13 @@ export function paintWarehouseFloor(
     cg.fillText('⚡', (c.x + 0.5) * S, (c.y + 0.5) * S);
     rg.fillStyle = gray(Math.max(108, rough.ambient - 14));
     rg.fillRect(c.x * S, c.y * S, S, S);
+    bg.fillStyle = gray(134);
+    bg.fillRect(c.x * S, c.y * S, S, S);
+    bg.strokeStyle = gray(168);
+    bg.lineWidth = Math.max(1.2, S * 0.045);
+    bg.strokeRect(c.x * S + 1, c.y * S + 1, S - 2, S - 2);
   }
   cg.restore();
 
-  return { colorCanvas, roughnessCanvas, pxPerTile };
+  return { colorCanvas, roughnessCanvas, bumpCanvas, pxPerTile };
 }

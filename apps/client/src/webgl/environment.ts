@@ -5,8 +5,10 @@
  *   readability floor so Blitz runs remain crisp even during late/twilight shift.
  * - `createWarehouseEnvMap`: single-shot procedural 256x128 PMREM studio/warehouse environment map
  *   (overhead skylight strips + soft concrete floor bounce; zero external assets).
- * - `CabBackdrop`: subtle industrial perimeter walls, translucent high-bay skylight band, and
- *   vertical gradient sky dome visible in Cab View (hidden in Iso View).
+ * - `CabBackdrop`: subtle industrial perimeter walls, instanced steel roof trusses, hanging
+ *   high-bay luminaire bars, overhead bay signage plaques (`E1..E8`, `W1..W4`, `RET`),
+ *   translucent high-bay skylight band, and vertical gradient sky dome visible in Cab View
+ *   (strictly hidden in Iso View).
  */
 import * as THREE from 'three';
 import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
@@ -506,9 +508,179 @@ void main() {
 }
 `;
 
+export type CabBackdropMapLike = Pick<WorldMap, 'w' | 'h'> &
+  Partial<Pick<WorldMap, 'bays' | 'westDocks'>>;
+
+export interface BaySignageSpec {
+  id: string;
+  subtitle: string;
+  kind: 'east' | 'west' | 'returns' | 'transfer';
+  /** World-space plaque center `(x, y, z)` in metres. */
+  x: number;
+  y: number;
+  z: number;
+  /** Y-axis rotation (rad) facing inward toward the warehouse floor. */
+  rotY: number;
+}
+
+const SIGN_PLAQUE_Y_M = 4.45;
+const SIGN_PLAQUE_W_M = 2.15;
+const SIGN_PLAQUE_H_M = 0.92;
+const MAX_TRUSS_INSTANCES = 512;
+const MAX_LUMINAIRE_INSTANCES = 192;
+
+/**
+ * Pure helper computing overhead bay signage plaque placements (`E1..E8`, `W1..W4`, `RET`)
+ * from `map.bays` and `map.westDocks` (with sensible defaults when only `{ w, h }` is given).
+ */
+export function buildBaySignageSpecs(map: CabBackdropMapLike): BaySignageSpec[] {
+  const specs: BaySignageSpec[] = [];
+  const wM = map.w * TILE_M;
+  const hM = map.h * TILE_M;
+  const eastX = Math.max(TILE_M * 2, wM - 1.12 * TILE_M);
+  const westX = 1.12 * TILE_M;
+
+  if (map.bays && map.bays.length > 0) {
+    for (const bay of map.bays) {
+      const isRet = bay.id === 'RET';
+      const isTransfer = Boolean(bay.isTransferBay);
+      const centerTileY =
+        bay.tiles.length > 0
+          ? bay.tiles.reduce((acc, t) => acc + t.y + 0.5, 0) / bay.tiles.length
+          : bay.y + 0.5;
+      specs.push({
+        id: bay.id,
+        subtitle: isRet ? 'RETURNS' : isTransfer ? 'NET TRANSFER' : 'SHIPPING BAY',
+        kind: isRet ? 'returns' : isTransfer ? 'transfer' : 'east',
+        x: eastX,
+        y: SIGN_PLAQUE_Y_M,
+        z: centerTileY * TILE_M,
+        rotY: -Math.PI / 2,
+      });
+    }
+  } else {
+    const eastIds = ['E1', 'E2', 'E3', 'E4', 'RET'] as const;
+    for (let i = 0; i < eastIds.length; i++) {
+      const id = eastIds[i]!;
+      const frac = (i + 0.5) / eastIds.length;
+      const isRet = id === 'RET';
+      specs.push({
+        id,
+        subtitle: isRet ? 'RETURNS' : 'SHIPPING BAY',
+        kind: isRet ? 'returns' : 'east',
+        x: eastX,
+        y: SIGN_PLAQUE_Y_M,
+        z: hM * (0.12 + frac * 0.76),
+        rotY: -Math.PI / 2,
+      });
+    }
+  }
+
+  if (map.westDocks && map.westDocks.length > 0) {
+    for (const dk of map.westDocks) {
+      specs.push({
+        id: dk.id,
+        subtitle: 'INBOUND DOCK',
+        kind: 'west',
+        x: westX,
+        y: SIGN_PLAQUE_Y_M,
+        z: (dk.y + 0.5) * TILE_M,
+        rotY: Math.PI / 2,
+      });
+    }
+  } else {
+    const westIds = ['W1', 'W2', 'W3', 'W4'] as const;
+    for (let i = 0; i < westIds.length; i++) {
+      const id = westIds[i]!;
+      const frac = (i + 0.5) / westIds.length;
+      specs.push({
+        id,
+        subtitle: 'INBOUND DOCK',
+        kind: 'west',
+        x: westX,
+        y: SIGN_PLAQUE_Y_M,
+        z: hM * (0.14 + frac * 0.72),
+        rotY: Math.PI / 2,
+      });
+    }
+  }
+
+  return specs;
+}
+
+/** Paint a crisp industrial overhead bay sign texture (`E1..E8`, `W1..W4`, `RET`) on an offscreen canvas. */
+function createBaySignTexture(spec: BaySignageSpec): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const W = 256;
+  const H = 112;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const g = cv.getContext('2d');
+  if (g) {
+    const accent =
+      spec.kind === 'returns'
+        ? '#F59E0B'
+        : spec.kind === 'transfer'
+          ? '#6366F1'
+          : spec.kind === 'west'
+            ? '#14B8A6'
+            : '#3B82F6';
+
+    // Industrial dark-slate plate with crisp metallic bevel border
+    g.fillStyle = '#0F172A';
+    g.fillRect(0, 0, W, H);
+    g.fillStyle = accent;
+    g.fillRect(0, 0, W, 16);
+    g.fillRect(0, H - 6, W, 6);
+
+    g.strokeStyle = '#94A3B8';
+    g.lineWidth = 4;
+    g.strokeRect(4, 4, W - 8, H - 8);
+
+    // Subtle mounting rivet dots in the 4 corners
+    g.fillStyle = '#64748B';
+    for (const [rx, ry] of [
+      [16, 26],
+      [W - 16, 26],
+      [16, H - 16],
+      [W - 16, H - 16],
+    ]) {
+      g.beginPath();
+      g.arc(rx, ry, 3.2, 0, Math.PI * 2);
+      g.fill();
+    }
+
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillStyle = '#F8FAFC';
+    g.font = '900 54px "JetBrains Mono", Inter, system-ui, sans-serif';
+    g.fillText(spec.id, W * 0.5, 56);
+
+    g.fillStyle = accent;
+    g.font = '800 14px Inter, system-ui, sans-serif';
+    g.fillText(spec.subtitle, W * 0.5, 92);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+interface BaySignEntry {
+  spec: BaySignageSpec;
+  mesh: THREE.Mesh;
+  frame: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  tex: THREE.CanvasTexture | null;
+}
+
 /**
  * Subtle architectural Cab View enclosure:
- * - Industrial perimeter walls positioned well outside dock-rig clearances (`padX = 16 m`, `padZ = 5 m`)
+ * - Industrial perimeter walls positioned well outside dock-rig clearances (`padX = 16 m`, `padZ = 5.5 m`)
+ * - Instanced industrial steel roof trusses + purlins spanning overhead (`y = 7.5..9.1 m`)
+ * - Instanced hanging high-bay luminaire housings + self-lit LED diffuser bars (`y = 7.0 m`)
+ * - Canvas-textured overhead bay signage plaques above east/west docks (`E1..E8`, `W1..W4`, `RET`)
  * - Translucent high-bay clerestory skylight band + overhead skylight strips
  * - Soft vertical-gradient sky dome
  *
@@ -516,6 +688,10 @@ void main() {
  */
 export class CabBackdrop {
   readonly group = new THREE.Group();
+  readonly trussMesh: THREE.InstancedMesh;
+  readonly luminaireHousingMesh: THREE.InstancedMesh;
+  readonly luminaireLampMesh: THREE.InstancedMesh;
+  readonly signGroup = new THREE.Group();
 
   private readonly unitBox = new THREE.BoxGeometry(1, 1, 1);
   private readonly unitPlane = new THREE.PlaneGeometry(1, 1);
@@ -523,6 +699,9 @@ export class CabBackdrop {
 
   private readonly wallMat: THREE.MeshStandardMaterial;
   private readonly dadoMat: THREE.MeshStandardMaterial;
+  private readonly trussMat: THREE.MeshStandardMaterial;
+  private readonly luminaireMat: THREE.MeshStandardMaterial;
+  private readonly signFrameMat: THREE.MeshStandardMaterial;
   private readonly skylightMat: THREE.MeshBasicMaterial;
   private readonly skyMat: THREE.ShaderMaterial;
 
@@ -531,13 +710,20 @@ export class CabBackdrop {
   private readonly clerestories: [THREE.Mesh, THREE.Mesh, THREE.Mesh, THREE.Mesh];
   private readonly roofStrips: THREE.Mesh[] = [];
   private readonly skyDome: THREE.Mesh;
+  private signEntries: BaySignEntry[] = [];
 
   private readonly cScratchA = new THREE.Color();
   private readonly cScratchB = new THREE.Color();
   private readonly cScratchC = new THREE.Color();
+  private readonly mScratch = new THREE.Matrix4();
+  private readonly qScratch = new THREE.Quaternion();
+  private readonly eScratch = new THREE.Euler();
+  private readonly pScratch = new THREE.Vector3();
+  private readonly sScratch = new THREE.Vector3();
 
   private lastMapW = -1;
   private lastMapH = -1;
+  private lastSignKey = '';
   private visible = false;
 
   constructor(scene?: THREE.Scene) {
@@ -555,6 +741,26 @@ export class CabBackdrop {
       roughness: 0.88,
       metalness: 0.08,
       envMapIntensity: 0.3,
+    });
+    this.trussMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.56,
+      metalness: 0.52,
+      envMapIntensity: 0.65,
+    });
+    this.luminaireMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: new THREE.Color(0xfffdf5),
+      emissiveIntensity: 1.12,
+      roughness: 0.28,
+      metalness: 0.06,
+      envMapIntensity: 0.25,
+    });
+    this.signFrameMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.58,
+      metalness: 0.45,
+      envMapIntensity: 0.45,
     });
     this.skylightMat = new THREE.MeshBasicMaterial({
       color: 0xf8fbff,
@@ -610,6 +816,39 @@ export class CabBackdrop {
       this.roofStrips.push(strip);
     }
 
+    // Instanced structural steel roof trusses + purlins (1 draw call).
+    this.trussMesh = new THREE.InstancedMesh(this.unitBox, this.trussMat, MAX_TRUSS_INSTANCES);
+    this.trussMesh.name = 'cab-roof-trusses';
+    this.trussMesh.frustumCulled = false;
+    this.trussMesh.count = 0;
+    this.group.add(this.trussMesh);
+
+    // Instanced hanging high-bay luminaire housings + suspension rods (1 draw call).
+    this.luminaireHousingMesh = new THREE.InstancedMesh(
+      this.unitBox,
+      this.trussMat,
+      MAX_LUMINAIRE_INSTANCES * 3,
+    );
+    this.luminaireHousingMesh.name = 'cab-luminaire-housings';
+    this.luminaireHousingMesh.frustumCulled = false;
+    this.luminaireHousingMesh.count = 0;
+    this.group.add(this.luminaireHousingMesh);
+
+    // Instanced self-lit LED luminaire diffuser bars (1 draw call, catches selective bloom).
+    this.luminaireLampMesh = new THREE.InstancedMesh(
+      this.unitBox,
+      this.luminaireMat,
+      MAX_LUMINAIRE_INSTANCES,
+    );
+    this.luminaireLampMesh.name = 'cab-luminaire-lamps';
+    this.luminaireLampMesh.frustumCulled = false;
+    this.luminaireLampMesh.count = 0;
+    this.group.add(this.luminaireLampMesh);
+
+    // Overhead bay signage plaque group (`E1..E8`, `W1..W4`, `RET`).
+    this.signGroup.name = 'cab-bay-signage';
+    this.group.add(this.signGroup);
+
     this.skyDome = new THREE.Mesh(this.skyGeo, this.skyMat);
     this.skyDome.frustumCulled = false;
     this.skyDome.renderOrder = -10;
@@ -627,19 +866,32 @@ export class CabBackdrop {
     return this.visible;
   }
 
+  /** Readonly list of active bay signage plaque ids (e.g. `['E1', ..., 'RET', 'W1', ...]`). */
+  getSignIds(): string[] {
+    return this.signEntries.map((e) => e.spec.id);
+  }
+
   /**
-   * Synchronize enclosure geometry bounds and architectural lookdev colors with the active map,
-   * regional site palette, and current `ShiftLightingState`.
+   * Synchronize enclosure geometry bounds, roof trusses, high-bay luminaires, overhead bay signage,
+   * and architectural lookdev colors with the active map, regional site palette, and `ShiftLightingState`.
    */
-  update(map: Pick<WorldMap, 'w' | 'h'>, siteId: string | undefined, lighting: ShiftLightingState): void {
+  update(map: CabBackdropMapLike, siteId: string | undefined, lighting: ShiftLightingState): void {
     const wM = map.w * TILE_M;
     const hM = map.h * TILE_M;
     if (map.w !== this.lastMapW || map.h !== this.lastMapH) {
       this.lastMapW = map.w;
       this.lastMapH = map.h;
       this.layoutGeometry(wM, hM);
+      this.layoutTrussesAndLuminaires(wM, hM);
     }
 
+    const signKey = this.computeSignKey(map);
+    if (signKey !== this.lastSignKey) {
+      this.lastSignKey = signKey;
+      this.rebuildBaySignage(map);
+    }
+
+    const baseSite = getCanonicalBaseSiteId(getSiteTheme(siteId ?? 'den-1').id);
     const vis = getSiteVisuals(siteId ?? 'den-1');
     const nf = clamp01(lighting.nightFactor);
 
@@ -649,6 +901,25 @@ export class CabBackdrop {
     this.cScratchC.setHex(lighting.bgColor);
     this.wallMat.color.copy(this.cScratchA).lerp(this.cScratchC, 0.55).lerp(this.cScratchB, 0.14);
     this.dadoMat.color.copy(this.cScratchB).lerp(this.cScratchC, 0.42);
+    this.trussMat.color.copy(this.cScratchB).lerp(this.cScratchC.setHex(0x334155), 0.58);
+
+    // High-bay LED luminaire bars shift subtly by site & ramp above selective bloom threshold at twilight.
+    const lampHex =
+      baseSite === 'phx-3'
+        ? 0xdff6ff
+        : baseSite === 'abq-4'
+          ? 0xfff1d6
+          : baseSite === 'slc-2'
+            ? 0xecfdf5
+            : 0xf8fbff;
+    this.luminaireMat.emissive.setHex(lampHex);
+    this.luminaireMat.emissiveIntensity = 1.08 + nf * 0.82;
+
+    // Keep overhead bay plaques crisply legible in twilight without blowing out.
+    const signEmissive = 0.22 + nf * 0.42;
+    for (let i = 0; i < this.signEntries.length; i++) {
+      this.signEntries[i]!.mat.emissiveIntensity = signEmissive;
+    }
 
     // Clerestory & high-bay skylight strips shift smoothly from crisp daylight -> amber -> luminous LED blue-white.
     this.cScratchA.setHex(lighting.hemiSky);
@@ -667,6 +938,193 @@ export class CabBackdrop {
       .setHex(lighting.hemiSky)
       .lerp(this.cScratchC.setHex(nf > 0.35 ? 0x6f8eb6 : 0xa9c8eb), 0.22 + nf * 0.24);
     uniforms.uGroundColor.value.setHex(lighting.bgColor).lerp(this.cScratchB.setHex(lighting.hemiGround), 0.35);
+  }
+
+  private computeSignKey(map: CabBackdropMapLike): string {
+    const bays = map.bays ? map.bays.map((b) => `${b.id}@${b.y}:${b.isTransferBay ? 1 : 0}`).join(',') : 'def';
+    const west = map.westDocks ? map.westDocks.map((d) => `${d.id}@${d.y}`).join(',') : 'def';
+    return `${map.w}x${map.h}|${bays}|${west}`;
+  }
+
+  private disposeBaySignage(): void {
+    for (const entry of this.signEntries) {
+      this.signGroup.remove(entry.mesh);
+      this.signGroup.remove(entry.frame);
+      entry.tex?.dispose();
+      entry.mat.dispose();
+    }
+    this.signEntries = [];
+  }
+
+  private rebuildBaySignage(map: CabBackdropMapLike): void {
+    this.disposeBaySignage();
+    const specs = buildBaySignageSpecs(map);
+
+    for (const spec of specs) {
+      const tex = createBaySignTexture(spec);
+      const fallbackHex =
+        spec.kind === 'returns'
+          ? 0xd97706
+          : spec.kind === 'transfer'
+            ? 0x4f46e5
+            : spec.kind === 'west'
+              ? 0x0d9488
+              : 0x2563eb;
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: tex ? 0xffffff : fallbackHex,
+        map: tex,
+        emissive: new THREE.Color(tex ? 0xffffff : fallbackHex),
+        emissiveMap: tex,
+        emissiveIntensity: 0.25,
+        roughness: 0.42,
+        metalness: 0.12,
+        envMapIntensity: 0.35,
+      });
+
+      const plaque = new THREE.Mesh(this.unitPlane, mat);
+      plaque.name = `bay-sign-${spec.id}`;
+      plaque.position.set(spec.x, spec.y, spec.z);
+      plaque.rotation.set(0, spec.rotY, 0);
+      plaque.scale.set(SIGN_PLAQUE_W_M, SIGN_PLAQUE_H_M, 1);
+      this.signGroup.add(plaque);
+
+      // Thin architectural backing frame behind the face so plaques have 3D depth from oblique angles.
+      const backDir = spec.rotY > 0 ? -1 : 1;
+      const frame = new THREE.Mesh(this.unitBox, this.signFrameMat);
+      frame.position.set(spec.x + backDir * 0.045, spec.y, spec.z);
+      frame.rotation.set(0, spec.rotY, 0);
+      frame.scale.set(SIGN_PLAQUE_W_M + 0.1, SIGN_PLAQUE_H_M + 0.1, 0.08);
+      this.signGroup.add(frame);
+
+      this.signEntries.push({ spec, mesh: plaque, frame, mat, tex });
+    }
+  }
+
+  private layoutTrussesAndLuminaires(wM: number, hM: number): void {
+    const padX = 16;
+    const padZ = 5.5;
+    const minX = -padX;
+    const maxX = wM + padX;
+    const spanX = maxX - minX;
+    const spanZ = hM + padZ * 2;
+    const cx = wM * 0.5;
+    const cz = hM * 0.5;
+
+    const bottomY = 7.65;
+    const topY = 9.05;
+    const midY = (bottomY + topY) * 0.5;
+    const trussDepth = topY - bottomY;
+
+    let trussN = 0;
+    const pushTruss = (
+      x: number,
+      y: number,
+      z: number,
+      sx: number,
+      sy: number,
+      sz: number,
+      rz = 0,
+    ) => {
+      if (trussN >= MAX_TRUSS_INSTANCES) return;
+      this.pScratch.set(x, y, z);
+      if (rz !== 0) {
+        this.eScratch.set(0, 0, rz);
+        this.qScratch.setFromEuler(this.eScratch);
+      } else {
+        this.qScratch.identity();
+      }
+      this.sScratch.set(sx, sy, sz);
+      this.mScratch.compose(this.pScratch, this.qScratch, this.sScratch);
+      this.trussMesh.setMatrixAt(trussN++, this.mScratch);
+    };
+
+    // Place 5–8 industrial Warren steel roof trusses spanning East-West along X.
+    const trussCount = Math.max(4, Math.min(8, Math.round(hM / 7.5)));
+    const panelStepM = Math.max(4.5, spanX / 12);
+    const panelCount = Math.max(4, Math.min(12, Math.floor(spanX / panelStepM)));
+    const actualPanelW = spanX / panelCount;
+    const diagLen = Math.hypot(actualPanelW, trussDepth);
+    const diagAng = Math.atan2(trussDepth, actualPanelW);
+
+    const trussZs: number[] = [];
+    for (let i = 0; i < trussCount; i++) {
+      const frac = (i + 0.5) / trussCount;
+      const tz = hM * frac;
+      trussZs.push(tz);
+
+      // Bottom and top main I-beam chords spanning the full enclosure width.
+      pushTruss(cx, bottomY, tz, spanX, 0.16, 0.18, 0);
+      pushTruss(cx, topY, tz, spanX, 0.18, 0.20, 0);
+
+      // Alternating Warren diagonal web struts + vertical posts along the truss.
+      for (let p = 0; p < panelCount; p++) {
+        const x0 = minX + p * actualPanelW;
+        const xMid = x0 + actualPanelW * 0.5;
+        const slopeSign = p % 2 === 0 ? 1 : -1;
+        pushTruss(xMid, midY, tz, diagLen, 0.085, 0.085, slopeSign * diagAng);
+        if (p > 0) {
+          pushTruss(x0, midY, tz, 0.09, trussDepth, 0.09, 0);
+        }
+      }
+    }
+
+    // Longitudinal roof purlins connecting trusses North-South along Z.
+    const purlinCount = 5;
+    for (let p = 0; p < purlinCount; p++) {
+      const px = wM * ((p + 0.5) / purlinCount);
+      pushTruss(px, topY + 0.14, cz, 0.12, 0.12, spanZ, 0);
+    }
+
+    this.trussMesh.count = trussN;
+    this.trussMesh.visible = trussN > 0;
+    this.trussMesh.instanceMatrix.needsUpdate = true;
+
+    // Hanging high-bay industrial LED luminaire bars suspended under every roof truss.
+    let housingN = 0;
+    let lampN = 0;
+    const housingCap = this.luminaireHousingMesh.instanceMatrix.count;
+    const pushHousing = (x: number, y: number, z: number, sx: number, sy: number, sz: number) => {
+      if (housingN >= housingCap) return;
+      this.pScratch.set(x, y, z);
+      this.qScratch.identity();
+      this.sScratch.set(sx, sy, sz);
+      this.mScratch.compose(this.pScratch, this.qScratch, this.sScratch);
+      this.luminaireHousingMesh.setMatrixAt(housingN++, this.mScratch);
+    };
+
+    const cols = Math.max(3, Math.min(7, Math.round(wM / 9.5)));
+    const fixtureY = bottomY - 0.62;
+    const rodH = bottomY - fixtureY - 0.06;
+    const fixtureW = 2.4;
+
+    for (let r = 0; r < trussZs.length; r++) {
+      const tz = trussZs[r]!;
+      for (let c = 0; c < cols; c++) {
+        if (lampN >= MAX_LUMINAIRE_INSTANCES) break;
+        const fx = wM * (0.1 + ((c + 0.5) / cols) * 0.8);
+
+        // Aluminium fixture body + two slender steel suspension drop rods up to truss chord.
+        pushHousing(fx, fixtureY + 0.04, tz, fixtureW, 0.10, 0.34);
+        pushHousing(fx - fixtureW * 0.36, fixtureY + 0.06 + rodH * 0.5, tz, 0.035, rodH, 0.035);
+        pushHousing(fx + fixtureW * 0.36, fixtureY + 0.06 + rodH * 0.5, tz, 0.035, rodH, 0.035);
+
+        // Glowing LED diffuser bar mounted flush beneath housing.
+        this.pScratch.set(fx, fixtureY - 0.035, tz);
+        this.qScratch.identity();
+        this.sScratch.set(fixtureW - 0.14, 0.055, 0.24);
+        this.mScratch.compose(this.pScratch, this.qScratch, this.sScratch);
+        this.luminaireLampMesh.setMatrixAt(lampN++, this.mScratch);
+      }
+    }
+
+    this.luminaireHousingMesh.count = housingN;
+    this.luminaireHousingMesh.visible = housingN > 0;
+    this.luminaireHousingMesh.instanceMatrix.needsUpdate = true;
+
+    this.luminaireLampMesh.count = lampN;
+    this.luminaireLampMesh.visible = lampN > 0;
+    this.luminaireLampMesh.instanceMatrix.needsUpdate = true;
   }
 
   private layoutGeometry(wM: number, hM: number): void {
@@ -746,12 +1204,19 @@ export class CabBackdrop {
   }
 
   dispose(): void {
+    this.disposeBaySignage();
+    this.trussMesh.dispose();
+    this.luminaireHousingMesh.dispose();
+    this.luminaireLampMesh.dispose();
     this.group.parent?.remove(this.group);
     this.unitBox.dispose();
     this.unitPlane.dispose();
     this.skyGeo.dispose();
     this.wallMat.dispose();
     this.dadoMat.dispose();
+    this.trussMat.dispose();
+    this.luminaireMat.dispose();
+    this.signFrameMat.dispose();
     this.skylightMat.dispose();
     this.skyMat.dispose();
   }
