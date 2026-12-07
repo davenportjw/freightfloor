@@ -213,9 +213,11 @@ describe('Mastery cosmetics engine & profile persistence', () => {
   it('tracks live sim mastery events without double-counting on consume', () => {
     const w = createWorld({ siteId: 'den-1', seed: 101, agents: 0 });
     const v = spawnPlayerVehicle(w, 'client-tracker', 'Tracker', 'blitz')!;
+    const idle = spawnPlayerVehicle(w, 'client-idle', 'IdleDriver', 'blitz')!;
     const tracker = new RunMasteryTracker();
 
     const events: SimEvent[] = [
+      { t: 0.5, type: 'crisis_start', kind: 'crisis_start', text: 'Crisis started' },
       { t: 1, type: 'xdock', text: 'Cross-dock!', vid: v.id },
       { t: 2, type: 'near_miss_boost', kind: 'near_miss_boost', text: 'Thread the needle!', vid: v.id },
       { t: 3, type: 'hint', text: 'Perfect Lift L2! +$15 · Picked #1001', vid: v.id },
@@ -229,6 +231,13 @@ describe('Mastery cosmetics engine & profile persistence', () => {
       nearMisses: 1,
       crossDocks: 1,
       crisesCompleted: 1,
+    });
+    // Idle driver with zero deliveries during the crisis must NOT farm crisesCompleted.
+    expect(tracker.consume(idle.id)).toEqual({
+      perfectLifts: 0,
+      nearMisses: 0,
+      crossDocks: 0,
+      crisesCompleted: 0,
     });
     expect(tracker.consume(v.id)).toEqual({
       perfectLifts: 0,
@@ -351,7 +360,7 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     expect(freshV.cosmetics).toEqual(DEFAULT_COSMETIC_LOADOUT);
   });
 
-  it('setChassis allows switching pre-Blitz and in Free Range, and rejects mid-Blitz run', async () => {
+  it('setChassis allows switching pre-Blitz and in Free Range, rate-limits bursts, broadcasts light deltas, and rejects mid-Blitz', async () => {
     const { server, wsUrl } = await boot();
     const { client, welcome } = await connectWs(wsUrl, 'driver-chassis-1', 'Shift', {
       runMode: 'blitz',
@@ -359,31 +368,45 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     clients.push(client);
     const v = server.world.vehicles.find((x) => x.id === welcome.you.vid)!;
 
-    // Before Blitz clock starts: allowed.
+    // Before Blitz clock starts: allowed, broadcasts a light delta (no orders/stats) with type + chassis.
+    const beforeDeltas = client.messages.filter((m) => m.type === 'delta').length;
     client.send({ type: 'setChassis', chassis: 'reach' });
-    await sleep(40);
+    const lightDelta = await client.waitFor(
+      (m): m is DeltaMessage =>
+        m.type === 'delta' &&
+        client.messages.filter((x) => x.type === 'delta').length > beforeDeltas,
+    );
     expect(v.chassis).toBe('reach');
     expect(v.type).toBe('reach');
+    expect(lightDelta.orders).toBeUndefined();
+    expect(lightDelta.stats).toBeUndefined();
+    const lightV = lightDelta.vehicles.find((x) => x.id === v.id)!;
+    expect(lightV.chassis).toBe('reach');
+    expect(lightV.type).toBe('reach');
 
+    // Rapid second change within 1s cooldown must be rate-limited.
     client.send({ type: 'setChassis', chassis: 'speedster' });
-    await sleep(40);
-    expect(v.chassis).toBe('speedster');
-    expect(v.type).toBe('turret');
+    const rateErr = await client.waitFor(
+      (m): m is Extract<ServerMessage, { type: 'error' }> =>
+        m.type === 'error' && m.code === 'rate_limited',
+    );
+    expect(rateErr.code).toBe('rate_limited');
+    expect(v.chassis).toBe('reach');
 
     // Start Blitz clock via movement input.
     client.send({ type: 'input', seq: 1, up: true, down: false, left: false, right: false });
     await sleep(40);
     expect(v.runStartedAt).not.toBeNull();
 
-    // Mid-Blitz attempt must return error and keep chassis unchanged.
+    // Mid-Blitz attempt must return chassis_locked_mid_run and keep chassis unchanged.
     client.send({ type: 'setChassis', chassis: 'counterbalance' });
     const err = await client.waitFor(
       (m): m is Extract<ServerMessage, { type: 'error' }> =>
         m.type === 'error' && m.code === 'chassis_locked_mid_run',
     );
     expect(err.code).toBe('chassis_locked_mid_run');
-    expect(v.chassis).toBe('speedster');
-    expect(v.type).toBe('turret');
+    expect(v.chassis).toBe('reach');
+    expect(v.type).toBe('reach');
 
     // Free Range allows switching anytime even after moving.
     const fr = await connectWs(wsUrl, 'driver-chassis-fr', 'Freebie', { runMode: 'freerange' });
@@ -391,26 +414,29 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     const frV = server.world.vehicles.find((x) => x.id === fr.welcome.you.vid)!;
     fr.client.send({ type: 'input', seq: 1, up: true, down: false, left: false, right: false });
     await sleep(30);
-    fr.client.send({ type: 'setChassis', chassis: 'reach' });
+    fr.client.send({ type: 'setChassis', chassis: 'speedster' });
     await sleep(40);
-    expect(frV.chassis).toBe('reach');
-    expect(frV.type).toBe('reach');
+    expect(frV.chassis).toBe('speedster');
+    expect(frV.type).toBe('turret');
 
     // Enforces sim setDriverChassis stack cap: carrying 2 pallets blocks switching to 1-stack speedster.
+    const frCap = await connectWs(wsUrl, 'driver-chassis-cap', 'CapCheck', { runMode: 'freerange' });
+    clients.push(frCap.client);
+    const capV = server.world.vehicles.find((x) => x.id === frCap.welcome.you.vid)!;
     const o1 = postOrder(server.world, { force: true })!;
     const o2 = postOrder(server.world, { force: true })!;
-    frV.cargo = [o1, o2];
-    fr.client.send({ type: 'setChassis', chassis: 'speedster' });
-    const capErr = await fr.client.waitFor(
+    capV.cargo = [o1, o2];
+    frCap.client.send({ type: 'setChassis', chassis: 'speedster' });
+    const capErr = await frCap.client.waitFor(
       (m): m is Extract<ServerMessage, { type: 'error' }> =>
         m.type === 'error' && m.code === 'chassis_change_refused',
     );
     expect(capErr.message).toContain('Drop cargo');
-    expect(frV.chassis).toBe('reach');
-    expect(frV.type).toBe('reach');
+    expect(capV.chassis).toBe('counterbalance');
+    expect(capV.type).toBe('counterbalance');
   });
 
-  it('setCosmetics sanitizes against server unlocks, persists asynchronously, and surfaces real store errors', async () => {
+  it('setCosmetics sanitizes unlocks, throttles bursts, broadcasts light deltas, and surfaces real store errors', async () => {
     const persistence = new InMemoryPersistenceStore();
     await persistence.upsertPlayerStats({
       clientId: 'driver-wardrobe-1',
@@ -430,6 +456,7 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     const v = server.world.vehicles.find((x) => x.id === welcome.you.vid)!;
 
     // Request mix of legitimately unlocked items + one locked item (`crimson_strobe` needs 15 trialStars).
+    const beforeDeltas = client.messages.filter((m) => m.type === 'delta').length;
     client.send({
       type: 'setCosmetics',
       cosmetics: {
@@ -439,7 +466,13 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
         horn: 'synth_fanfare',
       },
     });
-    await sleep(60);
+    const cosDelta = await client.waitFor(
+      (m): m is DeltaMessage =>
+        m.type === 'delta' &&
+        client.messages.filter((x) => x.type === 'delta').length > beforeDeltas,
+    );
+    expect(cosDelta.orders).toBeUndefined();
+    expect(cosDelta.stats).toBeUndefined();
 
     expect(v.cosmetics).toEqual({
       livery: 'hazard_gold',
@@ -452,22 +485,59 @@ describe('Site WS handlers (setChassis, setCosmetics, honk) & compact delta enco
     expect(saved?.equippedCosmetics).toEqual(v.cosmetics);
     expect(saved?.totalDeliveries).toBe(55); // lifetime stats preserved
 
-    // Simulate persistence outage -> returns honest error, never fabricates unlocks.
-    const origGet = persistence.getPlayerStats.bind(persistence);
+    // Burst flood of 25 setCosmetics frames within 1s must be rate-limited without hitting Firestore or broadcasting.
+    let getCallsDuringBurst = 0;
+    const realGet = persistence.getPlayerStats.bind(persistence);
+    persistence.getPlayerStats = async (cid) => {
+      getCallsDuringBurst += 1;
+      return realGet(cid);
+    };
+    const deltasBeforeBurst = client.messages.filter((m) => m.type === 'delta').length;
+    for (let i = 0; i < 25; i++) {
+      client.send({
+        type: 'setCosmetics',
+        cosmetics: { ...DEFAULT_COSMETIC_LOADOUT, livery: 'alpine_chrome' },
+      });
+    }
+    await sleep(80);
+    const rlCount = client.messages.filter(
+      (m) => m.type === 'error' && m.code === 'rate_limited',
+    ).length;
+    expect(rlCount).toBe(25);
+    expect(getCallsDuringBurst).toBe(0);
+    expect(client.messages.filter((m) => m.type === 'delta').length).toBe(deltasBeforeBurst);
+    persistence.getPlayerStats = realGet;
+
+    // Simulate persistence outage on a fresh client -> returns honest error, never fabricates unlocks.
+    const outageClient = await connectWs(wsUrl, 'driver-wardrobe-outage', 'Outage');
+    clients.push(outageClient.client);
+    const outageV = server.world.vehicles.find((x) => x.id === outageClient.welcome.you.vid)!;
     persistence.getPlayerStats = async () => {
       throw new Error('firestore unavailable');
     };
-    client.send({
+    outageClient.client.send({
       type: 'setCosmetics',
       cosmetics: { ...DEFAULT_COSMETIC_LOADOUT, livery: 'alpine_chrome' },
     });
-    const err = await client.waitFor(
+    const err = await outageClient.client.waitFor(
       (m): m is Extract<ServerMessage, { type: 'error' }> =>
         m.type === 'error' && m.code === 'cosmetics_unavailable',
     );
     expect(err.code).toBe('cosmetics_unavailable');
-    expect(v.cosmetics?.livery).toBe('hazard_gold');
-    persistence.getPlayerStats = origGet;
+    expect(outageV.cosmetics?.livery).toBe(DEFAULT_COSMETIC_LOADOUT.livery);
+    persistence.getPlayerStats = realGet;
+  });
+
+  it('welcome does not stall when Firestore cosmetics hydration hangs past timeout', async () => {
+    const persistence = new InMemoryPersistenceStore();
+    persistence.getPlayerStats = () => new Promise(() => {}); // intentionally hangs
+    const { wsUrl } = await boot({ persistence });
+    const t0 = Date.now();
+    const { client, welcome } = await connectWs(wsUrl, 'driver-slow-fs', 'SlowFs');
+    clients.push(client);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(welcome.type).toBe('welcome');
+    expect(welcome.you.vid).toBeTruthy();
   });
 
   it('honk sets v.honkAt, pushes honk event with equipped horn, and enforces 2.0s rate limit', async () => {

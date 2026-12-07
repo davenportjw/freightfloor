@@ -86,6 +86,17 @@ describe('Wave 1 Chase Camera (evalChasePose & ChaseCameraRig)', () => {
     expect(computeBoostIsoZoom(1.2, 1, false)).toBeCloseTo(1.2 * (1 - ISO_BOOST_ZOOM_DROP), 9);
     expect(computeBoostIsoZoom(1.2, 1, true)).toBe(1.2);
   });
+
+  it('pulls the Chase boom inward & elevates cleanly when a rack blocks behind the forklift', () => {
+    const pose = { x: 16.5, y: 12.5, a: 0 };
+    const open = evalChasePose(pose);
+    // Block tile directly behind the forklift (x <= 15).
+    const cleared = evalChasePose(pose, { isBlockedTile: (gx) => gx <= 15 });
+    const distOpen = Math.hypot(open.x - pose.x * TILE_M, open.z - pose.y * TILE_M);
+    const distCleared = Math.hypot(cleared.x - pose.x * TILE_M, cleared.z - pose.y * TILE_M);
+    expect(distCleared).toBeLessThan(distOpen);
+    expect(cleared.y).toBeGreaterThan(open.y);
+  });
 });
 
 describe('Wave 1 3-mode CameraMorph & evalCameraPairMorph (iso <-> chase <-> cab)', () => {

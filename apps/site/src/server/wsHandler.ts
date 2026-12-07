@@ -16,6 +16,7 @@ import {
 import { checkFrameSize, validateDisplayName } from '@warehouse/armor';
 import {
   BLITZ_DURATION_MIN,
+  CHASSIS_SPECS,
   SKILLS,
   TICK_MIN,
   applyAgentDirective,
@@ -42,7 +43,11 @@ import {
 import { SITE_TICK_MS } from '../governance.js';
 import { buildA2uiScreen } from '../armor-pipeline.js';
 import {
+  CHASSIS_COOLDOWN_MS,
+  COSMETICS_COOLDOWN_MS,
+  COSMETICS_HYDRATE_TIMEOUT_MS,
   HONK_COOLDOWN_MS,
+  cosmeticLoadoutsEqual,
   persistEquippedCosmetics,
   resolvePlayerCosmetics,
   validateAndSanitizeCosmetics,
@@ -116,8 +121,17 @@ export function createWsHandler(
     getOrCreateAnnex,
   } = ctx;
 
-  /** Per-clientId wall-clock timestamp (ms) of last accepted horn honk (rate-limited >= 2.0s). */
+  /** Per-clientId wall-clock timestamps (ms) for bounded rate-limited actions. */
   const lastHonkAtMs = new Map<string, number>();
+  const lastCosmeticsAtMs = new Map<string, number>();
+  const lastChassisAtMs = new Map<string, number>();
+
+  function pruneCooldownMap(map: Map<string, number>, nowMs: number, windowMs: number): void {
+    if (map.size <= 1000) return;
+    for (const [cid, ts] of map.entries()) {
+      if (nowMs - ts >= windowMs) map.delete(cid);
+    }
+  }
 
   async function hydrateDriverCosmetics(conn: ConnectedClient, vid: string): Promise<void> {
     try {
@@ -294,6 +308,9 @@ export function createWsHandler(
       if (!v || v.autopilot || v.clientTimed) continue;
       const slip = getVehicleSlipVel(v);
       const hasSlip = Math.abs(slip) > 1e-3;
+      const sway = v.sway ?? 0;
+      const swayVel = v.swayVel ?? 0;
+      const hasSway = Math.abs(sway) > 1e-4 || Math.abs(swayVel) > 1e-4;
       sendTo(c.socket, {
         type: 'ack',
         seq: c.lastInputSeq,
@@ -308,6 +325,12 @@ export function createWsHandler(
           : {}),
         angle: Math.round(v.angle * 10000) / 10000,
         speedNow: Math.round(v.speedNow * 10000) / 10000,
+        ...(hasSway
+          ? {
+              sway: Math.round(sway * 10000) / 10000,
+              swayVel: Math.round(swayVel * 10000) / 10000,
+            }
+          : {}),
       });
     }
   }
@@ -540,8 +563,17 @@ export function createWsHandler(
     }
 
     if (spawnedHumanVid) {
+      let welcomeSent = false;
+      const sendWelcomeOnce = (): void => {
+        if (welcomeSent) return;
+        welcomeSent = true;
+        finalizeAuthWelcome(conn, Date.now());
+      };
+      const timer = setTimeout(sendWelcomeOnce, COSMETICS_HYDRATE_TIMEOUT_MS);
+      timer.unref?.();
       void hydrateDriverCosmetics(conn, spawnedHumanVid).finally(() => {
-        finalizeAuthWelcome(conn, nowMs);
+        clearTimeout(timer);
+        sendWelcomeOnce();
       });
     } else {
       finalizeAuthWelcome(conn, nowMs);
@@ -846,6 +878,9 @@ export function createWsHandler(
         }
         const slip = v ? getVehicleSlipVel(v) : 0;
         const hasSlip = Boolean(v && Math.abs(slip) > 1e-3);
+        const sway = v?.sway ?? 0;
+        const swayVel = v?.swayVel ?? 0;
+        const hasSway = Boolean(v && (Math.abs(sway) > 1e-4 || Math.abs(swayVel) > 1e-4));
         sendTo(conn.socket, {
           type: 'ack',
           seq: msg.seq,
@@ -860,6 +895,12 @@ export function createWsHandler(
             : {}),
           angle: v ? Math.round(v.angle * 10000) / 10000 : undefined,
           speedNow: v ? Math.round(v.speedNow * 10000) / 10000 : undefined,
+          ...(hasSway
+            ? {
+                sway: Math.round(sway * 10000) / 10000,
+                swayVel: Math.round(swayVel * 10000) / 10000,
+              }
+            : {}),
         });
         break;
       }
@@ -1051,6 +1092,25 @@ export function createWsHandler(
           });
           break;
         }
+        const prevChassisAt = lastChassisAtMs.get(conn.clientId);
+        if (prevChassisAt !== undefined && nowMs - prevChassisAt < CHASSIS_COOLDOWN_MS) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'rate_limited',
+            message: 'Chassis change cooldown active (1 change per second).',
+          });
+          break;
+        }
+        pruneCooldownMap(lastChassisAtMs, nowMs, CHASSIS_COOLDOWN_MS);
+        lastChassisAtMs.set(conn.clientId, nowMs);
+        // No-op when chassis & aligned vehicleType already match: avoid event spam & broadcast.
+        if (
+          v.chassis === parsed.data.chassis &&
+          v.type === CHASSIS_SPECS[parsed.data.chassis].vehicleType
+        ) {
+          conn.lastHumanActivityAt = nowMs;
+          break;
+        }
         const chassisErr = setDriverChassis(world, v, parsed.data.chassis);
         if (chassisErr) {
           sendTo(conn.socket, {
@@ -1061,7 +1121,7 @@ export function createWsHandler(
           break;
         }
         conn.lastHumanActivityAt = nowMs;
-        delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
         break;
       }
 
@@ -1083,7 +1143,29 @@ export function createWsHandler(
           });
           break;
         }
+        const prevCosmeticsAt = lastCosmeticsAtMs.get(conn.clientId);
+        if (prevCosmeticsAt !== undefined && nowMs - prevCosmeticsAt < COSMETICS_COOLDOWN_MS) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'rate_limited',
+            message: 'Cosmetics update cooldown active (1 change per second).',
+          });
+          break;
+        }
+        pruneCooldownMap(lastCosmeticsAtMs, nowMs, COSMETICS_COOLDOWN_MS);
+        lastCosmeticsAtMs.set(conn.clientId, nowMs);
         conn.lastHumanActivityAt = nowMs;
+        const v = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        if (v?.cosmetics && cosmeticLoadoutsEqual(v.cosmetics, parsed.data.cosmetics)) {
+          conn.cosmeticsSetByClient = true;
+          break;
+        }
         let profile;
         try {
           profile = await persistence.getPlayerStats(conn.clientId);
@@ -1098,13 +1180,9 @@ export function createWsHandler(
         }
         const { loadout } = validateAndSanitizeCosmetics(parsed.data.cosmetics, profile);
         conn.cosmeticsSetByClient = true;
-        const v = conn.vid
-          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
-          : world.vehicles.find(
-              (x) =>
-                x.human &&
-                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
-            );
+        if (v?.cosmetics && cosmeticLoadoutsEqual(v.cosmetics, loadout)) {
+          break;
+        }
         if (v) {
           v.cosmetics = loadout;
         }
@@ -1114,7 +1192,7 @@ export function createWsHandler(
           nowMs,
         }).catch((err) => logAsyncError(siteId, 'cosmetics persist', err));
         if (v) {
-          delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+          delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
         }
         break;
       }

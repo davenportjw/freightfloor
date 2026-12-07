@@ -163,6 +163,7 @@ function stepLiveStackSway(
   yawRate: number,
   diffSpeed: number,
   scrapeJolt = 0,
+  predictOnly = false,
 ): void {
   const glassCannon = hasActiveGlassCannon(w, v);
   const hasFragile = v.cargo.some((o) => o.trait === 'fragile') || glassCannon;
@@ -187,17 +188,28 @@ function stepLiveStackSway(
   const targetLean = -baseGain * weightMul * effSpeed * yawRate;
   const K = 38.44; // omega^2 (omega = 6.2)
   const DAMP = 7.6;
-  let sway = v.sway ?? 0;
-  let swayVel = (v.swayVel ?? 0) + scrapeJolt;
-  const acc = K * (targetLean - sway) - DAMP * swayVel;
-  swayVel += acc * dt;
-  sway += swayVel * dt;
+  const alpha = DAMP * 0.5;
+  const omegaD = Math.sqrt(K - alpha * alpha);
+  const x0 = (v.sway ?? 0) - targetLean;
+  const v0 = (v.swayVel ?? 0) + scrapeJolt;
+  const decay = Math.exp(-alpha * dt);
+  const cosD = Math.cos(omegaD * dt);
+  const sinD = Math.sin(omegaD * dt);
+  const B = (v0 + alpha * x0) / omegaD;
+  let sway = targetLean + decay * (x0 * cosD + B * sinD);
+  let swayVel = decay * ((B * omegaD - alpha * x0) * cosD - (x0 * omegaD + alpha * B) * sinD);
 
   if (Math.abs(sway) >= limit) {
     const leanSign = Math.sign(sway) || 1;
-    toppleTopPallet(w, v, leanSign);
-    sway *= 0.25;
-    swayVel = 0;
+    if (predictOnly) {
+      // Client prediction never mutates cargo/orders/incidents; server acks/deltas are authoritative.
+      sway = leanSign * limit;
+      swayVel = 0;
+    } else {
+      toppleTopPallet(w, v, leanSign);
+      sway *= 0.25;
+      swayVel = 0;
+    }
   }
 
   if (Math.abs(sway) < 1e-4 && Math.abs(swayVel) < 1e-4 && Math.abs(targetLean) < 1e-4) {
@@ -253,10 +265,19 @@ function checkNearMissBoost(w: World, v: Vehicle): void {
   }
 }
 
+export interface StepHumanOptions {
+  /**
+   * Client-side speculative prediction mode: integrates pose, rear-steer slip, and stack sway
+   * identically to the server, while suppressing server-authoritative side effects (pallet topples,
+   * near-miss boosts, collision pallet drops, incidents, and event emissions).
+   */
+  predictOnly?: boolean;
+}
+
 // ---------- Human driving (shared between server tick and client prediction) ----------
 /**
  * Supports both:
- * - `stepHuman(w, v, input, dt, occ?)` (M1 shared prediction signature)
+ * - `stepHuman(w, v, input, dt, occ?, opts?)` (M1 shared prediction signature)
  * - `stepHuman(w, v, dt, occ?)` (Mock v4 signature using `v.input`)
  */
 export function stepHuman(
@@ -265,10 +286,12 @@ export function stepHuman(
   inputOrDt: DriverInput | number,
   dtOrOcc?: number | Map<string, Vehicle>,
   maybeOcc?: Map<string, Vehicle>,
+  opts?: StepHumanOptions,
 ): void {
   let inp: DriverInput;
   let dt: number;
   let occ: Map<string, Vehicle> | undefined;
+  const predictOnly = Boolean(opts?.predictOnly);
 
   if (typeof inputOrDt === 'number') {
     inp = v.input;
@@ -291,12 +314,12 @@ export function stepHuman(
     let left = dt;
     while (left > 1e-9) {
       const step = Math.min(MAX_HUMAN_STEP_DT, left);
-      stepHumanSingle(w, v, inp, step, occ);
+      stepHumanSingle(w, v, inp, step, occ, predictOnly);
       left -= step;
     }
     return;
   }
-  stepHumanSingle(w, v, inp, dt, occ);
+  stepHumanSingle(w, v, inp, dt, occ, predictOnly);
 }
 
 /**
@@ -417,6 +440,7 @@ function stepHumanSingle(
   inp: DriverInput,
   dt: number,
   occ?: Map<string, Vehicle>,
+  predictOnly = false,
 ): void {
   v.fork += (v.forkTarget - v.fork) * Math.min(1, dt * 7);
   const trialMode = isTrialVehicle(v);
@@ -584,7 +608,7 @@ function stepHumanSingle(
   }
   if (v.speedNow === 0) {
     if (feel) feel.slipVel = 0;
-    if (!trialMode) stepLiveStackSway(w, v, dt, 0, diffSpeed, 0);
+    if (!trialMode) stepLiveStackSway(w, v, dt, 0, diffSpeed, 0, predictOnly);
     return;
   }
   const cosA = Math.cos(v.angle);
@@ -780,7 +804,7 @@ function stepHumanSingle(
         slid = true;
       }
 
-      if (slid && feel && w.t - feel.lastScrapeAt >= 0.8) {
+      if (!predictOnly && slid && feel && w.t - feel.lastScrapeAt >= 0.8) {
         feel.lastScrapeAt = w.t;
         emit(
           w,
@@ -791,7 +815,7 @@ function stepHumanSingle(
       }
     }
     if (!slid) {
-      if (atBoostRisk) {
+      if (!predictOnly && atBoostRisk) {
         if (v.cargo.length > 0) {
           dropPalletOnCollision(w, v, 'an obstacle');
         }
@@ -862,7 +886,7 @@ function stepHumanSingle(
     }
   }
   if (other) {
-    if (atBoostRisk || Math.abs(v.speedNow) > COLLISION_SPEED) {
+    if (!predictOnly && (atBoostRisk || Math.abs(v.speedNow) > COLLISION_SPEED)) {
       incident(w, v, other, ftx, fty, atBoostRisk);
     }
     if (feel) feel.slipVel = 0;
@@ -885,8 +909,8 @@ function stepHumanSingle(
     if (!occ.has(`${fx},${fy}`)) occ.set(`${fx},${fy}`, v);
   }
   if (!trialMode) {
-    checkNearMissBoost(w, v);
-    stepLiveStackSway(w, v, dt, yawRate, diffSpeed, scrapeJolt);
+    if (!predictOnly) checkNearMissBoost(w, v);
+    stepLiveStackSway(w, v, dt, yawRate, diffSpeed, scrapeJolt, predictOnly);
   }
   const kDrain = K_DRAIN[kindAtTile(w.map, v.tile.x, v.tile.y)];
   const baseDrain = s * dt * 0.032 * kDrain;

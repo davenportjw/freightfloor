@@ -545,6 +545,8 @@ export const AckMessageSchema = z.object({
   vy: z.number().optional(),
   angle: z.number().optional(),
   speedNow: z.number().optional(),
+  sway: z.number().optional(),
+  swayVel: z.number().optional(),
 });
 export type AckMessage = z.infer<typeof AckMessageSchema>;
 

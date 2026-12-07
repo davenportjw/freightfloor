@@ -16,10 +16,28 @@ import type { PersistenceStore, PlayerProfileDoc } from './persistence.js';
 
 /** Minimum real-time interval between horn honks per driver (2.0 seconds). */
 export const HONK_COOLDOWN_MS = 2_000;
+/** Minimum real-time interval between `setCosmetics` updates per driver (1.0 second). */
+export const COSMETICS_COOLDOWN_MS = 1_000;
+/** Minimum real-time interval between `setChassis` updates per driver (1.0 second). */
+export const CHASSIS_COOLDOWN_MS = 1_000;
+/** Max wait (ms) for Firestore profile hydration before sending `welcome`. */
+export const COSMETICS_HYDRATE_TIMEOUT_MS = 300;
 /** Game-minute window during which `v.honkAt` is considered recent and sent in deltas. */
 export const HONK_RECENT_WINDOW_MIN = 3.0;
 /** Minimum deliveries in a run required to mark a canonical site as completed. */
 export const SITE_COMPLETION_MIN_DELIVERIES = 3;
+
+/** Structural equality check for two 4-slot cosmetic loadouts. */
+export function cosmeticLoadoutsEqual(
+  a: Partial<CosmeticLoadout> | null | undefined,
+  b: Partial<CosmeticLoadout> | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  for (const slot of COSMETIC_SLOTS) {
+    if (a[slot] !== b[slot]) return false;
+  }
+  return true;
+}
 
 const REGION_TO_CANONICAL_SITE: Record<string, BaseSiteId> = {
   den: 'den-1',
@@ -192,6 +210,8 @@ const EMPTY_RUN_MASTERY: RunMasteryDeltas = {
  */
 export class RunMasteryTracker {
   private readonly byVehicle = new Map<string, RunMasteryDeltas>();
+  /** Drivers who completed >=1 delivery/stow/cross-dock during the current crisis window. */
+  private readonly crisisParticipants = new Set<string>();
 
   private entry(vid: string): RunMasteryDeltas {
     let rec = this.byVehicle.get(vid);
@@ -205,6 +225,20 @@ export class RunMasteryTracker {
   onSimEvent(world: World, ev: SimEvent): void {
     const kind = ev.kind ?? ev.type;
     const vid = typeof ev.vid === 'string' ? ev.vid : null;
+    if (kind === 'crisis_start') {
+      this.crisisParticipants.clear();
+      return;
+    }
+    if (
+      vid &&
+      (kind === 'fare' ||
+        kind === 'xdock' ||
+        kind === 'stow' ||
+        kind === 'trailer_closer' ||
+        kind === 'buzzer_beater')
+    ) {
+      this.crisisParticipants.add(vid);
+    }
     if (kind === 'xdock' && vid) {
       this.entry(vid).crossDocks += 1;
       return;
@@ -237,16 +271,18 @@ export class RunMasteryTracker {
     }
     if (kind === 'crisis_end') {
       for (const v of world.vehicles) {
-        if (v.human && !v.isBot && !v.runFinished) {
+        if (v.human && !v.isBot && !v.runFinished && this.crisisParticipants.has(v.id)) {
           this.entry(v.id).crisesCompleted += 1;
         }
       }
+      this.crisisParticipants.clear();
     }
   }
 
   /** Reads and resets the accumulated in-run deltas for `vid` (prevents double-counting). */
   consume(vid: string): RunMasteryDeltas {
     const rec = this.byVehicle.get(vid);
+    this.crisisParticipants.delete(vid);
     if (!rec) return { ...EMPTY_RUN_MASTERY };
     this.byVehicle.delete(vid);
     return rec;
@@ -255,6 +291,7 @@ export class RunMasteryTracker {
   /** Drops any tracked counters when a vehicle is removed without persistence. */
   clear(vid: string): void {
     this.byVehicle.delete(vid);
+    this.crisisParticipants.delete(vid);
   }
 }
 

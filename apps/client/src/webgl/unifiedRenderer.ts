@@ -20,6 +20,7 @@ import {
   BOOST_COLLISION_SPEED,
   evaluateRackLift,
   guide as simGuide,
+  isBlocked,
   isRackSlot,
   RACK_LEVEL_FORK_TARGETS,
   RACK_LEVEL_LABELS,
@@ -1689,6 +1690,7 @@ export class UnifiedWebGLRenderer {
           speed: me.speedNow ?? 0,
           orbitYaw: this.viewMode === 'chase' ? this.lookYaw : 0,
           orbitPitch: this.viewMode === 'chase' ? this.lookPitch : 0,
+          isBlockedTile: (gx, gy) => isBlocked(world, gx, gy),
         });
       }
 
@@ -1982,8 +1984,8 @@ export class UnifiedWebGLRenderer {
       this.cabFog.near = 28;
       this.cabFog.far = 95;
     } else if (activeMode === 'chase') {
-      this.cabFog.near = 36;
-      this.cabFog.far = 118;
+      this.cabFog.near = 44;
+      this.cabFog.far = 135;
     } else if (activeMode === 'morph' && morphT > 0.25) {
       const k = Math.max(0, Math.min(1, (morphT - 0.25) / 0.75));
       this.cabFog.near = 28 + (1 - k) * 140;
@@ -2560,7 +2562,20 @@ export class UnifiedWebGLRenderer {
     const compact = this.VW <= 680;
     const w = Math.round(Math.min(compact ? 0.42 : 0.24, 360 / Math.max(1, this.VW)) * this.VW);
     const h = Math.round((w * 3) / 4);
-    return { x: this.VW - w - 16, y: compact ? 96 : 104, w, h };
+    const x = this.VW - w - 16;
+    const baseY = compact ? 96 : 104;
+    let y = baseY;
+    if (typeof document !== 'undefined') {
+      const contractsEl = document.getElementById('contracts');
+      if (contractsEl && !contractsEl.hidden) {
+        const rect = contractsEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.right > x - 8) {
+          y = Math.max(baseY, Math.ceil(rect.bottom) + 12);
+        }
+      }
+    }
+    const maxY = Math.max(baseY, this.VH - h - 84);
+    return { x, y: Math.min(y, maxY), w, h };
   }
 
   private renderForkCam(me: Vehicle, p: Pose, r: { x: number; y: number; w: number; h: number }): void {

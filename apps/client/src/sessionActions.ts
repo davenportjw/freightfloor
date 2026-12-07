@@ -95,6 +95,9 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     onPreviewHorn,
   } = deps;
 
+  let lastHonkAt = -Infinity;
+  const HONK_COOLDOWN_MS = 2_000;
+
   const actions: Actions = {
     select: (vid) => store.select(vid),
     takeWheel(vid) {
@@ -317,7 +320,11 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     },
     honk() {
       if (!store.isDriving()) return;
-      send({ type: 'honk' }, true);
+      const now = performance.now();
+      if (now - lastHonkAt < HONK_COOLDOWN_MS) return;
+      if (send({ type: 'honk' }, true)) {
+        lastHonkAt = now;
+      }
     },
     showWardrobe(open: boolean) {
       store.ui.wardrobeOpen = open;

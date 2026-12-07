@@ -267,8 +267,11 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
         }
         notify(errorKind(store.hudMode(), Date.now(), getLastOrderAt()), serverErrorText(msg.code, msg.message));
         // Any server refusal (incl. internal_error / spectator_forbidden / vehicle_changed) answers
-        // an in-flight Co-Pilot command: it will not echo.
-        store.clearAgentCommandPending();
+        // an in-flight Co-Pilot command: it will not echo. Exclude unrelated cooldown rate limits
+        // (e.g. honk/cosmetics/chassis spam) so they don't cancel a pending Co-Pilot command.
+        if (msg.code !== 'rate_limited') {
+          store.clearAgentCommandPending();
+        }
         const sw = store.network.switching;
         if (sw?.status === 'pending' && /transfer|site/i.test(msg.code)) {
           setSwitching({ siteId: sw.siteId, status: 'error', message: msg.message });

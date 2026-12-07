@@ -90,7 +90,7 @@ export function chassisSpecOf(v?: Pick<Vehicle, 'chassis'> | ForkliftClass | nul
 
 /**
  * Switch a driver's forklift class. Allowed in Free Range or before a timed Blitz/Daily
- * clock starts (or after a finished run). Returns null on success, or a reason string.
+ * clock starts. Locked once a timed run starts or finishes. Returns null on success, or a reason string.
  */
 export function setDriverChassis(
   w: World,
@@ -109,8 +109,8 @@ export function setDriverChassis(
         )
       : vOrId;
   if (!v) return 'Unknown vehicle.';
-  if (v.human && isTimedRun(v.runMode) && v.runStartedAt !== null && !v.runFinished) {
-    return 'Cannot switch forklift class after a timed run has started.';
+  if (v.human && isTimedRun(v.runMode) && (v.runStartedAt !== null || Boolean(v.runFinished))) {
+    return 'Cannot switch forklift class after a timed run has started or finished.';
   }
   const spec = CHASSIS_SPECS[chassis];
   if (v.cargo.length > spec.stackCap) {

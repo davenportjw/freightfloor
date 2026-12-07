@@ -38,6 +38,10 @@ export const ISO_MORPH_FOV_DEG = 14;
 export const CHASE_FOV = 58;
 /** Standoff distance (m) behind the forklift for the Chase camera. */
 export const CHASE_BACK_M = 5.5;
+/** Minimum standoff distance (m) when pulling the Chase camera in to clear racks/walls. */
+export const CHASE_MIN_BACK_M = 1.9;
+/** Extra elevation (m) added smoothly as the Chase boom pulls inward near racks. */
+export const CHASE_PULLIN_HEIGHT_BOOST_M = 0.85;
 /** Height (m) above the warehouse floor for the Chase camera. */
 export const CHASE_HEIGHT_M = 3.3;
 /** Default look-ahead distance (m) along vehicle heading in Chase view. */
@@ -73,6 +77,8 @@ export interface ChasePoseOptions {
   backM?: number;
   /** Override camera elevation above the floor (m, default `CHASE_HEIGHT_M`). */
   heightM?: number;
+  /** Optional obstacle predicate in integer grid tiles to pull the Chase boom clear of racks/walls. */
+  isBlockedTile?: (gx: number, gy: number) => boolean;
 }
 
 export interface ChaseRigStepOptions {
@@ -82,6 +88,7 @@ export interface ChaseRigStepOptions {
   orbitPitch?: number;
   backM?: number;
   heightM?: number;
+  isBlockedTile?: (gx: number, gy: number) => boolean;
 }
 
 export interface IsoShadowWindow {
@@ -283,6 +290,39 @@ function shortestAngleDelta(from: number, to: number): number {
 }
 
 /**
+ * Compute obstacle-cleared standoff distance (m) along the backward Chase boom ray from
+ * `(pose.x, pose.y)` along `-camHeading`, stopping short of any blocked rack or wall tile.
+ */
+export function resolveChaseBoomDist(
+  pose: { x: number; y: number },
+  camHeading: number,
+  desiredBackM: number,
+  isBlockedTile?: (gx: number, gy: number) => boolean,
+): number {
+  const maxBack = Math.max(CHASE_MIN_BACK_M, desiredBackM);
+  if (!isBlockedTile) return maxBack;
+  const fx = Math.cos(camHeading);
+  const fz = Math.sin(camHeading);
+  const marginTiles = 0.28;
+  const stepM = 0.2;
+  const padM = 0.55;
+  for (let d = 0.6; d <= maxBack + 1e-4; d += stepM) {
+    const gx = pose.x - (fx * d) / TILE_M;
+    const gy = pose.y - (fz * d) / TILE_M;
+    if (
+      isBlockedTile(Math.floor(gx), Math.floor(gy)) ||
+      isBlockedTile(Math.floor(gx + marginTiles), Math.floor(gy)) ||
+      isBlockedTile(Math.floor(gx - marginTiles), Math.floor(gy)) ||
+      isBlockedTile(Math.floor(gx), Math.floor(gy + marginTiles)) ||
+      isBlockedTile(Math.floor(gx), Math.floor(gy - marginTiles))
+    ) {
+      return Math.max(CHASE_MIN_BACK_M, d - padM);
+    }
+  }
+  return maxBack;
+}
+
+/**
  * Evaluate the over-the-shoulder 3/4 Chase perspective pose behind `pose`:
  * stands `backM` (~5.5 m) behind the forklift along `followHeading`, elevated `heightM` (~3.3 m),
  * aiming slightly ahead of the forklift so aisles, racks, and drifting turn apexes read clearly.
@@ -291,9 +331,9 @@ export function evalChasePose(
   pose: { x: number; y: number; a: number },
   opts: ChasePoseOptions = {},
 ): CabEyePose {
-  const backM =
+  const desiredBackM =
     opts.backM !== undefined && Number.isFinite(opts.backM) ? Math.max(1.5, opts.backM) : CHASE_BACK_M;
-  const heightM =
+  const baseHeightM =
     opts.heightM !== undefined && Number.isFinite(opts.heightM) ? Math.max(1.2, opts.heightM) : CHASE_HEIGHT_M;
   const followHeading =
     opts.followHeading !== undefined && Number.isFinite(opts.followHeading) ? opts.followHeading : pose.a;
@@ -303,6 +343,14 @@ export function evalChasePose(
 
   const w = gridToWorld(pose.x, pose.y);
   const camHeading = followHeading - orbitYaw;
+  const backM = opts.isBlockedTile
+    ? resolveChaseBoomDist(pose, camHeading, desiredBackM, opts.isBlockedTile)
+    : desiredBackM;
+  const pullRatio =
+    desiredBackM > CHASE_MIN_BACK_M
+      ? Math.max(0, Math.min(1, (desiredBackM - backM) / (desiredBackM - CHASE_MIN_BACK_M)))
+      : 0;
+  const heightM = baseHeightM + pullRatio * CHASE_PULLIN_HEIGHT_BOOST_M;
   const fx = Math.cos(camHeading);
   const fz = Math.sin(camHeading);
 
@@ -339,10 +387,12 @@ export class ChaseCameraRig {
   private followY = 0;
   private followHeading = 0;
   private headingVel = 0;
+  private currentBackM = CHASE_BACK_M;
 
   reset(): void {
     this.initialized = false;
     this.headingVel = 0;
+    this.currentBackM = CHASE_BACK_M;
   }
 
   /** Advance the spring-damped chase follow state and evaluate the resulting `CabEyePose`. */
@@ -352,6 +402,8 @@ export class ChaseCameraRig {
     opts: ChaseRigStepOptions = {},
   ): CabEyePose {
     const reduced = Boolean(opts.reducedMotion);
+    const desiredBackM =
+      opts.backM !== undefined && Number.isFinite(opts.backM) ? Math.max(1.5, opts.backM) : CHASE_BACK_M;
     const jumped =
       !this.initialized ||
       Math.hypot(pose.x - this.followX, pose.y - this.followY) > CHASE_TELEPORT_TILES;
@@ -377,6 +429,27 @@ export class ChaseCameraRig {
       this.followHeading += this.headingVel * dtSec;
     }
 
+    const orbitYaw = opts.orbitYaw !== undefined && Number.isFinite(opts.orbitYaw) ? opts.orbitYaw : 0;
+    const camHeading = this.followHeading - orbitYaw;
+    const targetBackM = opts.isBlockedTile
+      ? resolveChaseBoomDist({ x: this.followX, y: this.followY }, camHeading, desiredBackM, opts.isBlockedTile)
+      : desiredBackM;
+    if (reduced || jumped || !(dtMs > 0)) {
+      this.currentBackM = targetBackM;
+    } else {
+      // Pull in rapidly when a rack approaches; ease back out gently once clear.
+      const tau = targetBackM < this.currentBackM ? 45 : 180;
+      const alpha = 1 - Math.exp(-Math.min(100, dtMs) / tau);
+      this.currentBackM += (targetBackM - this.currentBackM) * alpha;
+    }
+
+    const baseHeightM =
+      opts.heightM !== undefined && Number.isFinite(opts.heightM) ? Math.max(1.2, opts.heightM) : CHASE_HEIGHT_M;
+    const pullRatio =
+      desiredBackM > CHASE_MIN_BACK_M
+        ? Math.max(0, Math.min(1, (desiredBackM - this.currentBackM) / (desiredBackM - CHASE_MIN_BACK_M)))
+        : 0;
+
     return evalChasePose(
       { x: this.followX, y: this.followY, a: pose.a },
       {
@@ -384,8 +457,8 @@ export class ChaseCameraRig {
         orbitYaw: opts.orbitYaw,
         orbitPitch: opts.orbitPitch,
         speed: opts.speed,
-        backM: opts.backM,
-        heightM: opts.heightM,
+        backM: this.currentBackM,
+        heightM: baseHeightM + pullRatio * CHASE_PULLIN_HEIGHT_BOOST_M,
       },
     );
   }

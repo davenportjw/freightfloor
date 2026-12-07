@@ -2,7 +2,15 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { quantiseCoord } from '@warehouse/protocol';
-import { applyClientInputSlice, createWorld, spawnPlayerVehicle, stepHuman } from '@warehouse/sim';
+import {
+  applyClientInputSlice,
+  createWorld,
+  getVehicleSlipVel,
+  postOrder,
+  setVehicleSlipVel,
+  spawnPlayerVehicle,
+  stepHuman,
+} from '@warehouse/sim';
 import {
   applyQuantisedDelta,
   formatRunDisplayName,
@@ -506,7 +514,27 @@ describe('@warehouse/client (M4)', () => {
           fn: () => {
             const next = { up: msg.up, down: msg.down, left: msg.left, right: msg.right, boost: Boolean(msg.boost) };
             applyClientInputSlice(sw, sv, { ...sv.input }, msg.dt ?? 0, next);
-            const ack = { type: 'ack' as const, seq: msg.seq, t: sw.t, x: sv.px, y: sv.py, angle: sv.angle, speedNow: sv.speedNow };
+            const slip = getVehicleSlipVel(sv);
+            const hasSlip = Math.abs(slip) > 1e-3;
+            const sway = sv.sway ?? 0;
+            const swayVel = sv.swayVel ?? 0;
+            const hasSway = Math.abs(sway) > 1e-4 || Math.abs(swayVel) > 1e-4;
+            const ack = {
+              type: 'ack' as const,
+              seq: msg.seq,
+              t: sw.t,
+              x: sv.px,
+              y: sv.py,
+              ...(hasSlip
+                ? {
+                    vx: Math.cos(sv.angle) * sv.speedNow - Math.sin(sv.angle) * slip,
+                    vy: Math.sin(sv.angle) * sv.speedNow + Math.cos(sv.angle) * slip,
+                  }
+                : {}),
+              angle: sv.angle,
+              speedNow: sv.speedNow,
+              ...(hasSway ? { sway, swayVel } : {}),
+            };
             down = Math.max(down, up + 40 + (rand() - 0.5) * 30);
             pending.push({ at: down, fn: () => ctrl.applyAck(cw, cv, ack) });
           },
@@ -544,6 +572,121 @@ describe('@warehouse/client (M4)', () => {
     expect(Math.abs(cv.angle)).toBeGreaterThan(0.1); // it really steered
     expect(maxAngleErr).toBeLessThan(0.005);
     expect(maxPosErr).toBeLessThan(0.01);
+  });
+
+  it('rewinds live stack sway & slip on 6-frame ack lag with zero phantom client topples or sway inflation', () => {
+    const sw = createWorld({ seed: 31, agents: 0 });
+    const cw = createWorld({ seed: 31, agents: 0 });
+    const sv = spawnPlayerVehicle(sw, 'sway-p', 'SwayPilot', 'freerange')!;
+    const cv = cw.vehicles.find((x) => x.id === sv.id) ?? spawnPlayerVehicle(cw, 'sway-p', 'SwayPilot', 'freerange')!;
+    const hy = sw.map.hwyY[1]!;
+
+    for (const [w, v] of [
+      [sw, sv],
+      [cw, cv],
+    ] as const) {
+      v.px = 8.5;
+      v.py = hy + 0.5;
+      v.tile = { x: 8, y: hy };
+      v.angle = 0;
+      v.speedNow = 0;
+      const o1 = postOrder(w, { force: true })!;
+      const o2 = postOrder(w, { force: true })!;
+      o1.state = 'picked';
+      o1.claimant = v.id;
+      o2.state = 'picked';
+      o2.claimant = v.id;
+      v.cargo = [o1, o2];
+    }
+
+    const clientIncidents: unknown[] = [];
+    cw.listeners.push((ev) => {
+      if (ev.type === 'incident') clientIncidents.push(ev);
+    });
+
+    const pending: Array<{ at: number; fn: () => void }> = [];
+    const ackLagMs = 100; // ~6 frames at 60 Hz
+    let now = 0;
+    const ctrl = new InputController(
+      (msg) => {
+        pending.push({
+          at: now + ackLagMs / 2,
+          fn: () => {
+            const next = { up: msg.up, down: msg.down, left: msg.left, right: msg.right, boost: Boolean(msg.boost) };
+            applyClientInputSlice(sw, sv, { ...sv.input }, msg.dt ?? 0, next);
+            const slip = getVehicleSlipVel(sv);
+            const hasSlip = Math.abs(slip) > 1e-3;
+            const sway = sv.sway ?? 0;
+            const swayVel = sv.swayVel ?? 0;
+            const hasSway = Math.abs(sway) > 1e-4 || Math.abs(swayVel) > 1e-4;
+            const ack = {
+              type: 'ack' as const,
+              seq: msg.seq,
+              t: sw.t,
+              x: sv.px,
+              y: sv.py,
+              ...(hasSlip
+                ? {
+                    vx: Math.cos(sv.angle) * sv.speedNow - Math.sin(sv.angle) * slip,
+                    vy: Math.sin(sv.angle) * sv.speedNow + Math.cos(sv.angle) * slip,
+                  }
+                : {}),
+              angle: sv.angle,
+              speedNow: sv.speedNow,
+              ...(hasSway ? { sway, swayVel } : {}),
+            };
+            pending.push({ at: now + ackLagMs / 2, fn: () => ctrl.applyAck(cw, cv, ack) });
+          },
+        });
+      },
+      () => true,
+    );
+
+    const held = { KeyW: false, KeyA: false, KeyD: false };
+    let last = 0;
+    for (now = 0; now < 2200; now += 1000 / 60) {
+      const want = {
+        KeyW: now > 40,
+        KeyA: now % 600 > 200 && now % 600 < 360,
+        KeyD: now % 600 > 420 && now % 600 < 560,
+      };
+      for (const code of Object.keys(held) as Array<keyof typeof held>) {
+        if (want[code] !== held[code]) {
+          held[code] = want[code];
+          if (want[code]) ctrl.keyDown({ code }, now);
+          else ctrl.keyUp({ code }, now);
+        }
+      }
+      pending.sort((a, b) => a.at - b.at);
+      while (pending.length && pending[0]!.at <= now) pending.shift()!.fn();
+      if (ctrl.predicting(now, cv)) ctrl.predict(cw, cv, now - last);
+      last = now;
+      ctrl.tick(now, false, Math.abs(cv.speedNow) > 0.001);
+    }
+    // Flush final open slice and drain remaining in-flight acks so both worlds align on the exact same inputs.
+    ctrl.flush(now);
+    pending.sort((a, b) => a.at - b.at);
+    while (pending.length) {
+      const next = pending.shift()!;
+      now = Math.max(now, next.at);
+      next.fn();
+    }
+
+    expect(sv.cargo).toHaveLength(2);
+    expect(cv.cargo).toHaveLength(2);
+    expect(clientIncidents).toHaveLength(0);
+    expect(Math.abs((cv.sway ?? 0) - (sv.sway ?? 0))).toBeLessThan(0.02);
+
+    // Omitted vx/vy on ack resets any stale mispredicted client slip back to 0.
+    setVehicleSlipVel(cv, 0.9);
+    reconcilePredictedVehicle(
+      cw,
+      cv,
+      { type: 'ack', seq: ctrl.seq + 1, t: sw.t, x: sv.px, y: sv.py, angle: sv.angle, speedNow: sv.speedNow },
+      [],
+      null,
+    );
+    expect(getVehicleSlipVel(cv)).toBe(0);
   });
 
   it('keeps a driving direction active until all alias keys for that direction are released', () => {

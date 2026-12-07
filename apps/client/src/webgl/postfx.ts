@@ -1,6 +1,6 @@
 /**
  * Lightweight WebGL2 post-processing pipeline for FreightFloor's unified Iso + Cab renderer:
- * - `THREE.AgXToneMapping` (`toneMappingExposure = 1.04`) applied cleanly in both composer and
+ * - `THREE.AgXToneMapping` (`toneMappingExposure = 0.95`) applied cleanly in both composer and
  *   direct bypass modes so color/contrast stays consistent regardless of post-FX settings.
  * - `EffectComposer` (HalfFloat linear HDR buffers with WebGL2 MSAA when available)
  * - `RenderPass` -> half-res selective `UnrealBloomPass` (`threshold: 1.05`, `strength: 0.28`,
@@ -18,7 +18,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 
-export const DEFAULT_POSTFX_EXPOSURE = 1.04;
+export const DEFAULT_POSTFX_EXPOSURE = 0.95;
 export const DEFAULT_BLOOM_THRESHOLD = 1.05;
 export const DEFAULT_BLOOM_STRENGTH = 0.28;
 export const DEFAULT_BLOOM_RADIUS = 0.35;
@@ -35,7 +35,7 @@ export interface PostFxOptions {
   nightFactor?: number;
   /** Boost intensity (`0..1`) driving the radial speed-vignette `ShaderPass`. */
   boost?: number;
-  /** Tone mapping exposure override (default `1.04`). */
+  /** Tone mapping exposure override (default `0.95`). */
   exposure?: number;
   /** Selective bloom luminance threshold override (default `1.05`). */
   bloomThreshold?: number;
@@ -50,7 +50,7 @@ export interface PostFxParams {
   useComposer: boolean;
   /** Always `THREE.AgXToneMapping`. */
   toneMapping: THREE.ToneMapping;
-  /** Clamped AgX tone mapping exposure (default `1.04`). */
+  /** Clamped AgX tone mapping exposure (default `0.95`). */
   toneMappingExposure: number;
   /** Selective bloom luminance threshold (default `1.05`). */
   bloomThreshold: number;

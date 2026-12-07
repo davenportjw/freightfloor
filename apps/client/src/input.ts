@@ -16,7 +16,6 @@
  */
 import type { AckMessage, InputMessage } from '@warehouse/protocol';
 import {
-  getVehicleSlipVel,
   MAX_HUMAN_STEP_DT,
   setVehicleSlipVel,
   stepHuman,
@@ -65,8 +64,6 @@ export interface PendingInputFrame {
   input: DriverInput;
   /** Interval length in game-minutes. */
   dt: number;
-  /** Predicted rear-steer lateral slip velocity at the end of this frame (for ack rewind). */
-  endSlipVel?: number;
 }
 
 export function emptyInput(): DriverInput {
@@ -84,12 +81,12 @@ export function anyHeld(i: DriverInput): boolean {
   );
 }
 
-/** Step a human vehicle by `dt` game-minutes in fine sub-steps (<= MAX_HUMAN_STEP_DT). */
+/** Step a human vehicle by `dt` game-minutes in fine sub-steps (<= MAX_HUMAN_STEP_DT), prediction-only. */
 export function stepInChunks(w: World, v: Vehicle, input: DriverInput, dt: number): void {
   let left = dt;
   while (left > 1e-9) {
     const step = Math.min(MAX_HUMAN_STEP_DT, left);
-    stepHuman(w, v, input, step);
+    stepHuman(w, v, input, step, undefined, { predictOnly: true });
     left -= step;
   }
 }
@@ -111,19 +108,28 @@ export function reconcilePredictedVehicle(
   if (typeof ack.angle === 'number') v.angle = ack.angle;
   if (typeof ack.speedNow === 'number') v.speedNow = ack.speedNow;
 
-  // Rewind transient rear-steer lateral slip to the acked frame before replaying unacked slices.
+  // Rewind rear-steer lateral slip strictly to authoritative ack (omitted vx/vy means 0 slip).
   if (typeof ack.vx === 'number' && typeof ack.vy === 'number') {
     const slip = -Math.sin(v.angle) * ack.vx + Math.cos(v.angle) * ack.vy;
     setVehicleSlipVel(v, slip);
   } else {
-    const ackedFrame = pendingInputs.find((frame) => frame.seq === ack.seq);
-    setVehicleSlipVel(v, typeof ackedFrame?.endSlipVel === 'number' ? ackedFrame.endSlipVel : 0);
+    setVehicleSlipVel(v, 0);
+  }
+
+  // Rewind live stack sway state to authoritative ack before replaying pending frames so
+  // ack replays never double-integrate sway or trigger phantom client-side topples.
+  if (typeof ack.sway === 'number' && Number.isFinite(ack.sway)) {
+    v.sway = ack.sway;
+    v.swayVel = typeof ack.swayVel === 'number' && Number.isFinite(ack.swayVel) ? ack.swayVel : 0;
+  } else {
+    v.sway = 0;
+    v.swayVel = 0;
+    v.swayWarn = 0;
   }
 
   const remaining = pendingInputs.filter((frame) => frame.seq > ack.seq);
   for (const frame of remaining) {
     stepInChunks(w, v, frame.input, frame.dt);
-    frame.endSlipVel = getVehicleSlipVel(v);
   }
   if (tail && tail.dt > 0) stepInChunks(w, v, tail.input, tail.dt);
   return remaining;
@@ -225,7 +231,6 @@ export class InputController {
   tail: PendingInputFrame = { seq: 0, input: emptyInput(), dt: 0 };
   lastSendMs: number | null = null;
   lastAckT: number | null = null;
-  private lastPredictedSlipVel = 0;
   errorX = 0;
   errorY = 0;
   errorAngle = 0;
@@ -395,7 +400,6 @@ export class InputController {
     this.tail = { seq: this.seq, input: emptyInput(), dt: 0 };
     this.lastSendMs = null;
     this.lastAckT = null;
-    this.lastPredictedSlipVel = 0;
     this.errorX = 0;
     this.errorY = 0;
     this.errorAngle = 0;
@@ -468,7 +472,6 @@ export class InputController {
     const dt = clampedMs * SIM_MIN_PER_MS;
     this.tail.dt += dt;
     stepInChunks(w, v, this.tail.input, dt);
-    this.lastPredictedSlipVel = getVehicleSlipVel(v);
   }
 
   /** Smooth visual pose combining physical prediction with exponentially decaying ack error. */
@@ -485,7 +488,6 @@ export class InputController {
     this.frames = [];
     this.tail.dt = 0;
     this.lastAckT = typeof worldT === 'number' ? Math.round(worldT * 100) / 100 : null;
-    this.lastPredictedSlipVel = 0;
     this.errorX = 0;
     this.errorY = 0;
     this.errorAngle = 0;
@@ -509,7 +511,6 @@ export class InputController {
     const prevVisAngle = wrapAngleDelta((v.angle || 0) + this.errorAngle);
 
     this.frames = reconcilePredictedVehicle(w, v, ack, this.frames, this.tail);
-    this.lastPredictedSlipVel = getVehicleSlipVel(v);
 
     const dx = prevVisX - v.px;
     const dy = prevVisY - v.py;
@@ -530,7 +531,7 @@ export class InputController {
     const seq = ++this.seq;
     // The open slice ends with this send: `dt` is exactly how long its input was predicted.
     const dt = Math.min(MAX_SLICE_DT, Math.max(0, Math.round(this.tail.dt * 10000) / 10000));
-    this.frames.push({ seq, input: { ...this.tail.input }, dt, endSlipVel: this.lastPredictedSlipVel });
+    this.frames.push({ seq, input: { ...this.tail.input }, dt });
     if (this.frames.length > MAX_PENDING_FRAMES) this.frames.shift();
     const hasAngle =
       typeof this.held.moveAngle === 'number' && Number.isFinite(this.held.moveAngle);

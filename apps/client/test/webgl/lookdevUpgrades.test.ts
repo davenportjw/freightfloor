@@ -97,11 +97,11 @@ describe('SpotLightPool3D, rotating BeaconGlowBatch3D, and emitSiteAmbientPartic
     ];
     const poses = new Map<string, Pose>(vehicles.map((v) => [v.id, { x: v.px, y: v.py, a: v.angle }]));
 
-    // Midday: strictly 0 active lights & all invisible (zero GPU light cost).
+    // Midday: strictly 0 active lights & intensity=0 (kept visible=true to prevent shader recompiles).
     expect(pool.update(vehicles, poses, 0.0, 'hero')).toBe(0);
     expect(pool.activeCount()).toBe(0);
     for (const l of pool.lights) {
-      expect(l.visible).toBe(false);
+      expect(l.visible).toBe(true);
       expect(l.intensity).toBe(0);
     }
 

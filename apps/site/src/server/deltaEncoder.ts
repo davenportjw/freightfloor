@@ -700,6 +700,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           speedNow: Math.round(v.speedNow * 10) / 10,
           battery: Math.round(v.battery * 10) / 10,
           fork: Math.round(v.fork * 100) / 100,
+          type: v.type,
           humanCharging: Boolean(v.humanCharging),
           autopilot: Boolean(v.autopilot),
           cargoCount: v.cargo.length,

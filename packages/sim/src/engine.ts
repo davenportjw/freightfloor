@@ -273,6 +273,7 @@ export {
   humanInteract,
   guide,
 } from './engine/humanStep.js';
+export type { StepHumanOptions } from './engine/humanStep.js';
 export {
   applyAgentDirective,
   setDifficulty,

@@ -753,8 +753,9 @@ interface SpotCandidate {
  * Pooled real 3D `THREE.SpotLight`s (hard-capped at 3) illuminating 3D rack faces and floor
  * cones ahead of the hero forklift + up to 2 nearest active trucks.
  *
- * Zero shadow maps (`castShadow = false`) and strictly disabled (`visible = false`, `intensity = 0`)
- * during bright midday (`nightFactor <= 0.05`) for zero daytime GPU overhead.
+ * Zero shadow maps (`castShadow = false`), kept permanently `visible = true` (zero shader program
+ * recompiles as light counts fluctuate at dusk/night) and zeroed (`intensity = 0`) during bright
+ * midday (`nightFactor <= 0.05`).
  */
 export class SpotLightPool3D {
   readonly group = new THREE.Group();
@@ -772,7 +773,7 @@ export class SpotLightPool3D {
     for (let i = 0; i < this.maxLights; i++) {
       const light = new THREE.SpotLight(0xfff3d1, 0, 14, Math.PI / 5.2, 0.58, 2);
       light.castShadow = false;
-      light.visible = false;
+      light.visible = true;
       light.name = `forklift-spot-${i}`;
       this.group.add(light);
       this.group.add(light.target);
@@ -858,10 +859,8 @@ export class SpotLightPool3D {
         light.target.updateMatrixWorld();
         light.color.setHex(dir > 0 ? 0xfff3d1 : 0xe2e8f0);
         light.intensity = baseIntensity * (isHero ? 1.0 : 0.72);
-        light.visible = true;
       } else {
         light.intensity = 0;
-        light.visible = false;
       }
     }
 
@@ -874,7 +873,6 @@ export class SpotLightPool3D {
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i]!;
       light.intensity = 0;
-      light.visible = false;
     }
   }
 
