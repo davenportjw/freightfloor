@@ -26,6 +26,7 @@ export type TopLayer =
   | 'pick'
   | 'agentDesigner'
   | 'leaderboard'
+  | 'wardrobe'
   | 'dispatchersCall'
   | 'a2ui'
   | 'chat'
@@ -76,6 +77,9 @@ export interface FeedNote {
   at: number;
 }
 
+/** 3-mode camera view (Iso orthographic, Chase 3rd-person follow, Cab first-person). */
+export type CameraViewMode = 'iso' | 'chase' | 'cab';
+
 /** Optional URL query renderer override (`?gfx=2d` or `?gfx=3d`). */
 export type GfxOverride = '2d' | '3d' | null;
 
@@ -83,6 +87,7 @@ export type GfxOverride = '2d' | '3d' | null;
 export interface VisualPrefs {
   shiftLighting: boolean;
   visualFx: boolean;
+  postFx: boolean;
   soundEnabled: boolean;
   soundVolume: number;
   gfxOverride: GfxOverride;

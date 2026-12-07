@@ -12,6 +12,7 @@ import {
   ALERT_ERROR_MS,
   ALERT_MS,
   errorKind,
+  eventCalloutFor,
   noticeAlert,
   ORDER_REFUSAL_WINDOW_MS,
   pushFeedNote,
@@ -158,5 +159,42 @@ describe('own-event popups', () => {
     expect(calloutFor(ev('incident', { vid: ME }), ME)?.tone).toBe('bad');
     expect(calloutFor(ev('hazard', { vid: ME }), ME)?.text).toBe('SKID!');
     expect(calloutFor(ev('incident', { vid: 'TU-02' }), ME)).toBeNull();
+  });
+
+  it('routes Wave 1 events (near_miss_boost, crisis_start, buzzer_beater, scrape, honk) in Drive and Floor', () => {
+    expect(routeSimEvent(ev('near_miss_boost', { vid: ME, streak: 3 }), 'driving', ME, KEY)).toBe('popup');
+    expect(routeSimEvent(ev('buzzer_beater', { vid: ME, pts: 30 }), 'driving', ME, KEY)).toBe('popup');
+    expect(routeSimEvent(ev('scrape', { vid: ME }), 'driving', ME, KEY)).toBe('popup');
+    expect(routeSimEvent(ev('honk', { vid: ME, horn: 'airhorn' }), 'driving', ME, KEY)).toBe('popup');
+    expect(routeSimEvent(ev('crisis_start', { text: 'Express Convoy started' }), 'driving', ME, KEY)).toBe('alert');
+
+    // Other vehicles' Wave 1 events stay quiet in Drive.
+    expect(routeSimEvent(ev('near_miss_boost', { vid: 'TU-02' }), 'driving', ME, KEY)).toBe('drop');
+    expect(routeSimEvent(ev('buzzer_beater', { vid: 'TU-02' }), 'driving', ME, KEY)).toBe('drop');
+    expect(routeSimEvent(ev('scrape', { vid: 'TU-02' }), 'driving', ME, KEY)).toBe('drop');
+    expect(routeSimEvent(ev('honk', { vid: 'TU-02' }), 'driving', ME, KEY)).toBe('drop');
+
+    // Floor mode routes all 5 Wave 1 events to the live feed.
+    for (const t of ['near_miss_boost', 'crisis_start', 'buzzer_beater', 'scrape', 'honk']) {
+      expect(routeSimEvent(ev(t, { vid: 'TU-02' }), 'floor', null, KEY), t).toBe('feed');
+    }
+
+    expect(eventCalloutFor(ev('near_miss_boost', { vid: ME, streak: 3 }), ME)).toEqual({
+      text: 'THREADED ×3 · +4% ⚡',
+      tone: 'good',
+    });
+    expect(eventCalloutFor(ev('buzzer_beater', { vid: ME, pts: 42 }), ME)).toEqual({
+      text: 'BUZZER BEATER! +42',
+      tone: 'good',
+    });
+    expect(eventCalloutFor(ev('scrape', { vid: ME }), ME)).toEqual({
+      text: 'WALL SCRAPE!',
+      tone: 'bad',
+    });
+    expect(eventCalloutFor(ev('honk', { vid: ME, horn: 'airhorn' }), ME)).toEqual({
+      text: 'AIRHORN!',
+      tone: 'info',
+    });
+    expect(eventCalloutFor(ev('honk', { vid: 'TU-02', horn: 'airhorn' }), ME)).toBeNull();
   });
 });

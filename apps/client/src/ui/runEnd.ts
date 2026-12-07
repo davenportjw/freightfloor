@@ -58,6 +58,76 @@ export function contractsLine(cards: ReadonlyArray<{ title: string; status: stri
   return cards.map((c) => `${c.status === 'done' ? '✓' : '✕'} ${c.title}`).join('  ·  ');
 }
 
+/** Crisp rival rematch subtitle when a rival finished ahead. */
+export function rivalRematchSubtitle(rivalNext: RunEndSummary['rivalNext']): string | null {
+  if (!rivalNext) return null;
+  return `Beat ${rivalNext.driver} (+${rivalNext.ptsAhead} pts)`;
+}
+
+/**
+ * Compute 1 concrete, real-telemetry coaching line from actual run stats
+ * (`fareTrips`, `speedyTrips`, `incidents`, `nearMissStreak`, `comboBest`, `lastRunPts`/`bestRunPts` delta).
+ */
+export function computeRunCoachingLine(
+  s: Pick<
+    RunEndSummary,
+    | 'score'
+    | 'deliveries'
+    | 'incidents'
+    | 'nearMisses'
+    | 'nearMissStreak'
+    | 'comboBest'
+    | 'fareTrips'
+    | 'speedyTrips'
+    | 'bestRunPts'
+    | 'lastRunPts'
+    | 'previousRunPts'
+    | 'rivalNext'
+  >,
+): string {
+  const trips = s.fareTrips ?? 0;
+  const speedy = s.speedyTrips ?? 0;
+  const comboBest = s.comboBest ?? 1;
+  const nearMissStreak = s.nearMissStreak ?? 0;
+  const targetBest = Math.max(s.bestRunPts ?? 0, s.lastRunPts ?? 0, s.previousRunPts ?? 0);
+
+  if (targetBest > s.score) {
+    const gap = targetBest - s.score;
+    const speedyNeeded = Math.max(1, Math.ceil(gap / 12));
+    if (trips > speedy && speedyNeeded <= 5) {
+      return `${speedyNeeded} more Speedy ${speedyNeeded === 1 ? 'fare' : 'fares'} beats your best (+${gap} pts).`;
+    }
+    if (s.incidents > 0) {
+      const saved = s.incidents * 15;
+      return `Skip ${s.incidents === 1 ? '1 crash' : `${s.incidents} crashes`} (+${saved} pts) to pass ${targetBest} pts — clean shifts unlock Cleanroom White livery.`;
+    }
+    return `+${gap} pts beats your best (${targetBest} pts) — push for ×2.0 combo on early drops.`;
+  }
+
+  if (s.incidents > 0) {
+    return `Clean shifts save +${s.incidents * 15} pts and unlock Cleanroom White livery (3 zero-incident shifts).`;
+  }
+
+  if (trips >= 2 && speedy < trips && comboBest < 2) {
+    const missed = trips - speedy;
+    const bump = Math.min(2, missed);
+    return `${speedy}/${trips} Speedy fares (max ×${comboBest.toFixed(1)}) — ${bump} faster ${bump === 1 ? 'trip' : 'trips'} locks in ×2.0 combo.`;
+  }
+
+  if (nearMissStreak >= 2) {
+    return `${nearMissStreak}× near-miss surge streak — threading busy aisles progresses Carbon Stealth livery.`;
+  }
+
+  if (s.deliveries > 0) {
+    if (s.score >= 1200) {
+      return `Spotless ${s.score} pt shift — Blitz captain pace (Hazard Gold tier).`;
+    }
+    return `Clean shift (${s.deliveries} deliveries, 0 incidents) — counts toward Cleanroom White & Alpine Chrome liveries.`;
+  }
+
+  return 'Pull up to the nearest glowing pallet (E) and boost open lanes to kick off your combo.';
+}
+
 /**
  * Selects up to `maxRows` leaderboard rows to display in the Blitz Complete dialog,
  * guaranteeing that Top 3, the player's current run, and the player's past runs are included
@@ -288,6 +358,22 @@ export function mountRunEnd(overlay: HTMLElement, ctx: UiCtx): UiModule {
       ]),
       tbody,
     ]);
+
+    // Concrete real-telemetry coaching line + rival rematch subtitle
+    const coachingLine = computeRunCoachingLine(s);
+    const coachingEl = el('div', {
+      class: 'results-coach',
+      attrs: { 'data-role': 'run-coaching' },
+      text: coachingLine,
+    });
+    const rematchText = rivalRematchSubtitle(s.rivalNext);
+    const rematchEl = rematchText
+      ? el('div', {
+          class: 'results-rematch',
+          attrs: { 'data-role': 'rival-rematch' },
+          text: rematchText,
+        })
+      : null;
 
     // AI Benchmark Telemetry Coach Line
     let aiCoachEl: HTMLElement | null = null;
@@ -534,6 +620,7 @@ export function mountRunEnd(overlay: HTMLElement, ctx: UiCtx): UiModule {
           el('span', { class: 'muted', text: `${s.playerName} · Day ${s.day} · Shift ${s.shift}` }),
           deltaEl,
         ]),
+        ...(rematchEl ? [rematchEl] : []),
         slotStatusEl,
         ...(queueRowEl ? [queueRowEl] : []),
         ...(dailyEl ? [dailyEl] : []),
@@ -544,6 +631,7 @@ export function mountRunEnd(overlay: HTMLElement, ctx: UiCtx): UiModule {
           box(`×${(s.comboBest ?? 1).toFixed(1)}`, `best combo · ${s.onTimePct}% on-time`),
         ]),
         el('div', { class: 'results-context-bar', attrs: { 'data-role': 'results-context' } }, contextPills),
+        coachingEl,
         el('div', { class: 'results-lb' }, [
           el('div', { class: 'results-lb-head' }, [
             el('span', { class: 'sub', text: '3-Minute Blitz Standings (Normalized Pace)' }),

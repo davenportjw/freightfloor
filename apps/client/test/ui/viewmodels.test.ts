@@ -1073,7 +1073,9 @@ describe('Shift Briefing / Help modal (mountHelp, How to Play + "How the AI work
       const steps = playPane.queryAll((e) => e.className === 'intro-step__body');
       expect(steps).toHaveLength(3);
       expect(steps[0]!.textContent).toBe('Tap Start driving to grab a forklift. Drag the bottom-left joystick to steer.');
-      expect(steps[1]!.textContent).toBe('Pull up to a glowing pallet and tap Pick on the bottom-right.');
+      expect(steps[1]!.textContent).toBe(
+        'Pull up to a glowing pallet and tap Pick to grab it. At racks, hold Pick to raise forks (L1–L3) and release in the sweet spot for a bonus.',
+      );
       expect(steps[2]!.textContent).toBe('Drop it at the blue Shipping Bay by tapping Drop.');
 
       const playText = playPane.textContent;
@@ -1090,17 +1092,15 @@ describe('Shift Briefing / Help modal (mountHelp, How to Play + "How the AI work
       expect(rows).toHaveLength(TOUCH_CONTROLS.length);
       expect(rows[0]!.children[0]?.textContent).toBe('Joystick');
       const interactRow = rows.find((r) => r.children[0]?.textContent === 'Pick / Drop / Charge')!;
-      expect(interactRow.children[1]?.textContent).toBe('Pick up pallet, drop at bay, clear spill, or start charging');
-
-      // Rack lift minigame reactive update on mobile
-      store.setRackLiftMinigame(true);
-      help.update();
-      expect(steps[1]!.textContent).toBe(
-        'Pull up to a glowing pallet and tap Pick to grab it. At racks, hold Pick to raise forks (L1–L3) and release in the sweet spot for a bonus.',
-      );
       expect(interactRow.children[1]?.textContent).toBe(
         'Tap to pick / drop / charge / spill · Hold at a rack to lift for a bonus (L1–L3)',
       );
+
+      // Rack lift minigame reactive update on mobile (toggling OFF reverts to plain 1-tap copy)
+      store.setRackLiftMinigame(false);
+      help.update();
+      expect(steps[1]!.textContent).toBe('Pull up to a glowing pallet and tap Pick on the bottom-right.');
+      expect(interactRow.children[1]?.textContent).toBe('Pick up pallet, drop at bay, clear spill, or start charging');
 
       expect(lifecyclePane.textContent).toContain('Joystick steering & physics');
       expect(lifecyclePane.textContent).not.toContain('WASD steering & physics');

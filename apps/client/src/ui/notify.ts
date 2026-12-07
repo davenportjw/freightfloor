@@ -14,10 +14,51 @@
  * Pure functions only; main.ts delivers the result.
  */
 import type { SimEvent } from '@warehouse/sim';
-import { calloutFor } from '../render/fx.js';
+import { calloutFor, type Callout } from '../render/fx.js';
 import type { AlertState, AlertTone, FeedNote, HudMode, NoticeKind, NoticeRoute } from './types.js';
 
 export type { AlertState, AlertTone, FeedNote, NoticeKind, NoticeRoute } from './types.js';
+
+const HORN_CALLOUTS: Readonly<Record<string, string>> = {
+  beep: 'HONK!',
+  airhorn: 'AIRHORN!',
+  cleanroom_chime: 'CHIME!',
+  synth_fanfare: 'FANFARE!',
+};
+
+/**
+ * World callout for Wave 1 driver events (`near_miss_boost`, `buzzer_beater`, `scrape`, `honk`)
+ * when they belong to `myVid`. Complements `render/fx.ts` `calloutFor`.
+ */
+export function eventCalloutFor(ev: SimEvent, myVid: string | null): Callout | null {
+  if (!myVid) return null;
+  const vid = typeof ev.vid === 'string' ? ev.vid : null;
+  if (!vid || vid !== myVid) return null;
+  switch (ev.type) {
+    case 'near_miss_boost': {
+      const streak = typeof ev.streak === 'number' && ev.streak > 1 ? Math.floor(ev.streak) : 0;
+      return {
+        text: streak > 1 ? `THREADED ×${streak} · +4% ⚡` : 'NEAR MISS · +4% ⚡',
+        tone: 'good',
+      };
+    }
+    case 'buzzer_beater': {
+      const pts = typeof ev.pts === 'number' && ev.pts > 0 ? Math.round(ev.pts) : 0;
+      return {
+        text: pts > 0 ? `BUZZER BEATER! +${pts}` : 'BUZZER BEATER!',
+        tone: 'good',
+      };
+    }
+    case 'scrape':
+      return { text: 'WALL SCRAPE!', tone: 'bad' };
+    case 'honk': {
+      const horn = typeof ev.horn === 'string' ? ev.horn : 'beep';
+      return { text: HORN_CALLOUTS[horn] ?? 'HONK!', tone: 'info' };
+    }
+    default:
+      return null;
+  }
+}
 
 /** Alert line lifetime (ms): ~4 s, errors ~5 s, the relocation offer (it has buttons) 8 s. */
 export const ALERT_MS = 4000;
@@ -64,10 +105,11 @@ export function errorKind(mode: HudMode, now: number, lastOrderAt: number | null
 }
 
 /**
- * Route a sim event. DRIVE: popup when it is one of *my* scoring/run events (has a callout),
- * alert for my own interact hints, otherwise drop. FLOOR: the feed (minus decisions / near-misses
- * / per-driver hints), except a floor-wide hint (no vehicle, e.g. "No free rack slot for a P0"),
- * which is the answer to a Floor order → the order line.
+ * Route a sim event. DRIVE: popup when it is one of *my* scoring/run/driving events (has a
+ * callout), alert for my own interact hints and floor-wide `crisis_start`, otherwise drop.
+ * FLOOR: the feed (minus decisions / near-misses / per-driver hints), except a floor-wide hint
+ * (no vehicle, e.g. "No free rack slot for a P0"), which is the answer to a Floor order → the
+ * order line.
  */
 export function routeSimEvent(
   ev: SimEvent,
@@ -78,7 +120,8 @@ export function routeSimEvent(
   const vid = typeof ev.vid === 'string' ? ev.vid : null;
   if (mode === 'driving') {
     if (ev.type === 'hint') return vid !== null && vid === myVid ? 'alert' : 'drop';
-    return calloutFor(ev, myVid, myKey) ? 'popup' : 'drop';
+    if (ev.type === 'crisis_start') return 'alert';
+    return calloutFor(ev, myVid, myKey) || eventCalloutFor(ev, myVid) ? 'popup' : 'drop';
   }
   if (ev.type === 'hint') return vid === null ? 'orderLine' : 'drop';
   if (ev.type === 'nearmiss' || ev.type === 'decision') return 'drop';

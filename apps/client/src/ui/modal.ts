@@ -25,6 +25,7 @@ export const LAYER_PRIORITY: readonly Exclude<TopLayer, null>[] = [
   'pick',
   'agentDesigner',
   'leaderboard',
+  'wardrobe',
   'dispatchersCall',
   'a2ui',
   'chat',
@@ -39,6 +40,8 @@ export interface TopLayerInput {
   overlay?: ActiveOverlay;
   agentDesignerOpen?: boolean;
   leaderboardModalOpen?: boolean;
+  /** Mastery Wardrobe modal (`#wardrobeModal`). */
+  wardrobeOpen?: boolean;
   /** A Dispatcher's Call minigame card is on screen. */
   dispatchersCallOpen?: boolean;
   /** A (non-minigame) A2UI clarification screen is on screen. */
@@ -52,6 +55,7 @@ export function topLayer(s: TopLayerInput): TopLayer {
   if (ov === 'pick') return 'pick';
   if (s.agentDesignerOpen) return 'agentDesigner';
   if (s.leaderboardModalOpen) return 'leaderboard';
+  if (s.wardrobeOpen) return 'wardrobe';
   if (s.dispatchersCallOpen) return 'dispatchersCall';
   if (s.a2uiOpen) return 'a2ui';
   if (ov === 'chat' || ov === 'standings' || ov === 'menu') return ov;
@@ -69,6 +73,7 @@ export function blocksDriving(layer: TopLayer): boolean {
     layer === 'results' ||
     layer === 'pick' ||
     layer === 'agentDesigner' ||
-    layer === 'leaderboard'
+    layer === 'leaderboard' ||
+    layer === 'wardrobe'
   );
 }

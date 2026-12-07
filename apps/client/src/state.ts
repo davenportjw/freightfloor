@@ -13,16 +13,19 @@ import {
   type BoardRow,
   type BrainHealthMessage,
   type CommandEchoMessage,
+  type CosmeticLoadout,
   type DailyBoardResponse,
   type DeltaMessage,
   type DispatchSourceZone,
   type DispatchTargetBay,
   type EvictionReason,
   type FloorOrdersStatus,
+  type ForkliftClass,
   type LeaderboardEntry,
   type Phase,
   type PlayerSessionInfo,
   type PresenceEntry,
+  type ProfileCosmeticsResponse,
   type QueueStatus,
   type RelocationOfferMessage,
   type RunEvictedMessage,
@@ -67,6 +70,7 @@ import {
   FLYOUT_IDS,
   type ActiveOverlay,
   type AlertState,
+  type CameraViewMode,
   type DrawerTab,
   type FeedNote,
   type FlyoutId,
@@ -79,6 +83,8 @@ import {
 } from './ui/types.js';
 import {
   appendSeries,
+  applyActiveCrisisDelta,
+  applyOrdersDelta,
   applyQuantisedDelta,
   ARCHETYPES,
   BRAIN_LOG_CAP,
@@ -129,15 +135,21 @@ import {
 } from './state/selectors.js';
 import {
   CAB_VIEW_KEY,
+  CAMERA_VIEW_KEY,
+  CHASSIS_KEY,
   clampSoundVolume,
   DEFAULT_SOUND_VOLUME,
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
   HUD_MINIMAL_KEY,
+  POST_FX_KEY,
   RACK_LIFT_KEY,
   readCabViewPref,
+  readCameraViewMode,
+  readChassisPref,
   readDriveCameraMode,
   readHudMinimal,
+  readPostFxPref,
   readRackLiftOverride,
   readShiftLightingPref,
   readSoundEnabledPref,
@@ -145,8 +157,11 @@ import {
   readVisualFxPref,
   resolveGfxOverride,
   saveCabViewPref,
+  saveCameraViewMode,
+  saveChassisPref,
   saveDriveCameraMode,
   saveHudMinimal,
+  savePostFxPref,
   saveRackLiftPref,
   saveShiftLightingPref,
   saveSoundEnabledPref,
@@ -162,6 +177,7 @@ import {
 export {
   DRAWER_TABS,
   FLYOUT_IDS,
+  type CameraViewMode,
   type DrawerTab,
   type FlyoutId,
   type GfxOverride,
@@ -171,6 +187,8 @@ export {
 };
 export {
   appendSeries,
+  applyActiveCrisisDelta,
+  applyOrdersDelta,
   applyQuantisedDelta,
   BRAIN_LOG_CAP,
   brainEntryFromEvent,
@@ -199,15 +217,21 @@ export {
 };
 export {
   CAB_VIEW_KEY,
+  CAMERA_VIEW_KEY,
+  CHASSIS_KEY,
   clampSoundVolume,
   DEFAULT_SOUND_VOLUME,
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
   HUD_MINIMAL_KEY,
+  POST_FX_KEY,
   RACK_LIFT_KEY,
   readCabViewPref,
+  readCameraViewMode,
+  readChassisPref,
   readDriveCameraMode,
   readHudMinimal,
+  readPostFxPref,
   readRackLiftOverride,
   readShiftLightingPref,
   readSoundEnabledPref,
@@ -215,8 +239,11 @@ export {
   readVisualFxPref,
   resolveGfxOverride,
   saveCabViewPref,
+  saveCameraViewMode,
+  saveChassisPref,
   saveDriveCameraMode,
   saveHudMinimal,
+  savePostFxPref,
   saveRackLiftPref,
   saveShiftLightingPref,
   saveSoundEnabledPref,
@@ -227,6 +254,13 @@ export {
   SOUND_VOLUME_KEY,
   VISUAL_FX_KEY,
 };
+
+export interface CosmeticsProfileState {
+  status: 'idle' | 'loading' | 'ok' | 'error';
+  error: string | null;
+  data: ProfileCosmeticsResponse | null;
+  updatedAt: number | null;
+}
 
 export type ConnStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'error';
 
@@ -254,6 +288,10 @@ export interface UiState {
   leaderboardModalTab: LeaderboardModalTab;
   /** Co-Pilot & Agent Designer modal (#agent-designer-modal). */
   agentDesignerOpen: boolean;
+  /** Mastery Wardrobe modal (#wardrobeModal). */
+  wardrobeOpen: boolean;
+  /** Selected forklift chassis class ('counterbalance' | 'reach' | 'speedster'), persisted. */
+  chassis: ForkliftClass;
   /** True while waiting for an `agentCommand` response / `commandEcho` from the server. */
   agentCommandPending: boolean;
   /** Last `commandEcho` resulting from an `agentCommand` or directive update. */
@@ -276,17 +314,23 @@ export interface UiState {
    * - `'headingUp'`: while driving, the forklift always drives straight up on screen and steering rotates the board.
    */
   driveCameraMode: DriveCameraMode;
-  /** Opt-in Rack Lift Minigame (3D vertical shelf lifting + Hold-E height gauge); default false. */
+  /** Rack Lift Minigame (3D vertical shelf lifting + Hold-E height gauge); default ON unless explicitly disabled. */
   rackLiftMinigame: boolean;
   /**
-   * Cab View (first-person forklift camera) preference; default false. Only takes effect while
-   * driving (Floor mode always uses the iso view) and auto-enables Lift Mode while active.
+   * 3-mode camera view preference ('iso' | 'chase' | 'cab'); default `'iso'`.
+   * Only takes effect while driving (Floor mode always uses `'iso'`).
+   */
+  cameraViewMode: CameraViewMode;
+  /**
+   * Cab View (first-person forklift camera) preference; kept in sync with `cameraViewMode === 'cab'`.
    */
   cabView: boolean;
   /** Subtle architectural shift lighting preference (default true). */
   shiftLighting: boolean;
   /** Particles & cargo stack lean preference (default true). */
   visualFx: boolean;
+  /** Bloom & Post-FX pipeline preference (default true). */
+  postFx: boolean;
   /** Procedural Web Audio sound FX toggle (default false — muted by default). */
   soundEnabled: boolean;
   /** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
@@ -408,6 +452,12 @@ export class ClientStore {
     updatedAt: null,
     switching: null,
   };
+  cosmeticsProfile: CosmeticsProfileState = {
+    status: 'idle',
+    error: null,
+    data: null,
+    updatedAt: null,
+  };
 
   /** Bumped when the floor map is rebuilt (welcome / tier change) so the renderer can re-fit. */
   mapVersion = 0;
@@ -422,6 +472,8 @@ export class ClientStore {
     leaderboardModalOpen: false,
     leaderboardModalTab: 'all',
     agentDesignerOpen: false,
+    wardrobeOpen: false,
+    chassis: readChassisPref(),
     agentCommandPending: false,
     lastAgentEcho: null,
     overlay: null,
@@ -431,10 +483,12 @@ export class ClientStore {
     chatTarget: 'copilot',
     hudMinimal: readHudMinimal(),
     driveCameraMode: readDriveCameraMode(),
-    rackLiftMinigame: readRackLiftOverride() ?? false,
-    cabView: readCabViewPref(),
+    rackLiftMinigame: readRackLiftOverride() ?? true,
+    cameraViewMode: readCameraViewMode(),
+    cabView: readCameraViewMode() === 'cab',
     shiftLighting: readShiftLightingPref(),
     visualFx: readVisualFxPref(),
+    postFx: readPostFxPref(),
     soundEnabled: readSoundEnabledPref(),
     soundVolume: readSoundVolumePref(),
     gfxOverride: resolveGfxOverride(),
@@ -524,16 +578,71 @@ export class ClientStore {
     this.changed();
   }
 
+  /** Selected forklift chassis class (`counterbalance` | `reach` | `speedster`). */
+  chassis(): ForkliftClass {
+    return this.ui.chassis;
+  }
+
+  setChassis(chassis: ForkliftClass): void {
+    this.ui.chassis = chassis;
+    saveChassisPref(chassis);
+    const me = this.myVehicle();
+    if (me && (me.runMode === 'freerange' || me.runStartedAt == null)) {
+      me.chassis = chassis;
+    }
+    this.changed();
+  }
+
+  /** Selected 3-mode camera preference ('iso' | 'chase' | 'cab'). */
+  cameraViewMode(): CameraViewMode {
+    if (this.ui.cameraViewMode === 'chase' || this.ui.cameraViewMode === 'cab') {
+      return this.ui.cameraViewMode;
+    }
+    return this.ui.cabView ? 'cab' : 'iso';
+  }
+
+  setCameraViewMode(mode: CameraViewMode): void {
+    const next: CameraViewMode = mode === 'chase' || mode === 'cab' ? mode : 'iso';
+    this.ui.cameraViewMode = next;
+    this.ui.cabView = next === 'cab';
+    saveCameraViewMode(next);
+    this.changed();
+  }
+
+  cycleCameraViewMode(): CameraViewMode {
+    const cur = this.cameraViewMode();
+    const next: CameraViewMode = cur === 'iso' ? 'chase' : cur === 'chase' ? 'cab' : 'iso';
+    this.setCameraViewMode(next);
+    return next;
+  }
+
+  isChaseViewPref(): boolean {
+    return this.cameraViewMode() === 'chase';
+  }
+
+  toggleChaseView(): boolean {
+    const next: CameraViewMode = this.cameraViewMode() === 'chase' ? 'iso' : 'chase';
+    this.setCameraViewMode(next);
+    return next === 'chase';
+  }
+
+  /** Effective camera view mode right now (Floor mode always uses `'iso'`). */
+  activeCameraViewMode(): CameraViewMode {
+    return this.hudMode() === 'driving' ? this.cameraViewMode() : 'iso';
+  }
+
   /** Player's Cab View preference (may be on while in Floor mode; see `isCabViewActive`). */
   isCabViewPref(): boolean {
-    return Boolean(this.ui.cabView);
+    return this.cameraViewMode() === 'cab';
   }
 
   setCabView(on: boolean): void {
-    const next = Boolean(on);
-    this.ui.cabView = next;
-    saveCabViewPref(next);
-    this.changed();
+    if (on) this.setCameraViewMode('cab');
+    else if (this.cameraViewMode() === 'cab') this.setCameraViewMode('iso');
+    else {
+      this.ui.cabView = false;
+      this.changed();
+    }
   }
 
   toggleCabView(): boolean {
@@ -562,6 +671,18 @@ export class ClientStore {
     const next = Boolean(on);
     this.ui.visualFx = next;
     saveVisualFxPref(next);
+    this.changed();
+  }
+
+  /** Bloom & Post-FX preference (default true). */
+  isPostFxEnabled(): boolean {
+    return Boolean(this.ui.postFx);
+  }
+
+  setPostFx(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.postFx = next;
+    savePostFxPref(next);
     this.changed();
   }
 
@@ -599,10 +720,24 @@ export class ClientStore {
     return {
       shiftLighting: this.isShiftLightingEnabled(),
       visualFx: this.isVisualFxEnabled(),
+      postFx: this.isPostFxEnabled(),
       soundEnabled: this.isSoundEnabled(),
       soundVolume: this.soundVolume(),
       gfxOverride: this.gfxOverride(),
     };
+  }
+
+  /** Optimistically apply a cosmetic loadout locally after sending `setCosmetics`. */
+  applyLocalCosmetics(loadout: CosmeticLoadout): void {
+    if (this.cosmeticsProfile.data) {
+      this.cosmeticsProfile = {
+        ...this.cosmeticsProfile,
+        data: { ...this.cosmeticsProfile.data, equipped: { ...loadout } },
+      };
+    }
+    const me = this.myVehicle();
+    if (me) me.cosmetics = { ...loadout };
+    this.changed();
   }
 
   /** Cab View is drawn only while this client drives (Floor mode always uses the iso view). */
@@ -768,6 +903,7 @@ export class ClientStore {
       helpOpen: this.ui.helpOpen,
       agentDesignerOpen: this.ui.agentDesignerOpen,
       leaderboardModalOpen: this.ui.leaderboardModalOpen,
+      wardrobeOpen: this.ui.wardrobeOpen,
     });
   }
 
@@ -784,6 +920,7 @@ export class ClientStore {
         overlay: this.activeOverlay(),
         agentDesignerOpen: this.ui.agentDesignerOpen,
         leaderboardModalOpen: this.ui.leaderboardModalOpen,
+        wardrobeOpen: this.ui.wardrobeOpen,
         dispatchersCall: this.dispatchersCall,
         activeA2uiOpen: this.activeA2ui !== null,
       },
@@ -892,6 +1029,9 @@ export class ClientStore {
     if (!restored) return 'Welcome message carried no world snapshot.';
 
     const siteChanged = this.siteId !== null && this.siteId !== msg.you.siteId;
+    if (msg.snapshot && 'activeCrisis' in msg.snapshot) {
+      applyActiveCrisisDelta(restored, msg.snapshot.activeCrisis);
+    }
     this.world = restored;
     this.you = msg.you;
     this.myVid = msg.you.vid;
@@ -899,7 +1039,7 @@ export class ClientStore {
     this.siteId = msg.you.siteId;
     this.limits = msg.limits ?? null;
     if (readRackLiftOverride() === null) {
-      this.ui.rackLiftMinigame = Boolean(msg.limits?.rackLiftMinigame ?? false);
+      this.ui.rackLiftMinigame = msg.limits?.rackLiftMinigame ?? true;
     }
     this.floorOrders = msg.floorOrders ?? null;
     this.floorOrdersAt = Date.now();
@@ -979,7 +1119,8 @@ export class ClientStore {
     this.syncPresenceWithVehicles();
     this.syncFareSel();
 
-    if (Array.isArray(msg.orders)) w.orders = msg.orders;
+    if (Array.isArray(msg.orders)) applyOrdersDelta(w, msg.orders);
+    if (msg.activeCrisis !== undefined) applyActiveCrisisDelta(w, msg.activeCrisis);
     if (Array.isArray(msg.hazards)) {
       w.spills = msg.hazards;
       w.hazards = msg.hazards;
@@ -1150,6 +1291,7 @@ export class ClientStore {
       deliveries,
       incidents: finalIncidents,
       nearMisses: me?.nearMisses ?? 0,
+      nearMissStreak: me?.nearMissStreak,
       rank: stats.rank,
       totalVehicles: stats.totalVehicles,
       humanRank: stats.humanRank,

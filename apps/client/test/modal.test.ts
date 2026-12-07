@@ -27,6 +27,7 @@ describe('single modal policy: topLayer', () => {
       'pick',
       'agentDesigner',
       'leaderboard',
+      'wardrobe',
       'dispatchersCall',
       'a2ui',
       'chat',
@@ -38,6 +39,7 @@ describe('single modal policy: topLayer', () => {
       overlay: 'results' as const,
       agentDesignerOpen: true,
       leaderboardModalOpen: true,
+      wardrobeOpen: true,
       dispatchersCallOpen: true,
       a2uiOpen: true,
     };
@@ -46,15 +48,24 @@ describe('single modal policy: topLayer', () => {
     expect(topLayer({ ...everything, helpOpen: false, overlay: 'pick' })).toBe('pick');
     expect(topLayer({ ...everything, helpOpen: false, overlay: null })).toBe('agentDesigner');
     expect(topLayer({ ...everything, helpOpen: false, overlay: null, agentDesignerOpen: false })).toBe('leaderboard');
+    expect(
+      topLayer({
+        ...everything,
+        helpOpen: false,
+        overlay: null,
+        agentDesignerOpen: false,
+        leaderboardModalOpen: false,
+      }),
+    ).toBe('wardrobe');
     expect(topLayer({ helpOpen: false, dispatchersCallOpen: true, a2uiOpen: true, overlay: 'chat' })).toBe('dispatchersCall');
     expect(topLayer({ helpOpen: false, a2uiOpen: true, overlay: 'menu' })).toBe('a2ui');
     expect(topLayer({ helpOpen: false, overlay: 'standings' })).toBe('standings');
     expect(topLayer({ helpOpen: false })).toBeNull();
   });
 
-  it('blocks driving only under intro / results / pick / designer / leaderboard', () => {
+  it('blocks driving only under intro / results / pick / designer / leaderboard / wardrobe', () => {
     const blocking = LAYER_PRIORITY.filter((l) => blocksDriving(l));
-    expect(blocking).toEqual(['intro', 'results', 'pick', 'agentDesigner', 'leaderboard']);
+    expect(blocking).toEqual(['intro', 'results', 'pick', 'agentDesigner', 'leaderboard', 'wardrobe']);
     expect(blocksDriving(null)).toBe(false);
   });
 
@@ -105,7 +116,7 @@ describe('single modal policy: resolveHotkey gating', () => {
     expect(resolveHotkey(key('Escape'), { ...BASE, typing: true })).toBeNull();
   });
 
-  it('Agent Designer / Leaderboard: only their toggle key and Esc', () => {
+  it('Agent Designer / Leaderboard / Wardrobe: only their toggle key and Esc', () => {
     const ad: HotkeyContext = { ...BASE, agentDesignerOpen: true };
     expect(resolveHotkey(key('KeyG'), ad)).toBe('agentDesigner');
     expect(resolveHotkey(key('Escape'), ad)).toBe('closeAgentDesigner');
@@ -113,5 +124,10 @@ describe('single modal policy: resolveHotkey gating', () => {
     const lb: HotkeyContext = { ...BASE, leaderboardModalOpen: true };
     expect(resolveHotkey(key('KeyL'), lb)).toBe('leaderboardModal');
     expect(resolveHotkey(key('KeyG'), lb)).toBeNull();
+    const wd: HotkeyContext = { ...BASE, wardrobeOpen: true };
+    expect(resolveHotkey(key('KeyU'), wd)).toBe('wardrobe');
+    expect(resolveHotkey(key('Escape'), wd)).toBe('closeWardrobe');
+    expect(resolveHotkey(key('KeyG'), wd)).toBeNull();
+    expect(resolveHotkey(key('KeyX'), wd)).toBeNull();
   });
 });

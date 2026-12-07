@@ -2,8 +2,17 @@
  * Shared contract between main.ts (wiring) and the HUD modules in src/ui/.
  * Modules read the store and call actions; they never touch the socket directly.
  */
-import type { AgentDirective, DifficultyLevel, DispatchParams, ManagerOp, RunMode, SiteId } from '@warehouse/protocol';
-import type { ClientStore, DriveCameraMode } from '../state.js';
+import type {
+  AgentDirective,
+  CosmeticLoadout,
+  DifficultyLevel,
+  DispatchParams,
+  ForkliftClass,
+  ManagerOp,
+  RunMode,
+  SiteId,
+} from '@warehouse/protocol';
+import type { CameraViewMode, ClientStore, DriveCameraMode } from '../state.js';
 import type { RenderLayers } from '../renderer.js';
 import type { DrawerTab, FlyoutId, LeaderboardModalTab, NoticeKind, UiOverlay } from './types.js';
 import type { IntroTab } from './help.js';
@@ -35,6 +44,18 @@ export interface Actions {
   showLeaderboardModal(open: boolean, tab?: LeaderboardModalTab): void;
   /** Open or close the Co-Pilot & Agent Designer modal (#agent-designer-modal). */
   showAgentDesigner(open: boolean): void;
+  /** Open or close the Mastery Wardrobe modal (#wardrobeModal). */
+  showWardrobe?(open: boolean): void;
+  /** Re-fetch `/api/profile/cosmetics` for the current player. */
+  refreshCosmetics?(): void;
+  /** Equip a cosmetic loadout (`{ type: 'setCosmetics', cosmetics }`). */
+  setCosmetics?(cosmetics: CosmeticLoadout): void;
+  /** Preview an unlocked horn locally when sound is enabled. */
+  previewHorn?(hornId: string): void;
+  /** Select forklift chassis class (`{ type: 'setChassis', chassis }`, persisted). */
+  setChassis?(chassis: ForkliftClass): void;
+  /** Honk the forklift horn (`{ type: 'honk' }`). */
+  honk?(): void;
   /** Send an `agentCommand` message to direct or configure the player's vehicle Co-Pilot. */
   agentCommand(opts: {
     vid?: string;
@@ -68,7 +89,13 @@ export interface Actions {
   toggleMinimal(): void;
   /** Toggle driving camera orientation between Fixed Floor ('fixed') and Forklift Up / Rotate Floor ('headingUp') (R). */
   toggleDriveCamera?(): void;
-  /** Cab View (first-person) on / off. */
+  /** Set 3-mode camera view ('iso' | 'chase' | 'cab'). */
+  setCameraViewMode?(mode: CameraViewMode): void;
+  /** Cycle 3-mode camera view ('iso' → 'chase' → 'cab' → 'iso'). */
+  cycleCameraView?(): void;
+  /** Chase Cam (3rd-person follow) on / off (K). */
+  toggleChaseView?(): void;
+  /** Cab View (first-person) on / off (P). */
   toggleCabView?(): void;
   /** Set driving camera orientation mode ('fixed' | 'headingUp'). */
   setDriveCameraMode?(mode: DriveCameraMode): void;
@@ -76,6 +103,8 @@ export interface Actions {
   setShiftLighting?(on: boolean): void;
   /** Toggle client-side particles & cargo lean visual FX on/off (persisted). */
   setVisualFx?(on: boolean): void;
+  /** Toggle bloom & post-FX pipeline on/off (persisted; default ON). */
+  setPostFx?(on: boolean): void;
   /** Toggle procedural Web Audio sound FX on/off (persisted; muted by default). */
   setSoundEnabled?(on: boolean): void;
   /** Set procedural Web Audio master volume (`0..1`, persisted). */

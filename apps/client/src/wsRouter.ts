@@ -24,6 +24,7 @@ import {
 import { dcApplyReveal, isDispatchersCallScreen, newDispatchersCallCard } from './ui/dispatchersCall.js';
 import {
   errorKind,
+  eventCalloutFor,
   noticeAlert,
   ORDER_NOTE_MS,
   routeSimEvent,
@@ -140,6 +141,17 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
         if (msg.limits?.dispatchersCall && !store.ui.dispatchersCall) {
           send({ type: 'dispatchersCallPref', enabled: false }, true);
         }
+        // Apply persisted forklift chassis preference when pre-run (before Blitz clock starts) or Free Range.
+        if (
+          welcomedMe &&
+          !welcomedMe.runFinished &&
+          (welcomedMe.runMode === 'freerange' || welcomedMe.runStartedAt == null)
+        ) {
+          const wantedChassis = typeof store.chassis === 'function' ? store.chassis() : store.ui.chassis;
+          if (wantedChassis && wantedChassis !== (welcomedMe.chassis ?? 'counterbalance')) {
+            send({ type: 'setChassis', chassis: wantedChassis }, true);
+          }
+        }
         const sw = store.network.switching;
         if (sw?.status === 'pending') {
           setSwitching({
@@ -178,7 +190,7 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
           if (ev.type === 'fare' && calloutVid && ev.vid === calloutVid && typeof ev.pts === 'number') {
             store.ui.coachFare = { pts: ev.pts, at: Date.now() };
           }
-          const c = calloutFor(ev, calloutVid, calloutKey);
+          const c = calloutFor(ev, calloutVid, calloutKey) ?? eventCalloutFor(ev, calloutVid);
           if (c) pushCallout(c, now);
           const b = rivalBubbleFor(ev, calloutVid);
           if (b) pushBubble(b, now);

@@ -958,6 +958,28 @@
   .sheet-head h2 { font-size: 20px; }
   .sheet-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .sheet.pick { width: min(720px, calc(100vw - 32px)); }
+  .chassis-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 10px; background: var(--soft); border: 1px solid var(--line);
+  }
+  .chassis-bar__label {
+    font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+  }
+  .chassis-chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+  .chassis-chip {
+    appearance: none; -webkit-appearance: none;
+    display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px;
+    padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line-2); background: #fff;
+    color: var(--ink); font: inherit; cursor: pointer; text-align: left;
+    transition: border-color 0.12s, background-color 0.12s, box-shadow 0.12s;
+  }
+  .chassis-chip:hover { border-color: var(--blue); background: var(--blue-l); }
+  .chassis-chip.on {
+    border-color: var(--teal); background: var(--teal-l); box-shadow: 0 0 0 1px var(--teal);
+  }
+  .chassis-chip__name { font-size: 12.5px; font-weight: 700; color: var(--ink); line-height: 1.2; }
+  .chassis-chip__meta { font-size: 11px; color: var(--muted); line-height: 1.2; }
+  .intro-chassis .chassis-chips { justify-content: flex-end; }
   .daily-note,
   .results .daily-note {
     padding: 8px 12px;
@@ -1030,6 +1052,16 @@
   .role-badge.past { background: var(--amber); color: #fff; }
   .role-badge.human { background: var(--teal-l); color: var(--teal-d); }
   .role-badge.ai { background: var(--soft); color: var(--muted); border: 1px solid var(--line); }
+  .results-rematch {
+    font-size: 13px; font-weight: 700; color: var(--blue-d);
+    background: var(--blue-l); border: 1px solid #bfdbfe; border-radius: 8px;
+    padding: 5px 10px; align-self: flex-start;
+  }
+  .results-coach {
+    font-size: 13px; font-weight: 600; color: var(--ink);
+    background: #fff; border: 1px solid var(--line-2); border-left: 3px solid var(--teal);
+    border-radius: 8px; padding: 7px 11px;
+  }
   .results-ai-coach { font-size: 12.5px; color: var(--ink-2); background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-variant-numeric: tabular-nums; }
   .ct-line { font-size: 13px; color: var(--ink-2); }
 

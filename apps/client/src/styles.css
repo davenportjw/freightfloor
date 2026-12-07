@@ -18,6 +18,7 @@
 @import './styles/hudFloor.css';
 @import './styles/modals.css';
 @import './styles/agentDesigner.css';
+@import './styles/wardrobe.css';
 @import './styles/responsive.css';
 
 /* ---- Top-bar HUD geometry & core button/segmented-control primitives (single source of truth) ---- */
