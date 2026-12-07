@@ -105,8 +105,9 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
   // Driving controls legend (left of Boost) so the core keys are visible right where you drive.
   const legend = (keys: string[], label: string, title: string) =>
     el('span', { class: 'drive-key', title }, [...keys.map((k) => kbd(k)), el('span', { text: label })]);
+  const driveLegend = legend(['WASD'], 'Drive', 'W A S D or arrow keys to drive');
   const driveKeys = el('div', { class: 'drive-keys', attrs: { 'data-role': 'drive-keys' } }, [
-    legend(['WASD'], 'Drive', 'W A S D or arrow keys to drive'),
+    driveLegend,
     legend(['E'], 'Pick / Drop', 'E: pick up / drop pallets, or charge on a ⚡ charger'),
     el('span', { class: 'dash-sep' }),
   ]);
@@ -222,6 +223,8 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
         typeof store.cameraViewMode === 'function'
           ? store.cameraViewMode()
           : (store.ui?.cameraViewMode ?? (store.ui?.cabView ? 'cab' : 'iso'));
+      const arcadeIsoActive =
+        typeof store.isArcadeIsoSteerActive === 'function' ? store.isArcadeIsoSteerActive() : false;
       const swayQuant = Math.round(v.sway * 50) / 50;
       const key = JSON.stringify([
         v.battery,
@@ -239,9 +242,13 @@ export function mountDash(root: HTMLElement, ctx: UiCtx): UiModule {
         store.ui.hudMinimal,
         camMode,
         viewMode,
+        arcadeIsoActive,
       ]);
       if (key === last) return;
       last = key;
+      driveLegend.title = arcadeIsoActive
+        ? 'Arcade Iso Steering: W A S D / arrows steer directly toward the screen direction you press'
+        : 'Classic Steering: W forward · S brake/reverse · A / D turn';
       hints.hidden = store.ui.hudMinimal;
       driveKeys.hidden = store.ui.hudMinimal;
       battery.hidden = !showBattery;

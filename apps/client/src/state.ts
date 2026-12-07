@@ -85,6 +85,7 @@ import {
   type FlyoutId,
   type GfxOverride,
   type HudMode,
+  type HudStyle,
   type LeaderboardModalTab,
   type TopLayer,
   type UiOverlay,
@@ -147,6 +148,7 @@ import {
   type RunEndSummary,
 } from './state/selectors.js';
 import {
+  ARCADE_ISO_STEER_KEY,
   CAB_VIEW_KEY,
   CAMERA_VIEW_KEY,
   CHASSIS_KEY,
@@ -155,13 +157,16 @@ import {
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
   HUD_MINIMAL_KEY,
+  HUD_STYLE_KEY,
   POST_FX_KEY,
   RACK_LIFT_KEY,
+  readArcadeIsoSteerPref,
   readCabViewPref,
   readCameraViewMode,
   readChassisPref,
   readDriveCameraMode,
   readHudMinimal,
+  readHudStyle,
   readPostFxPref,
   readRackLiftOverride,
   readShiftLightingPref,
@@ -169,11 +174,13 @@ import {
   readSoundVolumePref,
   readVisualFxPref,
   resolveGfxOverride,
+  saveArcadeIsoSteerPref,
   saveCabViewPref,
   saveCameraViewMode,
   saveChassisPref,
   saveDriveCameraMode,
   saveHudMinimal,
+  saveHudStyle,
   savePostFxPref,
   saveRackLiftPref,
   saveShiftLightingPref,
@@ -194,6 +201,7 @@ export {
   type DrawerTab,
   type FlyoutId,
   type GfxOverride,
+  type HudStyle,
   type LeaderboardModalTab,
   type UiOverlay,
   type VisualPrefs,
@@ -233,6 +241,7 @@ export {
   type RunEndSummary,
 };
 export {
+  ARCADE_ISO_STEER_KEY,
   CAB_VIEW_KEY,
   CAMERA_VIEW_KEY,
   CHASSIS_KEY,
@@ -241,13 +250,16 @@ export {
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
   HUD_MINIMAL_KEY,
+  HUD_STYLE_KEY,
   POST_FX_KEY,
   RACK_LIFT_KEY,
+  readArcadeIsoSteerPref,
   readCabViewPref,
   readCameraViewMode,
   readChassisPref,
   readDriveCameraMode,
   readHudMinimal,
+  readHudStyle,
   readPostFxPref,
   readRackLiftOverride,
   readShiftLightingPref,
@@ -255,11 +267,13 @@ export {
   readSoundVolumePref,
   readVisualFxPref,
   resolveGfxOverride,
+  saveArcadeIsoSteerPref,
   saveCabViewPref,
   saveCameraViewMode,
   saveChassisPref,
   saveDriveCameraMode,
   saveHudMinimal,
+  saveHudStyle,
   savePostFxPref,
   saveRackLiftPref,
   saveShiftLightingPref,
@@ -339,6 +353,10 @@ export interface UiState {
   chatTarget: 'copilot' | 'floor';
   /** HUD Full (false) / Minimal (true): minimal hides dash hints and the contracts card. Persisted. */
   hudMinimal: boolean;
+  /** Drive HUD layout style: uncluttered `'arcade'` (default) vs full-telemetry `'dispatch'`. Persisted. */
+  hudStyle: HudStyle;
+  /** Arcade directional keyboard steering in Fixed-Floor Iso (default true). Persisted. */
+  arcadeIsoSteer: boolean;
   /**
    * Driving camera orientation mode:
    * - `'fixed'` (default): floor stays locked in its standard isometric aspect while the forklift rotates.
@@ -389,6 +407,8 @@ export interface UiState {
   fareSel: number;
   /** Identity of the order choice `fareSel` belongs to (reset to the Co-Pilot pick on change). */
   fareKey: string | null;
+  /** Whether the bottom-left `#fare` order-choice chip is expanded in Arcade HUD mode. */
+  fareExpanded: boolean;
   /** Populated when the player's 3-Minute Blitz run finishes (`runFinished === true`). */
   runEnd: RunEndSummary | null;
   /** Selected driver play mode ('blitz' | 'freerange' | 'daily'). */
@@ -536,6 +556,8 @@ export class ClientStore {
     dispatchDraft: defaultDispatchDraft(),
     chatTarget: 'copilot',
     hudMinimal: readHudMinimal(),
+    hudStyle: readHudStyle(),
+    arcadeIsoSteer: readArcadeIsoSteerPref(),
     driveCameraMode: readDriveCameraMode(),
     rackLiftMinigame: readRackLiftOverride() ?? true,
     cameraViewMode: readCameraViewMode(),
@@ -555,6 +577,7 @@ export class ClientStore {
     offerKey: null,
     fareSel: 0,
     fareKey: null,
+    fareExpanded: false,
     runEnd: null,
     runMode: 'daily',
     relocationOffer: null,
@@ -619,6 +642,73 @@ export class ClientStore {
     const next: DriveCameraMode = this.driveCameraMode() === 'headingUp' ? 'fixed' : 'headingUp';
     this.setDriveCameraMode(next);
     return next;
+  }
+
+  /** Drive HUD style (`'arcade'` default, or `'dispatch'`). */
+  hudStyle(): HudStyle {
+    return this.ui.hudStyle === 'dispatch' ? 'dispatch' : 'arcade';
+  }
+
+  setHudStyle(style: HudStyle): void {
+    const next: HudStyle = style === 'dispatch' ? 'dispatch' : 'arcade';
+    this.ui.hudStyle = next;
+    saveHudStyle(next);
+    this.changed();
+  }
+
+  setHudMinimal(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.hudMinimal = next;
+    saveHudMinimal(next);
+    this.changed();
+  }
+
+  /** Toggle Drive HUD style between `'arcade'` and `'dispatch'`. */
+  toggleHudStyle(): HudStyle {
+    const next: HudStyle = this.hudStyle() === 'arcade' ? 'dispatch' : 'arcade';
+    this.setHudStyle(next);
+    return next;
+  }
+
+  /** Cycle Drive HUD via `V`: Arcade -> Minimal -> Dispatch -> Arcade. */
+  cycleHudLayout(): { hudStyle: HudStyle; hudMinimal: boolean } {
+    if (!this.ui.hudMinimal && this.hudStyle() === 'arcade') {
+      this.ui.hudMinimal = true;
+    } else if (this.ui.hudMinimal) {
+      this.ui.hudMinimal = false;
+      this.ui.hudStyle = 'dispatch';
+    } else {
+      this.ui.hudMinimal = false;
+      this.ui.hudStyle = 'arcade';
+    }
+    saveHudMinimal(this.ui.hudMinimal);
+    saveHudStyle(this.ui.hudStyle);
+    this.changed();
+    return { hudStyle: this.ui.hudStyle, hudMinimal: this.ui.hudMinimal };
+  }
+
+  /** Arcade directional WASD/arrow steering preference in Fixed-Floor Iso (default true). */
+  isArcadeIsoSteerEnabled(): boolean {
+    return Boolean(this.ui.arcadeIsoSteer);
+  }
+
+  setArcadeIsoSteer(on: boolean): void {
+    const next = Boolean(on);
+    this.ui.arcadeIsoSteer = next;
+    saveArcadeIsoSteerPref(next);
+    this.changed();
+  }
+
+  /**
+   * True only when Arcade directional keyboard steering applies right now:
+   * preference ON + Fixed-Floor Iso view (Chase Cam, Cab View, and Forklift Up always use classic car steering).
+   */
+  isArcadeIsoSteerActive(): boolean {
+    return (
+      this.isArcadeIsoSteerEnabled() &&
+      this.activeCameraViewMode() === 'iso' &&
+      this.driveCameraMode() === 'fixed'
+    );
   }
 
   isRackLiftEnabled(): boolean {
@@ -887,6 +977,7 @@ export class ClientStore {
     ui.dealMinimizedKey = null;
     ui.fareSel = 0;
     ui.fareKey = null;
+    ui.fareExpanded = false;
     this.activeA2ui = null;
     this.dispatchersCall = null;
     this.coneMode = false;
@@ -1046,6 +1137,7 @@ export class ClientStore {
     if (key !== this.ui.fareKey) {
       this.ui.fareKey = key;
       this.ui.fareSel = 0;
+      this.ui.fareExpanded = false;
     } else if (off && this.ui.fareSel >= off.options.length) {
       this.ui.fareSel = 0;
     }

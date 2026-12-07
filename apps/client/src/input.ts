@@ -171,6 +171,21 @@ export function screenVectorToWorldAngle(dx: number, dy: number, camRot = 0): nu
 }
 
 /**
+ * Converts held keyboard WASD / arrow booleans into a screen-directional 2:1 isometric
+ * world `moveAngle` (the exact path used by virtual thumbsticks). Returns `null` when
+ * neutral or opposite keys cancel.
+ */
+export function arcadeIsoMoveAngle(
+  held: Pick<DriverInput, 'up' | 'down' | 'left' | 'right'>,
+  camRot = 0,
+): number | null {
+  const dx = (held.right ? 1 : 0) - (held.left ? 1 : 0);
+  const dy = (held.down ? 1 : 0) - (held.up ? 1 : 0);
+  if (dx === 0 && dy === 0) return null;
+  return screenVectorToWorldAngle(dx, dy, camRot);
+}
+
+/**
  * Converts a 2D thumbstick offset `(dx, dy)` in screen pixels into 8-way
  * `DriverInput` directional booleans, continuous board-space `moveAngle`,
  * and clamped knob coordinates.
@@ -240,7 +255,35 @@ export class InputController {
     private readonly isDriving: () => boolean,
     private readonly isAutopilot: () => boolean = () => false,
     private readonly onManualTakeover?: () => void,
+    private readonly isArcadeIsoSteer: () => boolean = () => false,
   ) {}
+
+  private syncMoveAngle(): boolean {
+    const nextKeyAngle = this.isArcadeIsoSteer() ? arcadeIsoMoveAngle(this.keyHeld, 0) : null;
+    this.keyHeld.moveAngle = nextKeyAngle;
+    const touchAngle =
+      typeof this.touchHeld.moveAngle === 'number' && Number.isFinite(this.touchHeld.moveAngle)
+        ? this.touchHeld.moveAngle
+        : null;
+    const next = touchAngle ?? nextKeyAngle;
+    const prev =
+      typeof this.held.moveAngle === 'number' && Number.isFinite(this.held.moveAngle)
+        ? this.held.moveAngle
+        : null;
+    this.held.moveAngle = next;
+    if (next === null && prev === null) return false;
+    if (next === null || prev === null) return true;
+    return Math.abs(wrapAngleDelta(next - prev)) >= 1e-4;
+  }
+
+  /**
+   * Re-evaluate keyboard arcade-Iso `moveAngle` after a camera or preference change so switching
+   * into Chase / Cab / Forklift-Up (or toggling Arcade Iso OFF) mid-press drops `moveAngle` immediately.
+   */
+  syncSteerMode(nowMs: number): void {
+    if (!this.syncMoveAngle()) return;
+    if (this.isDriving()) this.sendNow(nowMs);
+  }
 
   /** Returns true when the key was consumed as a driving key. Repeats are swallowed but ignored. */
   keyDown(ev: KeyLike, nowMs: number): boolean {
@@ -249,8 +292,10 @@ export class InputController {
     if (ev.repeat) return true;
     this.heldKeyCodes.add(ev.code);
     this.keyHeld[dir] = true;
-    if (!this.held[dir]) {
-      this.held[dir] = true;
+    const dirChanged = !this.held[dir];
+    this.held[dir] = true;
+    const angleChanged = this.syncMoveAngle();
+    if (dirChanged || angleChanged) {
       if (this.isAutopilot()) {
         this.onManualTakeover?.();
       }
@@ -272,8 +317,10 @@ export class InputController {
     }
     this.keyHeld[dir] = stillHeldByKey;
     const next = Boolean(stillHeldByKey || this.touchHeld[dir]);
-    if (Boolean(this.held[dir]) !== next) {
-      this.held[dir] = next;
+    const dirChanged = Boolean(this.held[dir]) !== next;
+    this.held[dir] = next;
+    const angleChanged = this.syncMoveAngle();
+    if (dirChanged || angleChanged) {
       if (this.isDriving()) this.sendNow(nowMs);
     }
     return this.isDriving();
@@ -321,11 +368,15 @@ export class InputController {
       }
     }
     if ('moveAngle' in dirs) {
-      const nextAngle =
+      const nextTouchAngle =
         driving && typeof dirs.moveAngle === 'number' && Number.isFinite(dirs.moveAngle)
           ? dirs.moveAngle
           : null;
-      this.touchHeld.moveAngle = nextAngle;
+      this.touchHeld.moveAngle = nextTouchAngle;
+      const nextKeyAngle =
+        driving && this.isArcadeIsoSteer() ? arcadeIsoMoveAngle(this.keyHeld, 0) : null;
+      this.keyHeld.moveAngle = nextKeyAngle;
+      const nextAngle = nextTouchAngle ?? nextKeyAngle;
       this.held.moveAngle = nextAngle;
       if ((nextAngle === null) !== (this.lastSentMoveAngle === null)) {
         changed = true;

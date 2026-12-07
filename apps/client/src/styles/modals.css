@@ -3,7 +3,7 @@
  * scrim + modal sheets (contract pick, standings, run results), and Model Armor shield card.
  */
 @layer overlays {
-  /* ---- overlays & Intro Page ---- */
+  /* ---- overlays & Video-Game Title Screen ---- */
   .overlay {
     position: fixed;
     inset: 0;
@@ -15,6 +15,11 @@
     backdrop-filter: blur(4px);
     overscroll-behavior: contain;
     padding: 16px;
+  }
+  #help.overlay {
+    background: radial-gradient(circle at 50% 45%, rgba(15, 23, 42, 0.14), rgba(15, 23, 42, 0.42));
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
   }
   .help-card {
     width: min(820px, 95vw);
@@ -71,12 +76,19 @@
   .help-card.intro-modal .intro-step {
     padding: 13px 12px 12px;
   }
-  /* Main intro: pinned head/tabs/footer; only .intro-body scrolls. */
+  /* Main title screen: translucent frosted stage letting the live 3D warehouse breathe around and behind it. */
   .help-card.intro-main {
-    max-height: 95vh;
+    width: min(810px, 94vw);
+    max-height: 92vh;
     overflow: hidden;
-    gap: 7px;
-    padding: 12px 22px 12px;
+    gap: 10px;
+    padding: 16px 24px 16px;
+    background: rgba(255, 255, 255, 0.86);
+    backdrop-filter: blur(14px) saturate(1.15);
+    -webkit-backdrop-filter: blur(14px) saturate(1.15);
+    border: 1px solid rgba(255, 255, 255, 0.78);
+    box-shadow: 0 22px 54px -18px rgba(15, 23, 42, 0.36), 0 4px 16px -4px rgba(15, 23, 42, 0.14);
+    border-radius: 20px;
   }
   .intro-main > * { flex-shrink: 0; }
   .intro-main > .intro-body {
@@ -85,10 +97,206 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     margin: 0 -8px;
-    padding: 1px 8px;
+    padding: 2px 8px;
   }
-  .intro-main .intro-logo-banner { width: min(100% - 88px, 280px); }
-  .help-card.intro-main .intro-pane { gap: 6px; }
+  .intro-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .intro-main .intro-logo-banner { width: min(100% - 88px, 300px); }
+  .intro-hero-tagline {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+  .intro-launchpad {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .intro-rules-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* ---- Toy Controls Row (Pick Your Ride + View Pill + Sound Pill) ---- */
+  .intro-toy-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.78fr) minmax(0, 1fr);
+    gap: 10px;
+    align-items: stretch;
+  }
+  .intro-toy-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 11px;
+    border-radius: 13px;
+    background: rgba(248, 250, 252, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+  }
+  .intro-toy-label {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .intro-ride-strip {
+    display: grid;
+    grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.92fr) minmax(0, 1fr);
+    gap: 6px;
+  }
+  .chassis-chip.intro-ride-card {
+    appearance: none;
+    -webkit-appearance: none;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    border: 1.5px solid rgba(148, 163, 184, 0.35);
+    background: rgba(255, 255, 255, 0.9);
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
+  }
+  .chassis-chip.intro-ride-card:hover {
+    border-color: var(--teal);
+    background: #fff;
+    transform: translateY(-1px);
+  }
+  .chassis-chip.intro-ride-card.on {
+    border-color: var(--teal);
+    background: var(--teal-l);
+    box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.2);
+  }
+  .intro-ride-card__icon {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--soft);
+    font-size: 14px;
+    line-height: 1;
+    flex: none;
+  }
+  .chassis-chip.intro-ride-card.on .intro-ride-card__icon {
+    background: var(--teal);
+    color: #fff;
+  }
+  .intro-ride-card__text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.15;
+  }
+  .intro-ride-card .chassis-chip__name {
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .intro-ride-card .chassis-chip__meta {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .intro-ride-card.on .chassis-chip__meta {
+    color: var(--teal-d);
+  }
+  .intro-quick-toggles {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    margin-bottom: auto;
+  }
+  .intro-view-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 10px;
+    background: rgba(226, 232, 240, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+  }
+  .intro-view-pill__btn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink-2);
+  }
+  .intro-view-pill__btn.on {
+    background: #fff;
+    color: var(--blue-d);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  }
+  .intro-sound-btn {
+    flex: 1 1 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(255, 255, 255, 0.9);
+    border: 1.5px solid rgba(148, 163, 184, 0.4);
+    color: var(--ink-2);
+  }
+  .intro-sound-btn.on {
+    background: var(--green-l);
+    border-color: var(--green);
+    color: var(--green);
+    box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.14);
+  }
+  .intro-sound-btn.on:hover {
+    background: #dcfce7;
+    border-color: var(--green);
+    color: var(--green);
+  }
+  .intro-controls-link {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: rgba(255, 255, 255, 0.85);
+    border: 1px solid var(--line-2);
+    cursor: pointer;
+  }
+  .intro-controls-link:hover,
+  .intro-controls-link.on {
+    background: var(--blue-l);
+    border-color: var(--blue);
+    color: var(--blue-d);
+  }
+
+  .help-card.intro-main .intro-pane { gap: 8px; }
   .intro-main .intro-steps { gap: 8px; }
   .intro-main .intro-step { padding: 7px 9px 7px; border-radius: 11px; }
   .intro-main .intro-step__icon { font-size: 22px; }
@@ -98,8 +306,8 @@
   .intro-main .intro-chips { gap: 5px; }
   .intro-main .intro-chip { padding: 2px 9px; font-size: 12px; }
   .intro-main .intro-tagline { margin: 0; font-size: 13px; }
-  .intro-main .intro-footer { padding-top: 8px; }
-  .intro-main .intro-spinup { padding: 6px 11px; gap: 2px; font-size: 12.5px; }
+  .intro-main .intro-footer { padding-top: 10px; }
+  .intro-main .intro-spinup { padding: 6px 12px; gap: 2px; font-size: 12.5px; }
   .intro-options {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -557,23 +765,62 @@
   .lc-chip[data-tone='hybrid'] { color: var(--blue-d); }
   .lc-chip[data-tone='warn'] { color: #b91c1c; }
 
-  /* ---- Intro: cold-start spin-up ticker & footer ---- */
+  /* ---- Intro: live shard pill & cold-start spin-up ticker ---- */
+  .intro-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    background: rgba(240, 253, 244, 0.92);
+    border: 1px solid #86efac;
+    color: #166534;
+  }
+  .intro-live-pill__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #16a34a;
+    box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.22);
+    flex: none;
+  }
+  .intro-spinup[data-tone='waking'] .intro-live-pill {
+    display: none;
+  }
+  .intro-spinup[data-tone='ready'] {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    align-items: center;
+  }
+  .intro-spinup[data-tone='ready'] .intro-spinup__top,
+  .intro-spinup[data-tone='ready'] .intro-spinup__quip {
+    display: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    @keyframes live-shard-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(1.18); }
+    }
+    .intro-live-pill__dot {
+      animation: live-shard-pulse 2s ease-in-out infinite;
+    }
+  }
   .intro-spinup {
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    padding: 10px 13px;
-    border-radius: 10px;
+    gap: 4px;
+    padding: 8px 13px;
+    border-radius: 11px;
     border: 1px dashed #fbbf24;
-    background: #fffbeb;
+    background: rgba(255, 251, 235, 0.94);
     color: var(--ink);
+    max-width: 100%;
     transition: background-color 180ms ease, border-color 180ms ease;
-  }
-  .intro-spinup[data-tone='ready'] {
-    border-style: solid;
-    border-color: #86efac;
-    background: var(--good-bg);
   }
   .intro-spinup__top {
     display: flex;
@@ -656,7 +903,30 @@
     color: var(--blue-d);
   }
   .intro-callsign-input { width: 220px; padding: 6px 10px; font-size: 13px; background: #fff; }
-  .intro-start-btn { padding: 11px 26px; font-size: 16px; border-radius: 11px; }
+  .intro-start-btn {
+    padding: 11px 30px;
+    font-size: 16.5px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    border-radius: 12px;
+    background: linear-gradient(135deg, #0d9488 0%, #15803d 100%);
+    border: 1px solid #0f766e;
+    color: #fff;
+    box-shadow: 0 8px 20px -6px rgba(13, 148, 136, 0.55);
+    transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+  }
+  .intro-start-btn:hover,
+  .intro-start-btn:focus-visible {
+    background: linear-gradient(135deg, #0f766e 0%, #166534 100%);
+    border-color: #115e59;
+    color: #fff;
+    transform: translateY(-1px);
+    box-shadow: 0 10px 24px -6px rgba(13, 148, 136, 0.65);
+  }
+  .help-card.intro-modal .intro-start-btn {
+    padding: 11px 30px;
+    font-size: 16.5px;
+  }
   .intro-enter-btn { padding: 7px 14px; font-size: 13px; }
   .intro-open-btn { font-weight: 700; }
 

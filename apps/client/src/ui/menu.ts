@@ -14,7 +14,7 @@ import type { RenderLayers } from '../renderer.js';
 import { dailyGhostModeLabel } from '../render/ghost.js';
 import { browserStorage, hasUnseenChanges } from '../changelog.js';
 import type { UiCtx, UiModule } from './context.js';
-import type { CameraViewMode, FlyoutId } from './types.js';
+import type { CameraViewMode, FlyoutId, HudStyle } from './types.js';
 import { el, kbd, KeyedView, setText } from './dom.js';
 import { mountFleet } from './fleet.js';
 import { mountModePicker, type GameModeId } from './modePicker.js';
@@ -101,9 +101,15 @@ export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): 
             {
               label: 'HUD',
               key: 'V',
-              detail: store.ui.hudMinimal ? 'Minimal' : 'Full',
+              detail: store.ui.hudMinimal
+                ? 'Minimal'
+                : (typeof store.hudStyle === 'function' ? store.hudStyle() : (store.ui?.hudStyle ?? 'arcade')) === 'dispatch'
+                  ? 'Dispatch'
+                  : 'Arcade',
               attrs: { 'data-role': 'hud-minimal-toggle' },
-              title: floor ? 'Full / Minimal applies to the driving HUD' : 'Minimal hides the key hints and the contracts card',
+              title: floor
+                ? 'Arcade / Minimal / Dispatch applies to the driving HUD'
+                : 'Cycle driving HUD: Arcade (clean windshield) · Minimal · Dispatch (full telemetry)',
               onClick: () => actions.toggleMinimal(),
             },
             {
@@ -387,6 +393,65 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
     { class: 'seg-tabs', attrs: { role: 'group', 'aria-label': 'Camera view', 'data-role': 'settings-camera-view' } },
     [viewModeBtns.iso, viewModeBtns.chase, viewModeBtns.cab],
   );
+  const getArcadeIsoSteer = (): boolean =>
+    typeof ctx.store.isArcadeIsoSteerEnabled === 'function'
+      ? ctx.store.isArcadeIsoSteerEnabled()
+      : (ctx.store.ui?.arcadeIsoSteer ?? true);
+  const arcadeIsoBtn = el('button', {
+    class: `btn${getArcadeIsoSteer() ? ' active' : ''}`,
+    text: `Arcade Iso Steering: ${getArcadeIsoSteer() ? 'ON' : 'OFF'}`,
+    title: 'In Fixed-Floor Iso, WASD / arrows steer directly toward the screen direction you press. Chase, Cab, and Forklift Up always use classic car steering.',
+    attrs: {
+      type: 'button',
+      'data-act': 'toggle-arcade-iso-steer',
+      'data-role': 'settings-arcade-iso-steer-toggle',
+      'aria-pressed': getArcadeIsoSteer() ? 'true' : 'false',
+    },
+    onClick: () => {
+      const next = !getArcadeIsoSteer();
+      ctx.store.setArcadeIsoSteer?.(next);
+    },
+  });
+  const getHudStyle = (): HudStyle =>
+    typeof ctx.store.hudStyle === 'function' ? ctx.store.hudStyle() : (ctx.store.ui?.hudStyle ?? 'arcade');
+  const setHudStyle = (style: HudStyle): void => {
+    if (ctx.store.ui.hudMinimal) {
+      if (typeof ctx.store.setHudMinimal === 'function') ctx.store.setHudMinimal(false);
+      else ctx.store.ui.hudMinimal = false;
+    }
+    ctx.store.setHudStyle?.(style);
+  };
+  const hudStyleBtns: Record<HudStyle, HTMLButtonElement> = {
+    arcade: el('button', {
+      class: `seg-btn${getHudStyle() === 'arcade' ? ' on' : ''}`,
+      text: 'Arcade',
+      title: 'Uncluttered Arcade HUD: sleek top capsule + 1-line objective + bottom-left order chip',
+      attrs: {
+        type: 'button',
+        'data-hud-style': 'arcade',
+        'data-role': 'settings-hud-arcade',
+        'aria-pressed': String(getHudStyle() === 'arcade'),
+      },
+      onClick: () => setHudStyle('arcade'),
+    }) as HTMLButtonElement,
+    dispatch: el('button', {
+      class: `seg-btn${getHudStyle() === 'dispatch' ? ' on' : ''}`,
+      text: 'Dispatch',
+      title: 'Full Dispatch HUD: expanded order options, Co-Pilot reasoning, and live Gemini rival telemetry',
+      attrs: {
+        type: 'button',
+        'data-hud-style': 'dispatch',
+        'data-role': 'settings-hud-dispatch',
+        'aria-pressed': String(getHudStyle() === 'dispatch'),
+      },
+      onClick: () => setHudStyle('dispatch'),
+    }) as HTMLButtonElement,
+  };
+  const hudStyleRow = el(
+    'div',
+    { class: 'seg-tabs', attrs: { role: 'group', 'aria-label': 'HUD style', 'data-role': 'settings-hud-style' } },
+    [hudStyleBtns.arcade, hudStyleBtns.dispatch],
+  );
   const rackLiftBtn = el('button', {
     class: 'btn',
     text: `Rack Lift Minigame: ${ctx.store.isRackLiftEnabled() ? 'ON' : 'OFF'}`,
@@ -528,7 +593,13 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       class: 'hint',
       text: 'Switch between Iso, 3rd-person Chase (K), and first-person Cab (P) while driving. Fixed Floor / Forklift Up (R) rotates Iso.',
     }),
-    el('div', { class: 'sub', text: 'Visuals & Sound' }),
+    el('div', { class: 'row' }, [arcadeIsoBtn]),
+    el('div', {
+      class: 'hint',
+      text: 'In Fixed-Floor Iso, WASD / arrows steer toward the screen direction you press. Chase, Cab, and Forklift Up always use classic car steering.',
+    }),
+    el('div', { class: 'sub', text: 'HUD & Visuals' }),
+    el('div', { class: 'row' }, [el('span', { class: 'muted', text: 'HUD Style' }), hudStyleRow]),
     el('div', { class: 'row' }, [shiftLightingBtn, visualFxBtn]),
     el('div', { class: 'row' }, [postFxBtn, soundBtn]),
     el('label', { class: 'row' }, [el('span', { class: 'muted', text: 'Volume' }), volInput, volValue]),
@@ -570,6 +641,8 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       if (id === 'settings') {
         const headingUp = getCamMode() === 'headingUp';
         const viewMode = getViewMode();
+        const arcadeIsoOn = getArcadeIsoSteer();
+        const hudStyle = getHudStyle();
         const on = store.isRackLiftEnabled();
         // Site doesn't grade lifts (server kill switch) → the minigame is ungraded practice here.
         const graded = store.isRackLiftGraded();
@@ -583,6 +656,8 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
         const settingsKey = JSON.stringify([
           headingUp,
           viewMode,
+          arcadeIsoOn,
+          hudStyle,
           on,
           graded,
           dc,
@@ -598,6 +673,14 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
           setText(driveCamBtn, `Drive Camera: ${headingUp ? 'Forklift Up (Rotate Floor)' : 'Fixed Floor'}`);
           driveCamBtn.setAttribute('aria-pressed', headingUp ? 'true' : 'false');
           driveCamBtn.classList.toggle('active', headingUp);
+          setText(arcadeIsoBtn, `Arcade Iso Steering: ${arcadeIsoOn ? 'ON' : 'OFF'}`);
+          arcadeIsoBtn.setAttribute('aria-pressed', arcadeIsoOn ? 'true' : 'false');
+          arcadeIsoBtn.classList.toggle('active', arcadeIsoOn);
+          for (const hs of ['arcade', 'dispatch'] as const) {
+            const active = hudStyle === hs;
+            hudStyleBtns[hs].classList.toggle('on', active);
+            hudStyleBtns[hs].setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
           for (const m of ['iso', 'chase', 'cab'] as const) {
             const active = viewMode === m;
             viewModeBtns[m].classList.toggle('on', active);

@@ -6,9 +6,11 @@
  */
 import { FORKLIFT_CLASSES, type ForkliftClass } from '@warehouse/protocol';
 import type { DriveCameraMode } from '../render/iso.js';
-import type { CameraViewMode, GfxOverride } from '../ui/types.js';
+import type { CameraViewMode, GfxOverride, HudStyle } from '../ui/types.js';
 
 export const HUD_MINIMAL_KEY = 'warehouse.hud.minimal';
+export const HUD_STYLE_KEY = 'warehouse.hud.style';
+export const ARCADE_ISO_STEER_KEY = 'warehouse.input.arcadeIso';
 export const RACK_LIFT_KEY = 'warehouse.feature.rackLift';
 export const DRIVE_CAMERA_KEY = 'warehouse.camera.driveMode';
 export const CAB_VIEW_KEY = 'warehouse.camera.cabView';
@@ -97,6 +99,52 @@ export function saveHudMinimal(on: boolean): void {
     if (typeof localStorage !== 'undefined') localStorage.setItem(HUD_MINIMAL_KEY, on ? '1' : '0');
   } catch {
     /* storage unavailable: the choice lasts for this tab only */
+  }
+}
+
+/** Drive HUD style preference (`'arcade'` default, or `'dispatch'`). */
+export function readHudStyle(storage?: Pick<Storage, 'getItem'> | null): HudStyle {
+  try {
+    const s = storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
+    const v = s?.getItem(HUD_STYLE_KEY);
+    if (v === 'dispatch') return 'dispatch';
+    if (v === 'arcade') return 'arcade';
+  } catch {
+    /* storage unavailable */
+  }
+  return 'arcade';
+}
+
+export function saveHudStyle(style: HudStyle): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(HUD_STYLE_KEY, style === 'dispatch' ? 'dispatch' : 'arcade');
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Arcade directional WASD/arrow steering in Fixed-Floor Iso (default true). */
+export function readArcadeIsoSteerPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
+  try {
+    const s = storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
+    const v = s?.getItem(ARCADE_ISO_STEER_KEY);
+    if (v === '0' || v === 'false') return false;
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* storage unavailable */
+  }
+  return true;
+}
+
+export function saveArcadeIsoSteerPref(on: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ARCADE_ISO_STEER_KEY, on ? '1' : '0');
+    }
+  } catch {
+    /* storage unavailable */
   }
 }
 

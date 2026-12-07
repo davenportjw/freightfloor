@@ -4,10 +4,11 @@
  * combo multiplier with 4 pips · position P n/total with ▲/▼ vs the start of the run.
  * Every number is read from the driven vehicle / live leaderboard; nothing is invented.
  */
-import type { ActiveCrisis, FloorCrisisKind } from '@warehouse/protocol';
+import type { ActiveCrisis, CoopWaveState, FloorCrisisKind } from '@warehouse/protocol';
 import { computeDriverPpm, leaderboard, type Vehicle, type World } from '@warehouse/sim';
 import { comboMeter, formatBlitzRemaining } from './commandBar.js';
 import type { UiCtx, UiModule } from './context.js';
+import { filterCoopWaveForPlayer, formatWaveClock } from './coopHud.js';
 import { el, KeyedView } from './dom.js';
 import { DASH } from './format.js';
 import { showComboMeter } from './runOne.js';
@@ -65,6 +66,16 @@ export function formatCrisisPill(crisis: ActiveCrisis | null | undefined, nowT: 
   }
 }
 
+export interface CoopCapsulePillView {
+  wave: number;
+  delivered: number;
+  quota: number;
+  clock: string;
+  pct: number;
+  urgent: boolean;
+  text: string;
+}
+
 export interface RunCapsuleView {
   mode: 'blitz' | 'freerange' | 'daily' | 'coop' | 'heat' | 'commander';
   /** Big text of the first segment: "04:12" (Blitz) or "3.4" (PPM). */
@@ -80,10 +91,14 @@ export interface RunCapsuleView {
   buzzerGrace: boolean;
   /** Active Act 2 mid-shift floor crisis pill (null when none is live). */
   crisis: CrisisPillView | null;
+  /** Active Co-Op wave progress merged inline when driving in Arcade HUD. */
+  coopPill: CoopCapsulePillView | null;
   pts: string;
   streak: number;
   /** Progressive disclosure: combo pips appear after the first delivery of the run. */
   showCombo: boolean;
+  /** True when live combo multiplier is >= 1.2x (triggers arcade popping combo badge). */
+  comboHot: boolean;
   combo: ReturnType<typeof comboMeter>;
   comboText: string;
   pos: string;
@@ -92,11 +107,35 @@ export interface RunCapsuleView {
   delta: number | null;
 }
 
+export function formatCoopCapsulePill(
+  wave: CoopWaveState | null | undefined,
+  nowT: number,
+): CoopCapsulePillView | null {
+  if (!wave || !wave.active || wave.intermissionEndsAt !== null) return null;
+  const safeNow = Number.isFinite(nowT) ? nowT : 0;
+  const rem = Math.max(0, wave.waveEndsAt - safeNow);
+  const secs = Math.max(0, Math.ceil(rem));
+  const quota = Math.max(1, wave.quota);
+  const delivered = Math.max(0, wave.delivered);
+  const pct = Math.min(100, Math.round((delivered / quota) * 100));
+  const clock = formatWaveClock(rem);
+  return {
+    wave: wave.wave,
+    delivered,
+    quota: Math.max(0, wave.quota),
+    clock,
+    pct,
+    urgent: secs <= 15,
+    text: `W${wave.wave} · ${delivered}/${Math.max(0, wave.quota)} · ${clock}`,
+  };
+}
+
 export function runCapsuleView(
   me: Vehicle,
-  w: Pick<World, 't'> & { activeCrisis?: ActiveCrisis | null },
+  w: Pick<World, 't'> & { activeCrisis?: ActiveCrisis | null; coopWave?: CoopWaveState | null },
   rows: ReadonlyArray<{ id: string }>,
   startRank: number | null,
+  activeCoopWave?: CoopWaveState | null,
 ): RunCapsuleView {
   const mode: RunCapsuleView['mode'] =
     me.runMode === 'freerange'
@@ -165,9 +204,11 @@ export function runCapsuleView(
     lastTruck,
     buzzerGrace,
     crisis: formatCrisisPill(w.activeCrisis, w.t),
+    coopPill: formatCoopCapsulePill(activeCoopWave ?? w.coopWave, w.t),
     pts: String(Math.round(me.runPts ?? me.sPts ?? 0)),
     streak,
     showCombo: showComboMeter(me),
+    comboHot: Number.isFinite(me.combo) && (me.combo ?? 1) >= 1.2,
     combo,
     comboText: combo.label.replace(/^COMBO\s*/, ''),
     pos: rank ? `P${rank}` : DASH,
@@ -189,13 +230,29 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
       }
       const rows = leaderboard(store.world);
       const start = store.ui.runStartRank?.vid === me.id ? store.ui.runStartRank.rank : null;
-      const v = runCapsuleView(me, store.world, rows, start);
+      const inHeatRoom = Boolean(
+        store.heatRoom &&
+          (store.heatRoom.phase === 'lobby' ||
+            store.heatRoom.phase === 'countdown' ||
+            store.heatRoom.phase === 'live'),
+      );
+      const commanderActive = Boolean(store.commanderSquad?.active && !store.commanderSquad.finished);
+      const visibleWave = filterCoopWaveForPlayer(store.coopWave ?? store.world.coopWave, store.world.t, {
+        runMode: me.runMode ?? store.ui.runMode,
+        inHeatRoom,
+        commanderActive,
+      });
+      const arcadeHud =
+        typeof store.hudStyle === 'function'
+          ? store.hudStyle() === 'arcade'
+          : (store.ui?.hudStyle ?? 'arcade') === 'arcade';
+      const v = runCapsuleView(me, store.world, rows, start, arcadeHud ? visibleWave : null);
       // Run 1 (drive-first onboarding) keeps the timed mode it started in (Blitz, or the Daily
       // Shift when picked on the intro): the mode toggle is locked until Run 2.
       // Dedicated modes (Co-Op Waves, Blitz Heat, Shift Commander) also lock the quick toggle.
       const modeLocked =
         Boolean(store.driveFirst) || v.mode === 'coop' || v.mode === 'heat' || v.mode === 'commander';
-      view.render(JSON.stringify([v, modeLocked]), () => {
+      view.render(JSON.stringify([v, modeLocked, arcadeHud]), () => {
         const modeSeg = el(
           'button',
           {
@@ -231,6 +288,23 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
               [el('span', { class: 'crisis-pill__text num', text: v.crisis.text })],
             )
           : null;
+        const coopSeg =
+          arcadeHud && v.coopPill
+            ? el(
+                'div',
+                {
+                  class: `seg seg-coop${v.coopPill.urgent ? ' urgent' : ''}`,
+                  title: `Co-Op Wave ${v.coopPill.wave}: ${v.coopPill.delivered}/${v.coopPill.quota} pallets delivered (${v.coopPill.clock} left)`,
+                  attrs: { 'data-role': 'coop-capsule-pill' },
+                },
+                [
+                  el('span', { class: 'coop-capsule__text num', text: v.coopPill.text }),
+                  el('span', { class: 'coop-capsule__bar' }, [
+                    el('i', { style: { width: `${v.coopPill.pct}%` } }),
+                  ]),
+                ],
+              )
+            : null;
         return [
           modeSeg,
           el('div', { class: 'seg' }, [
@@ -252,12 +326,15 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
             : el(
                 'div',
                 {
-                  class: `seg${v.combo.max ? ' max' : ''}`,
-                  attrs: { 'data-role': 'combo-meter' },
+                  class: `seg seg-combo${v.comboHot ? ' combo-hot' : ''}${v.combo.max ? ' max' : ''}`,
+                  attrs: {
+                    'data-role': 'combo-meter',
+                    ...(v.comboHot ? { 'data-combo-hot': 'true' } : {}),
+                  },
                   title: 'Fare combo: SPEEDY/NORMAL trips climb ×1.0 → ×1.2 → ×1.5 → ×2.0; slow trips, crashes, drops and skids reset it.',
                 },
                 [
-                  el('span', { class: 'big num', text: v.comboText }),
+                  el('span', { class: 'big num combo-badge', text: v.comboText }),
                   el(
                     'span',
                     { class: 'pips', attrs: { 'aria-label': `combo ${v.comboText}` } },
@@ -274,6 +351,7 @@ export function mountRunCapsule(root: HTMLElement, ctx: UiCtx): UiModule {
             ]),
             el('span', { class: 'sub', text: v.posSub }),
           ]),
+          coopSeg,
           crisisSeg,
         ];
       });
