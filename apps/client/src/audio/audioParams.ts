@@ -75,7 +75,17 @@ export type CueKind =
   | 'rack_clean'
   | 'rack_scrape'
   | 'pick'
-  | 'drop';
+  | 'drop'
+  | 'near_miss_boost'
+  | 'scrape'
+  | 'crisis_start'
+  | 'buzzer_beater'
+  | 'horn_beep'
+  | 'horn_airhorn'
+  | 'horn_cleanroom_chime'
+  | 'horn_synth_fanfare';
+
+export type HornId = 'beep' | 'airhorn' | 'cleanroom_chime' | 'synth_fanfare';
 
 export interface SynthCue {
   kind: CueKind;
@@ -253,6 +263,87 @@ export function pickDropCue(kind: 'pick' | 'drop'): SynthCue {
   };
 }
 
+/**
+ * Synthesizes 4 distinct zero-asset procedural forklift horns (`beep`, `airhorn`,
+ * `cleanroom_chime`, `synth_fanfare`), gracefully falling back to `'beep'` for unknown ids.
+ */
+export function hornCue(hornId: string): SynthCue {
+  switch (hornId) {
+    case 'airhorn':
+      return {
+        kind: 'horn_airhorn',
+        tones: [
+          { delaySec: 0, durationSec: 0.34, freqHz: 277.18, endFreqHz: 272, wave: 'sawtooth', gain: 0.16, attackSec: 0.014, filterHz: 1650 },
+          { delaySec: 0, durationSec: 0.34, freqHz: 349.23, endFreqHz: 344, wave: 'sawtooth', gain: 0.14, attackSec: 0.014, filterHz: 1650 },
+          { delaySec: 0.006, durationSec: 0.33, freqHz: 415.3, endFreqHz: 410, wave: 'sawtooth', gain: 0.12, attackSec: 0.016, filterHz: 1750 },
+          { delaySec: 0, durationSec: 0.34, freqHz: 279.6, wave: 'triangle', gain: 0.09, attackSec: 0.014, filterHz: 1200 },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.28,
+          filterHz: 2200,
+          filterType: 'bandpass',
+          q: 2.0,
+          gain: 0.075,
+        },
+      };
+
+    case 'cleanroom_chime':
+      return {
+        kind: 'horn_cleanroom_chime',
+        tones: [
+          { delaySec: 0, durationSec: 0.28, freqHz: 1046.5, wave: 'sine', gain: 0.2, attackSec: 0.006 },
+          { delaySec: 0, durationSec: 0.24, freqHz: 2093.0, wave: 'sine', gain: 0.07, attackSec: 0.005 },
+          { delaySec: 0.09, durationSec: 0.36, freqHz: 1567.98, wave: 'triangle', gain: 0.19, attackSec: 0.006, filterHz: 4200 },
+          { delaySec: 0.09, durationSec: 0.32, freqHz: 3135.96, wave: 'sine', gain: 0.05, attackSec: 0.006 },
+        ],
+      };
+
+    case 'synth_fanfare':
+      return {
+        kind: 'horn_synth_fanfare',
+        tones: [
+          { delaySec: 0, durationSec: 0.11, freqHz: 523.25, wave: 'sawtooth', gain: 0.13, attackSec: 0.006, filterHz: 3200 },
+          { delaySec: 0.075, durationSec: 0.11, freqHz: 659.25, wave: 'sawtooth', gain: 0.14, attackSec: 0.006, filterHz: 3400 },
+          { delaySec: 0.15, durationSec: 0.12, freqHz: 783.99, wave: 'sawtooth', gain: 0.15, attackSec: 0.006, filterHz: 3600 },
+          { delaySec: 0.225, durationSec: 0.32, freqHz: 1046.5, wave: 'triangle', gain: 0.2, attackSec: 0.008, filterHz: 3800 },
+          { delaySec: 0.225, durationSec: 0.3, freqHz: 523.25, wave: 'sine', gain: 0.12, attackSec: 0.008 },
+        ],
+      };
+
+    case 'beep':
+    default:
+      return {
+        kind: 'horn_beep',
+        tones: [
+          { delaySec: 0, durationSec: 0.085, freqHz: 920, wave: 'square', gain: 0.11, attackSec: 0.004, filterHz: 2600 },
+          { delaySec: 0, durationSec: 0.085, freqHz: 924, wave: 'triangle', gain: 0.13, attackSec: 0.004, filterHz: 2600 },
+          { delaySec: 0.115, durationSec: 0.09, freqHz: 960, wave: 'square', gain: 0.11, attackSec: 0.004, filterHz: 2600 },
+          { delaySec: 0.115, durationSec: 0.09, freqHz: 964, wave: 'triangle', gain: 0.13, attackSec: 0.004, filterHz: 2600 },
+        ],
+      };
+  }
+}
+
+function scaleCue(cue: SynthCue, scale: number): SynthCue {
+  if (scale >= 0.999) return cue;
+  return {
+    kind: cue.kind,
+    tones: cue.tones.map((t) => ({
+      ...t,
+      gain: Math.round(t.gain * scale * 1000) / 1000,
+    })),
+    ...(cue.noise
+      ? {
+          noise: {
+            ...cue.noise,
+            gain: Math.round(cue.noise.gain * scale * 1000) / 1000,
+          },
+        }
+      : {}),
+  };
+}
+
 function isRackLiftGrade(value: unknown): value is RackLiftGrade {
   return value === 'perfect' || value === 'clean' || value === 'scrape';
 }
@@ -266,9 +357,36 @@ export function eventCue(ev: SimEvent | RackLiftGrade, myVid: string | null): Sy
   if (typeof ev === 'string') {
     return isRackLiftGrade(ev) ? rackLiftCue(ev) : null;
   }
-  if (!myVid) return null;
 
   const vid = typeof ev.vid === 'string' ? ev.vid : null;
+
+  // Floor-wide crisis start klaxon (audible across the shift floor regardless of vid).
+  if (ev.type === 'crisis_start') {
+    return {
+      kind: 'crisis_start',
+      tones: [
+        { delaySec: 0, durationSec: 0.16, freqHz: 440, wave: 'triangle', gain: 0.18, attackSec: 0.008, filterHz: 1900 },
+        { delaySec: 0, durationSec: 0.16, freqHz: 442, wave: 'sawtooth', gain: 0.07, attackSec: 0.008, filterHz: 1400 },
+        { delaySec: 0.18, durationSec: 0.18, freqHz: 587.33, wave: 'triangle', gain: 0.19, attackSec: 0.008, filterHz: 2100 },
+        { delaySec: 0.38, durationSec: 0.16, freqHz: 440, wave: 'triangle', gain: 0.17, attackSec: 0.008, filterHz: 1900 },
+        { delaySec: 0.56, durationSec: 0.22, freqHz: 587.33, wave: 'triangle', gain: 0.2, attackSec: 0.008, filterHz: 2100 },
+      ],
+    };
+  }
+
+  // Horn honk event (routes to hornCue; slightly softer when triggered by another driver).
+  if (ev.type === 'honk') {
+    const hornId =
+      typeof ev.horn === 'string'
+        ? ev.horn
+        : typeof ev.hornId === 'string'
+          ? ev.hornId
+          : 'beep';
+    const isForeign = Boolean(vid && myVid && vid !== myVid);
+    return scaleCue(hornCue(hornId), isForeign ? 0.65 : 1);
+  }
+
+  if (!myVid) return null;
 
   if (ev.type === 'incident') {
     const isAtFault = vid === myVid;
@@ -413,6 +531,54 @@ export function eventCue(ev: SimEvent | RackLiftGrade, myVid: string | null): Sy
     case 'rack_lift': {
       return isRackLiftGrade(ev.grade) ? rackLiftCue(ev.grade) : null;
     }
+
+    case 'near_miss_boost':
+      return {
+        kind: 'near_miss_boost',
+        tones: [
+          { delaySec: 0, durationSec: 0.14, freqHz: 523.25, endFreqHz: 1046.5, wave: 'triangle', gain: 0.17, attackSec: 0.005, filterHz: 3400 },
+          { delaySec: 0.065, durationSec: 0.2, freqHz: 1318.51, wave: 'sine', gain: 0.19, attackSec: 0.005 },
+          { delaySec: 0.09, durationSec: 0.22, freqHz: 1567.98, wave: 'sine', gain: 0.12, attackSec: 0.005 },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.15,
+          filterHz: 1950,
+          filterType: 'bandpass',
+          q: 2.0,
+          gain: 0.11,
+        },
+      };
+
+    case 'scrape':
+      return {
+        kind: 'scrape',
+        tones: [
+          { delaySec: 0, durationSec: 0.13, freqHz: 285, endFreqHz: 140, wave: 'sawtooth', gain: 0.13, attackSec: 0.003, filterHz: 1100 },
+          { delaySec: 0.025, durationSec: 0.11, freqHz: 215, endFreqHz: 120, wave: 'triangle', gain: 0.12, attackSec: 0.003, filterHz: 850 },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.115,
+          filterHz: 2250,
+          filterType: 'bandpass',
+          q: 3.2,
+          gain: 0.14,
+        },
+      };
+
+    case 'buzzer_beater':
+      return {
+        kind: 'buzzer_beater',
+        tones: [
+          { delaySec: 0, durationSec: 0.16, freqHz: 523.25, wave: 'triangle', gain: 0.18, filterHz: 3000 },
+          { delaySec: 0.055, durationSec: 0.18, freqHz: 659.25, wave: 'triangle', gain: 0.19, filterHz: 3200 },
+          { delaySec: 0.11, durationSec: 0.2, freqHz: 783.99, wave: 'triangle', gain: 0.2, filterHz: 3400 },
+          { delaySec: 0.165, durationSec: 0.36, freqHz: 1046.5, wave: 'sine', gain: 0.24 },
+          { delaySec: 0.165, durationSec: 0.34, freqHz: 1174.66, wave: 'sine', gain: 0.13 },
+          { delaySec: 0.165, durationSec: 0.34, freqHz: 523.25, wave: 'sine', gain: 0.12 },
+        ],
+      };
 
     default:
       return null;

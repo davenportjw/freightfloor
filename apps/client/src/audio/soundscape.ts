@@ -11,6 +11,7 @@
 import type { RackLiftGrade, SimEvent } from '@warehouse/sim';
 import {
   eventCue,
+  hornCue,
   hydraulicParams,
   motorParams,
   pickDropCue,
@@ -180,6 +181,10 @@ export class Soundscape {
 
   playPickDrop(kind: 'pick' | 'drop'): void {
     this.playCue(pickDropCue(kind));
+  }
+
+  playHorn(hornId = 'beep'): void {
+    this.playCue(hornCue(hornId));
   }
 
   destroy(): void {

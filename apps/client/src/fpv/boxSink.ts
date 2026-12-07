@@ -27,6 +27,7 @@ export function roleToMaterial(role?: PartRole): MaterialFinish {
     case 'brake':
     case 'sensor':
       return 'emissive';
+    case 'operator':
     default:
       return 'satin';
   }

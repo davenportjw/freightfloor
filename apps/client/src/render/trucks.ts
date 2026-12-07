@@ -11,6 +11,7 @@
  * Geometry follows the style guide: ribbed aluminium roof, side marker lamps, tandem axles,
  * rear roll-up doors, rubber dock bumpers and yellow wheel chocks while docked.
  */
+import type { BayWindow } from '@warehouse/sim';
 import { isoDepth } from './iso.js';
 import { ISO_PX_PER_M, TILE_M } from './liftGeometry.js';
 import { WHEEL_ISO_STRETCH } from './vehicles.js';
@@ -345,6 +346,162 @@ export function dockParts(dockX: number, cy: number, dir: 1 | -1 = 1): RigBox[] 
     { x: x(-0.14, 0.12), y: cy + W / 2 + 0.02, w: 0.12, d: 0.14, z0: 4, h: 6, hex: '#111827' },
     { x: x(-0.2, 0.18), y: cy - W / 2 + 0.06, w: 0.18, d: W - 0.12, z0: 0, h: 1.2, hex: '#64748B' },
   ];
+}
+
+/** Emissive green/red dock-lock status lamp hex colours. */
+export const DOCK_LAMP_OPEN = '#22C55E';
+export const DOCK_LAMP_LOCKED = '#EF4444';
+
+export interface DockDoorState {
+  /** Normalized door openness (`0` = fully rolled shut, `1` = fully raised/open). */
+  openness: number;
+  /** True when the bay is locked/closed for loading. */
+  locked: boolean;
+  /** Emissive dock-lock lamp colour (`#22C55E` green when open, `#EF4444` red when shut). */
+  lampHex: string;
+}
+
+export interface DockDoorEvalOpts {
+  t: number;
+  departUntil?: number;
+  bayWindow?: BayWindow | null;
+  isWestDock?: boolean;
+  waitingPallets?: number;
+  swapMin?: number;
+}
+
+export interface DockDoorBox extends RigBox {
+  /** Optional PBR material bucket hint (`metal` frame, `satin` slats, `emissive` dock-lock lamp). */
+  material?: 'satin' | 'metal' | 'emissive';
+}
+
+/**
+ * Pure timed bay-window predicate (supports one-shot `openAt`/`closesAt` windows and periodic
+ * `{ period, open, offset }` cycles matching Floor Trials windows).
+ */
+export function isBayWindowOpen(win: BayWindow | null | undefined, t: number): boolean {
+  if (!win || !Number.isFinite(t)) return true;
+  if (typeof win.openAt === 'number' && Number.isFinite(win.openAt) && t < win.openAt) return false;
+  if (typeof win.closesAt === 'number' && Number.isFinite(win.closesAt) && t >= win.closesAt) return false;
+  if (
+    typeof win.period === 'number' &&
+    Number.isFinite(win.period) &&
+    win.period > 0 &&
+    typeof win.open === 'number' &&
+    Number.isFinite(win.open)
+  ) {
+    const offset = typeof win.offset === 'number' && Number.isFinite(win.offset) ? win.offset : 0;
+    const phase = (((t - offset) % win.period) + win.period) % win.period;
+    if (phase >= win.open) return false;
+  }
+  return true;
+}
+
+/**
+ * Evaluate animated roll-up bay door openness and green/red dock-lock lamp state for an east
+ * shipping bay or west receiving dock.
+ */
+export function evalDockDoorState(opts: DockDoorEvalOpts): DockDoorState {
+  if (!isBayWindowOpen(opts.bayWindow, opts.t)) {
+    return { openness: 0, locked: true, lampHex: DOCK_LAMP_LOCKED };
+  }
+  if (opts.isWestDock) {
+    const open = (opts.waitingPallets ?? 0) > 0;
+    return {
+      openness: open ? 1 : 0,
+      locked: !open,
+      lampHex: open ? DOCK_LAMP_OPEN : DOCK_LAMP_LOCKED,
+    };
+  }
+  const swapMin = opts.swapMin ?? DOCK_SWAP_MIN;
+  if (
+    typeof opts.departUntil === 'number' &&
+    Number.isFinite(opts.departUntil) &&
+    Number.isFinite(opts.t) &&
+    opts.t < opts.departUntil &&
+    swapMin > 0
+  ) {
+    const u = clamp01(1 - (opts.departUntil - opts.t) / swapMin);
+    let openness = 0;
+    if (u < 0.16) openness = 1 - easeOut(u / 0.16);
+    else if (u > 0.86) openness = easeOut((u - 0.86) / 0.14);
+    const locked = openness < 0.75;
+    return {
+      openness,
+      locked,
+      lampHex: locked ? DOCK_LAMP_LOCKED : DOCK_LAMP_OPEN,
+    };
+  }
+  return { openness: 1, locked: false, lampHex: DOCK_LAMP_OPEN };
+}
+
+/**
+ * Procedural striped industrial roll-up bay door frame, animated slatted curtain with hazard
+ * bottom kick-stripe, and green/red emissive dock-lock lamp.
+ */
+export function dockDoorParts(
+  dockX: number,
+  cy: number,
+  dir: 1 | -1,
+  state: DockDoorState,
+): DockDoorBox[] {
+  const W = TRAILER_WID;
+  const y0 = cy - W / 2;
+  const y1 = cy + W / 2;
+  const x = (u: number, len: number) => spanX(dockX, dir, u, len);
+  const out: DockDoorBox[] = [];
+
+  // Steel door guide jambs & overhead roll drum housing.
+  out.push(
+    { x: x(-0.20, 0.08), y: y0 - 0.08, w: 0.08, d: 0.08, z0: 0, h: 26.5, hex: '#334155', material: 'metal' },
+    { x: x(-0.20, 0.08), y: y1, w: 0.08, d: 0.08, z0: 0, h: 26.5, hex: '#334155', material: 'metal' },
+    { x: x(-0.22, 0.12), y: y0 - 0.1, w: 0.12, d: W + 0.2, z0: 25.5, h: 2.6, hex: '#1E293B', material: 'metal' },
+  );
+
+  // Striped industrial roll-up curtain (rolls down from 25.5 to 0 as openness drops 1 -> 0).
+  const open = clamp01(state.openness);
+  const doorTop = 25.5;
+  const doorBottom = open * 22.8;
+  const curtainW = W - 0.04;
+  const kickH = Math.min(2.2, Math.max(0.8, doorTop - doorBottom));
+  const stripeCount = 5;
+  const stripeD = curtainW / stripeCount;
+  for (let i = 0; i < stripeCount; i++) {
+    out.push({
+      x: x(-0.19, 0.055),
+      y: y0 + 0.02 + i * stripeD,
+      w: 0.055,
+      d: stripeD,
+      z0: doorBottom,
+      h: kickH,
+      hex: i % 2 === 0 ? '#FACC15' : '#1E293B',
+      material: 'satin',
+    });
+  }
+
+  let slatIdx = 0;
+  for (let z = doorBottom + kickH; z < doorTop - 0.05; z += 2.6, slatIdx++) {
+    const h = Math.min(2.45, doorTop - z);
+    if (h <= 0.1) break;
+    out.push({
+      x: x(-0.185, 0.045),
+      y: y0 + 0.02,
+      w: 0.045,
+      d: curtainW,
+      z0: z,
+      h,
+      hex: slatIdx % 2 === 0 ? '#CBD5E1' : '#94A3B8',
+      material: 'satin',
+    });
+  }
+
+  // Dock-lock signal lamp housing + green/red emissive lens mounted beside the jamb.
+  out.push(
+    { x: x(-0.24, 0.08), y: y1 + 0.08, w: 0.08, d: 0.16, z0: 17.4, h: 3.6, hex: '#0F172A', material: 'metal' },
+    { x: x(-0.26, 0.05), y: y1 + 0.1, w: 0.05, d: 0.12, z0: 18.0, h: 2.4, hex: state.lampHex, material: 'emissive' },
+  );
+
+  return out;
 }
 
 export interface DrawRigState {

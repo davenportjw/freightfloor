@@ -382,6 +382,20 @@ function shadeHex(hex: string, f: number): string {
   return `#${((ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).padStart(6, '0')}`;
 }
 
+/** Linear blend of two `#RRGGBB` colours, returning `#RRGGBB`. */
+function mixHex(a: string, b: string, t: number): string {
+  const k = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+  const na = parseInt(a.slice(1, 7), 16);
+  const nb = parseInt(b.slice(1, 7), 16);
+  let out = 0;
+  for (const sh of [16, 8, 0]) {
+    const ca = (na >> sh) & 255;
+    const cb = (nb >> sh) & 255;
+    out |= Math.round(ca + (cb - ca) * k) << sh;
+  }
+  return `#${out.toString(16).padStart(6, '0')}`;
+}
+
 /**
  * Soft ground shadow under a floor-standing prop (iso only: duck-typed so the Cab View's
  * `PrimRecorder` and test painters skip it; the Cab View has its own instanced blob shadows).
@@ -472,14 +486,19 @@ export interface CargoPrim {
   z0: number;
   h: number;
   hex: string;
+  /** Optional opacity (`0..1`) for translucent trait panels (e.g. fragile ice-glass). */
+  alpha?: number;
 }
+
+export type CargoItemOrder = Pick<Order, 'id' | 'p0' | 'isTransfer'> &
+  Partial<Pick<Order, 'trait' | 'freshness'>>;
 
 /**
  * The single cargo model per regional style, in painter order (bottom-to-top). Floor and shelf
  * pallets (`drawCargoItem`), pallets carried on the forks (`vehicleParts`) and the 3D Cab View all
  * build from this, so a pallet looks the same wherever it is and from every camera.
  */
-export function cargoPrims(o: Pick<Order, 'id' | 'p0' | 'isTransfer'>, siteId = 'den-1'): { prims: CargoPrim[]; height: number } {
+export function cargoPrims(o: CargoItemOrder, siteId = 'den-1'): { prims: CargoPrim[]; height: number } {
   const theme = getSiteTheme(siteId);
   const variant = Math.abs(o.id || 0) % 3;
   const prims: CargoPrim[] = [];
@@ -566,6 +585,49 @@ export function cargoPrims(o: Pick<Order, 'id' | 'p0' | 'isTransfer'>, siteId = 
       e.box(-0.06, 0.27, 0.2, 0.02, zb + 7.2, 3.2, '#F8FAFC'); // shipping label (front face)
     }
   }
+
+  // Visual differentiation for Wave 1 physical cargo traits (standard/unset leaves base model untouched).
+  const trait = o.trait;
+  if (trait === 'fragile') {
+    // Translucent cyan / ice-glass accent panels along perimeter + frosted top lip.
+    const panelH = Math.max(4, top - zb - 1.2);
+    const panelZ0 = zb + 0.8;
+    prims.push({ kind: 'box', x: 0, y: 0.28, w: 0.46, d: 0.024, z0: panelZ0, h: panelH, hex: '#67E8F9', alpha: 0.52 });
+    prims.push({ kind: 'box', x: 0, y: -0.28, w: 0.46, d: 0.024, z0: panelZ0, h: panelH, hex: '#67E8F9', alpha: 0.52 });
+    prims.push({ kind: 'box', x: 0.28, y: 0, w: 0.024, d: 0.46, z0: panelZ0, h: panelH, hex: '#67E8F9', alpha: 0.52 });
+    prims.push({ kind: 'box', x: -0.28, y: 0, w: 0.024, d: 0.46, z0: panelZ0, h: panelH, hex: '#67E8F9', alpha: 0.52 });
+    prims.push({ kind: 'box', x: 0, y: 0, w: 0.56, d: 0.56, z0: top, h: 1.2, hex: '#A5F3FC', alpha: 0.62 });
+    top += 1.2;
+  } else if (trait === 'heavy') {
+    // Dark cast-iron corner braces + industrial tie-down cap banding.
+    const braceH = Math.max(6, top - zb + 0.4);
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        e.box(sx * 0.265, sy * 0.265, 0.075, 0.075, zb, braceH, '#1E293B');
+      }
+    }
+    e.box(0, 0, 0.58, 0.58, top, 1.3, '#0F172A');
+    e.box(0, 0, 0.56, 0.14, top + 1.3, 0.6, '#334155');
+  } else if (trait === 'perishable') {
+    // Crisp mint / emerald freshness lid band (desaturates smoothly as freshness drops toward 0).
+    const fresh =
+      typeof o.freshness === 'number' && Number.isFinite(o.freshness)
+        ? Math.max(0, Math.min(1, o.freshness))
+        : 1;
+    const bandHex = mixHex('#78716C', '#10B981', fresh);
+    const trimHex = mixHex('#9CA3AF', '#6EE7B7', fresh);
+    e.box(0, 0, 0.56, 0.56, top, 1.5, bandHex);
+    e.box(0, 0, 0.44, 0.44, top + 1.5, 0.8, trimHex);
+  } else if (trait === 'hazmat') {
+    // Yellow-black hazard chevrons across the upper collar + warning cap placard.
+    const segW = 0.14;
+    for (let i = 0; i < 4; i++) {
+      const cx = -0.21 + i * segW;
+      e.box(cx, 0, segW, 0.56, top, 1.6, i % 2 === 0 ? '#FACC15' : '#111827');
+    }
+    e.box(0, 0, 0.24, 0.24, top + 1.6, 0.7, '#FACC15');
+  }
+
   return { prims, height: top };
 }
 
@@ -578,7 +640,7 @@ export function drawCargoItem(
   x: number,
   y: number,
   z0: number,
-  o: Pick<Order, 'id' | 'p0' | 'isTransfer'>,
+  o: CargoItemOrder,
   siteId = 'den-1',
 ): void {
   const cx = x + 0.5;
@@ -590,10 +652,21 @@ export function drawCargoItem(
   // straps / labels / lids are skipped; the silhouette and colours stay the same.
   const lowDetail = (p.cam?.zoom ?? 1) < 0.7;
   if (lowDetail) p.aaBox(cx - 0.32, cy - 0.32, 0.64, 0.64, z0, 3.4, '#A16207');
+  const rec = p as unknown as { alphaMul?: number };
+  const ctx = (p as Partial<Painter>).ctx;
   for (const q of cargoPrims(o, siteId).prims) {
     if (lowDetail && (q.z0 < 3.4 || q.h < 1.2)) continue;
+    const hasAlpha = q.alpha !== undefined && q.alpha < 1;
+    const prevRecAlpha = hasAlpha && typeof rec.alphaMul === 'number' ? rec.alphaMul : null;
+    const prevCtxAlpha = hasAlpha && prevRecAlpha === null && ctx ? ctx.globalAlpha : null;
+    if (prevRecAlpha !== null) rec.alphaMul = prevRecAlpha * q.alpha!;
+    else if (prevCtxAlpha !== null && ctx) ctx.globalAlpha = prevCtxAlpha * q.alpha!;
+
     if (q.kind === 'cyl') p.cyl(cx + q.x, cy + q.y, q.w / 2, z0 + q.z0, q.h, q.hex);
     else p.aaBox(cx + q.x - q.w / 2, cy + q.y - q.d / 2, q.w, q.d, z0 + q.z0, q.h, q.hex);
+
+    if (prevRecAlpha !== null) rec.alphaMul = prevRecAlpha;
+    else if (prevCtxAlpha !== null && ctx) ctx.globalAlpha = prevCtxAlpha;
   }
 }
 

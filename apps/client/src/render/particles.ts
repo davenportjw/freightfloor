@@ -121,6 +121,17 @@ export class ParticleSystem {
     this.skidsDirty = true;
   }
 
+  /** Directly insert a pre-constructed particle (e.g. regional ambient motes) respecting policy & cap. */
+  emitParticle(p: Particle): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z) || !(p.lifeMs > 0)) return;
+    this.pushParticle({
+      ...p,
+      ageMs: Math.max(0, Number.isFinite(p.ageMs) ? p.ageMs : 0),
+      alpha: Math.max(0.01, Math.min(1, Number.isFinite(p.alpha) ? p.alpha : 0.3)),
+    });
+  }
+
   /** Record a floor tyre skid segment from `(x0, y0)` to `(x1, y1)` in grid tiles. */
   emitSkid(x0: number, y0: number, x1: number, y1: number, opts: SkidEmitOptions = {}): void {
     if (!this.canEmit()) return;

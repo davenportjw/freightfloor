@@ -59,12 +59,30 @@ interface VehicleWhipEntry {
   tiers: number[];
   /** Per-boundary lateral velocities (tiles/s). */
   vel: number[];
+  /** Normalized tip warning (0..1) from authoritative server sway when present. */
+  warn: number;
 }
 
 export interface LiveWhipUpdateOptions {
   reducedMotion?: boolean;
   enabled?: boolean;
   braking?: boolean;
+  /** Optional authoritative server load sway (blends/defers to sim physics when finite). */
+  serverSway?: number;
+  /** Optional authoritative server load sway warning (`0..1`) driving the red tipping flash. */
+  serverSwayWarn?: number;
+}
+
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function resolveServerWarn(serverSway: number, serverSwayWarn?: number): number {
+  if (typeof serverSwayWarn === 'number' && Number.isFinite(serverSwayWarn)) {
+    return clamp01(serverSwayWarn);
+  }
+  return clamp01((Math.abs(serverSway) - 0.55) / 0.4);
 }
 
 /**
@@ -88,10 +106,24 @@ export class LiveStackWhip {
   ): CargoLean {
     const n = Math.max(0, Math.floor(cargoCount));
     const suppressed = Boolean(opts.reducedMotion) || opts.enabled === false;
+    const hasServerSway =
+      typeof opts.serverSway === 'number' && Number.isFinite(opts.serverSway);
+    const serverSway = hasServerSway
+      ? Math.max(-1.15, Math.min(1.15, opts.serverSway!))
+      : 0;
+    const nextWarn =
+      !suppressed && n > 0 && hasServerSway
+        ? resolveServerWarn(serverSway, opts.serverSwayWarn)
+        : 0;
     const prev = this.entries.get(id);
 
     if (!prev) {
-      const zeros = new Array<number>(n + 1).fill(0);
+      const tiers = new Array<number>(n + 1).fill(0);
+      if (!suppressed && n > 0 && hasServerSway) {
+        for (let k = 1; k <= n; k++) {
+          tiers[k] = liveLeanTarget(serverSway, k);
+        }
+      }
       this.entries.set(id, {
         x: pose.x,
         y: pose.y,
@@ -99,11 +131,12 @@ export class LiveStackWhip {
         speed: 0,
         yawRate: 0,
         lastMs: nowMs,
-        tiers: zeros,
+        tiers,
         vel: new Array<number>(n + 1).fill(0),
+        warn: nextWarn,
       });
       this.maybePrune(nowMs);
-      return { tiers: zeros.slice(), warn: 0 };
+      return { tiers: tiers.slice(), warn: nextWarn };
     }
 
     const dtMs = nowMs - prev.lastMs;
@@ -117,6 +150,12 @@ export class LiveStackWhip {
         prev.yawRate = 0;
         prev.tiers = new Array<number>(n + 1).fill(0);
         prev.vel = new Array<number>(n + 1).fill(0);
+        prev.warn = nextWarn;
+        if (!suppressed && n > 0 && hasServerSway) {
+          for (let k = 1; k <= n; k++) {
+            prev.tiers[k] = liveLeanTarget(serverSway, k);
+          }
+        }
       } else {
         const dtSec = Math.max(1e-3, Math.min(0.1, dtMs / 1000));
         const along = dx * Math.cos(pose.a) + dy * Math.sin(pose.a);
@@ -142,17 +181,26 @@ export class LiveStackWhip {
             prev.tiers[k] = 0;
             prev.vel[k] = 0;
           }
+          prev.warn = 0;
         } else {
-          // Centripetal lateral force throws the stack toward the outside of the turn (-yawRate * speed).
-          const centripetal = -prev.yawRate * prev.speed * CENTRIPETAL_GAIN;
-          // Hard braking transfers load forward, amplifying turn sway or giving a brief settle jolt.
-          const isDecel =
-            (Math.abs(prevSpeed) > 0.25 && Math.sign(accel) === -Math.sign(prevSpeed)) ||
-            (Boolean(opts.braking) && Math.abs(prev.speed) > 0.25);
-          const brakingDecel = isDecel ? Math.min(18, Math.abs(accel)) : 0;
-          const brakeDir = Math.abs(prev.yawRate) > 0.08 ? -Math.sign(prev.yawRate * (prev.speed || 1)) : idSign(id) * 0.35;
-          const brakeSway = brakingDecel * BRAKE_GAIN * brakeDir;
-          const sway = Math.max(-LIVE_MAX_SWAY, Math.min(LIVE_MAX_SWAY, centripetal + brakeSway));
+          let sway: number;
+          if (hasServerSway) {
+            // Defer cleanly to authoritative sim load-sway physics on human vehicles.
+            sway = serverSway;
+            prev.warn = nextWarn;
+          } else {
+            // Centripetal lateral force throws the stack toward the outside of the turn (-yawRate * speed).
+            const centripetal = -prev.yawRate * prev.speed * CENTRIPETAL_GAIN;
+            // Hard braking transfers load forward, amplifying turn sway or giving a brief settle jolt.
+            const isDecel =
+              (Math.abs(prevSpeed) > 0.25 && Math.sign(accel) === -Math.sign(prevSpeed)) ||
+              (Boolean(opts.braking) && Math.abs(prev.speed) > 0.25);
+            const brakingDecel = isDecel ? Math.min(18, Math.abs(accel)) : 0;
+            const brakeDir = Math.abs(prev.yawRate) > 0.08 ? -Math.sign(prev.yawRate * (prev.speed || 1)) : idSign(id) * 0.35;
+            const brakeSway = brakingDecel * BRAKE_GAIN * brakeDir;
+            sway = Math.max(-LIVE_MAX_SWAY, Math.min(LIVE_MAX_SWAY, centripetal + brakeSway));
+            prev.warn = 0;
+          }
 
           let left = Math.max(0, Math.min(100, dtMs));
           while (left > 0) {
@@ -176,24 +224,28 @@ export class LiveStackWhip {
     } else if (suppressed) {
       prev.tiers = new Array<number>(n + 1).fill(0);
       prev.vel = new Array<number>(n + 1).fill(0);
-    } else if (prev.tiers.length !== n + 1) {
-      while (prev.tiers.length < n + 1) {
-        prev.tiers.push(0);
-        prev.vel.push(0);
+      prev.warn = 0;
+    } else {
+      if (prev.tiers.length !== n + 1) {
+        while (prev.tiers.length < n + 1) {
+          prev.tiers.push(0);
+          prev.vel.push(0);
+        }
+        prev.tiers.length = n + 1;
+        prev.vel.length = n + 1;
       }
-      prev.tiers.length = n + 1;
-      prev.vel.length = n + 1;
+      if (hasServerSway) prev.warn = nextWarn;
     }
 
     this.maybePrune(nowMs);
     if (suppressed) return flatCargoLean(n);
-    return { tiers: prev.tiers.slice(), warn: 0 };
+    return { tiers: prev.tiers.slice(), warn: prev.warn };
   }
 
   /** Latest computed lean for `id`, if tracked. */
   get(id: string): CargoLean | undefined {
     const e = this.entries.get(id);
-    return e ? { tiers: e.tiers.slice(), warn: 0 } : undefined;
+    return e ? { tiers: e.tiers.slice(), warn: e.warn } : undefined;
   }
 
   /** Remove state for vehicles no longer present in the world. */
