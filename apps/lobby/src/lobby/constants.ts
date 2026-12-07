@@ -1,5 +1,6 @@
 import {
   BASE_SITE_IDS,
+  type CosmeticLoadout,
   type Phase,
   type RunMode,
   type SiteId,
@@ -108,9 +109,20 @@ export interface StoredPlayerDoc {
   points?: number;
   lifetimePoints?: number;
   bestBlitzPts?: number;
-  /** Points per minute from the site's player stats doc (nonnegative); omitted when absent. */
+  /** Best pallets per minute from the site's player stats doc (nonnegative); omitted when absent. */
   ppm?: number;
   deliveries: number;
+  totalDeliveries?: number;
+  shiftsPlayed?: number;
+  cleanShifts?: number;
+  bestStreak?: number;
+  perfectLifts?: number;
+  nearMisses?: number;
+  crossDocks?: number;
+  crisesCompleted?: number;
+  trialStars?: number;
+  sitesCompleted?: string[];
+  equippedCosmetics?: CosmeticLoadout;
   isBot?: boolean;
   /** True for BYO external agents joined via `/api/agents/join`. */
   externalAgent?: boolean;
@@ -231,6 +243,10 @@ export interface LobbyStore {
   trialGhosts?: TrialGhostStore;
   /** Stored human callsign for a raw clientId (`players/{clientId}.name`), or null. */
   getPlayerName?(clientId: string): Promise<string | null>;
+  /** Read one player's mastery & cosmetics profile (`players/{clientId}`), or null if absent. */
+  getPlayerProfile?(clientId: string): Promise<StoredPlayerDoc | null>;
+  /** Persist a newly computed Floor Trial star total onto `players/{clientId}` so site shards stay in sync. */
+  syncPlayerTrialStars?(clientId: string, trialStars: number, nowMs?: number): Promise<void>;
   /** Persist a newly minted external agent key record (keyed by SHA-256 `keyHash`). */
   createAgentKey?(doc: AgentKeyRecord): Promise<void>;
   /** Look up an external agent key record by SHA-256 `keyHash`, or null if unknown. */

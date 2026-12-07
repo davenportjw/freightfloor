@@ -9,11 +9,13 @@ import {
   dailyModifierFor,
   dayKeyToMs,
   quantiseCoord,
+  type ActiveCrisis,
   type DailyScoreDoc,
   type DeltaMessage,
   type DeltaStats,
   type FloorOrdersStatus,
   type HeatLayer,
+  type OrderDelta,
   type PresenceMessage,
   type QuantisedVehicleDelta,
   type VehicleDecision,
@@ -26,11 +28,13 @@ import {
   serialize,
   type BoardRow,
   type CardHand,
+  type Order,
   type SimEvent,
   type Vehicle,
   type World,
   type WorldSnapshotV5,
 } from '@warehouse/sim';
+import { HONK_RECENT_WINDOW_MIN } from '../cosmetics.js';
 import {
   publicizeCompletedRuns,
   publicizeEvents,
@@ -123,6 +127,7 @@ export function snapshotForRecipient(
       decisionJournal: [],
       players: [],
       heat: [],
+      activeCrisis: encodeActiveCrisis(world.activeCrisis),
     };
   }
 
@@ -142,6 +147,7 @@ export function snapshotForRecipient(
     world.cards = origCards;
   }
   snap.cards = filteredCards;
+  snap.activeCrisis = encodeActiveCrisis(world.activeCrisis);
   return snap;
 }
 
@@ -160,6 +166,87 @@ export function sparseHeat(world: World): HeatLayer {
 
 export function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+/** Compact wire encoder for `world.activeCrisis` (null when calm). */
+export function encodeActiveCrisis(
+  crisis: ActiveCrisis | null | undefined,
+): ActiveCrisis | null {
+  if (!crisis) return null;
+  return {
+    kind: crisis.kind,
+    label: crisis.label,
+    startedAt: round2(crisis.startedAt),
+    endsAt: round2(crisis.endsAt),
+    targetBays: crisis.targetBays.slice(),
+    multiplier: round2(crisis.multiplier),
+  };
+}
+
+/**
+ * Compact vehicle driving-depth & cosmetics delta fields.
+ * Omits zero/inactive/stale values so 10 Hz deltas stay minimal under `permessage-deflate`.
+ */
+export function drivingDepthVehicleFields(
+  v: Vehicle,
+  worldT: number,
+  includeStatic: boolean = true,
+): Pick<
+  QuantisedVehicleDelta,
+  'chassis' | 'cosmetics' | 'sway' | 'swayWarn' | 'nearMissStreak' | 'buzzerGraceUntil' | 'honkAt'
+> {
+  const qSway = typeof v.sway === 'number' && Number.isFinite(v.sway) ? round2(v.sway) : 0;
+  const qSwayWarn =
+    typeof v.swayWarn === 'number' && Number.isFinite(v.swayWarn)
+      ? round2(Math.max(0, Math.min(1, v.swayWarn)))
+      : 0;
+  const nmStreak =
+    typeof v.nearMissStreak === 'number' && Number.isFinite(v.nearMissStreak)
+      ? Math.max(0, Math.floor(v.nearMissStreak))
+      : 0;
+  const buzzerActive =
+    typeof v.buzzerGraceUntil === 'number' &&
+    Number.isFinite(v.buzzerGraceUntil) &&
+    v.buzzerGraceUntil > worldT;
+  const honkRecent =
+    typeof v.honkAt === 'number' &&
+    Number.isFinite(v.honkAt) &&
+    v.honkAt <= worldT + 0.01 &&
+    worldT - v.honkAt <= HONK_RECENT_WINDOW_MIN;
+
+  return {
+    ...(includeStatic && v.chassis ? { chassis: v.chassis } : {}),
+    ...(includeStatic && v.cosmetics ? { cosmetics: { ...v.cosmetics } } : {}),
+    ...(qSway !== 0 ? { sway: qSway } : {}),
+    ...(qSwayWarn > 0 ? { swayWarn: qSwayWarn } : {}),
+    ...(nmStreak > 0 ? { nearMissStreak: nmStreak } : {}),
+    ...(buzzerActive ? { buzzerGraceUntil: round2(v.buzzerGraceUntil!) } : {}),
+    ...(honkRecent ? { honkAt: round2(v.honkAt!) } : {}),
+  };
+}
+
+/** Compact order trait/freshness fields: omits default `'standard'` trait and non-perishable freshness. */
+export function orderTraitFields(
+  o: Pick<Order, 'trait' | 'freshness'>,
+): Pick<OrderDelta, 'trait' | 'freshness'> {
+  const nonStandardTrait = o.trait && o.trait !== 'standard' ? o.trait : undefined;
+  const qFreshness =
+    o.trait === 'perishable' && typeof o.freshness === 'number' && Number.isFinite(o.freshness)
+      ? round2(Math.max(0, Math.min(1, o.freshness)))
+      : undefined;
+  return {
+    ...(nonStandardTrait ? { trait: nonStandardTrait } : {}),
+    ...(qFreshness !== undefined ? { freshness: qFreshness } : {}),
+  };
+}
+
+/** Compact wire order delta: keeps full order metadata while omitting default trait and quantizing perishable freshness. */
+export function encodeOrderDelta(o: Order): OrderDelta {
+  const { trait: _rawTrait, freshness: _rawFreshness, freshnessAt: _rawFreshnessAt, ...base } = o;
+  return {
+    ...base,
+    ...orderTraitFields(o),
+  };
 }
 
 /** Fare combo stats (sim `Vehicle.combo` etc.); omitted when the sim hasn't set them. */
@@ -405,6 +492,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
 
   let lastPresenceScoreSig = '';
   let pendingPresenceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastBroadcastCrisisActive = Boolean(world.activeCrisis);
 
   function computeDriverScoreSig(): string {
     let sig = '';
@@ -580,6 +668,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
             sShipped: v.sShipped,
             sPts: Math.round(v.sPts),
             inRange: v.human ? Boolean(interactAt(world, v).hit) : false,
+            ...drivingDepthVehicleFields(v, world.t, false),
           };
         }
         const g = guide(world, v);
@@ -616,6 +705,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           ...choiceStats(v),
           ...dailyStats(v),
           ...(v.runFinished !== undefined ? { runFinished: Boolean(v.runFinished) } : {}),
+          ...drivingDepthVehicleFields(v, world.t, true),
           inRange: Boolean(g?.inRange),
           guide: g
             ? {
@@ -658,6 +748,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           ...(o.putaway
             ? { rack: o.putaway.rackId, xdockBay: o.xdockBay ?? null, xdockDue: o.xdockDue ?? null }
             : {}),
+          ...orderTraitFields(o),
         })),
         orders: v.orders.map((o) => ({
           id: o.id,
@@ -667,6 +758,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           due: o.due,
           state: o.state,
           slot: o.slot,
+          ...orderTraitFields(o),
         })),
         driver: v.driver,
         human: v.human,
@@ -693,8 +785,20 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
             }
           : null,
         ...vehicleDetail(v, isExternalAgentVehicle),
+        ...drivingDepthVehicleFields(v, world.t, true),
       };
     });
+
+    const crisisPayload = encodeActiveCrisis(world.activeCrisis);
+    const hasCrisisEvent = events.some(
+      (e) =>
+        e.type === 'crisis_start' ||
+        e.type === 'crisis_end' ||
+        e.kind === 'crisis_start' ||
+        e.kind === 'crisis_end',
+    );
+    const crisisChanged = Boolean(crisisPayload) !== lastBroadcastCrisisActive;
+    lastBroadcastCrisisActive = Boolean(crisisPayload);
 
     if (!includeFullState) {
       return {
@@ -702,6 +806,9 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
         t: world.t,
         vehicles,
         events,
+        ...(crisisPayload !== null || crisisChanged || hasCrisisEvent
+          ? { activeCrisis: crisisPayload }
+          : {}),
       };
     }
 
@@ -709,7 +816,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       type: 'delta',
       t: world.t,
       vehicles,
-      orders: world.orders,
+      orders: world.orders.map(encodeOrderDelta),
       hazards: world.spills,
       cones: [...world.cones],
       bays: world.bays,
@@ -718,6 +825,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       votes: publicizeKeyedRecord(world.difficultyVotes, toPublicId) ?? {},
       difficulty: world.difficulty,
       tier: world.tier,
+      activeCrisis: crisisPayload,
       stats: {
         totals: world.totals,
         day: world.day,
@@ -814,9 +922,10 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
             type: 'delta',
             t: msg.t,
             vehicles: compactVehicles,
-            orders: world.orders,
+            orders: msg.orders,
             events: msg.events,
             difficulty: world.difficulty,
+            ...(msg.activeCrisis ? { activeCrisis: msg.activeCrisis } : {}),
           }).slice(0, -1);
         }
         c.socket.send(`${botHead},"hands":${handsJson}}`);

@@ -3,15 +3,20 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   BASE_SITE_IDS,
+  COSMETIC_CATALOG,
+  evaluateUnlockedCosmetics,
   JoinRequestSchema,
   JoinResponseSchema,
   LeaderboardEntrySchema,
   NetworkResponseSchema,
+  ProfileCosmeticsResponseSchema,
   RunModeSchema,
+  sanitizeCosmeticLoadout,
   SiteIdSchema,
   signTicket,
   type LeaderboardEntry,
   type Phase,
+  type PlayerMasteryStats,
   type SiteId,
   type SiteStatus,
 } from '@warehouse/protocol';
@@ -684,6 +689,76 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
     }
     const callsigns = store.listCallsigns ? await store.listCallsigns(rawQ, 20) : [];
     return reply.code(200).send({ callsigns });
+  });
+
+  app.get<{ Querystring: { clientId?: string } }>('/api/profile/cosmetics', async (req, reply) => {
+    const parsedClient = JoinRequestSchema.shape.clientId.safeParse(req.query?.clientId);
+    if (!parsedClient.success) {
+      return reply.code(400).send({
+        error: 'invalid_request',
+        message: 'Valid clientId query parameter is required.',
+      });
+    }
+    const clientId = parsedClient.data;
+    if (!store.getPlayerProfile) {
+      return reply.code(503).send({
+        error: 'profile_unavailable',
+        message: 'Player cosmetics profile store is temporarily unavailable.',
+      });
+    }
+
+    try {
+      const [profile, earnedTrialStars] = await Promise.all([
+        store.getPlayerProfile(clientId),
+        store.trialGhosts?.getPlayerTrialStars
+          ? store.trialGhosts.getPlayerTrialStars(clientId)
+          : Promise.resolve(0),
+      ]);
+
+      const nonNegInt = (v: unknown): number =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+
+      const storedTrialStars = nonNegInt(profile?.trialStars);
+      const trialStars = Math.max(storedTrialStars, nonNegInt(earnedTrialStars));
+
+      // Keep players/{clientId}.trialStars in sync when trials runs have earned more stars
+      // so site shards verifying `setCosmetics` see the same earned trial stars.
+      if (trialStars > storedTrialStars && store.syncPlayerTrialStars) {
+        void store.syncPlayerTrialStars(clientId, trialStars, nowFn()).catch((err) => {
+          req.log.warn({ err }, 'syncPlayerTrialStars failed');
+        });
+      }
+
+      const stats: PlayerMasteryStats = {
+        totalDeliveries: nonNegInt(profile?.totalDeliveries ?? profile?.deliveries),
+        bestBlitzPts: nonNegInt(profile?.bestBlitzPts),
+        bestStreak: nonNegInt(profile?.bestStreak),
+        shiftsPlayed: nonNegInt(profile?.shiftsPlayed),
+        perfectLifts: nonNegInt(profile?.perfectLifts),
+        nearMisses: nonNegInt(profile?.nearMisses),
+        crossDocks: nonNegInt(profile?.crossDocks),
+        crisesCompleted: nonNegInt(profile?.crisesCompleted),
+        cleanShifts: nonNegInt(profile?.cleanShifts),
+        trialStars,
+      };
+
+      const unlocked = evaluateUnlockedCosmetics(stats);
+      const equipped = sanitizeCosmeticLoadout(profile?.equippedCosmetics, unlocked);
+      const payload = ProfileCosmeticsResponseSchema.parse({
+        unlocked,
+        equipped,
+        stats,
+        catalog: [...COSMETIC_CATALOG],
+      });
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(200).send(payload);
+    } catch (err) {
+      req.log.error({ err }, 'profile cosmetics read failed');
+      return reply.code(503).send({
+        error: 'profile_unavailable',
+        message: 'Could not load player cosmetics profile right now.',
+      });
+    }
   });
 
   app.get('/api/network', async (req, reply) => {

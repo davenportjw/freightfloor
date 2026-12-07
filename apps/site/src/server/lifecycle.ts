@@ -16,6 +16,7 @@ import {
   type Vehicle,
 } from '@warehouse/sim';
 import type { PersistenceStore } from '../persistence.js';
+import { buildUpdatedPlayerProfile } from '../cosmetics.js';
 import { SITE_TICK_MS } from '../governance.js';
 import {
   FREE_RANGE_SOFT_CAP,
@@ -87,6 +88,7 @@ export function createLifecycle(
     brainScheduler,
     nlPipeline,
     dispatchersCall,
+    runMasteryTracker,
     clients,
     recentExternalDisconnects,
     pendingEvents,
@@ -128,8 +130,8 @@ export function createLifecycle(
       persistedFinishedRuns.add(runKey);
     }
     const isExternalAgent = Boolean(externalMeta?.externalAgent);
-    // Snapshot the Daily entry before any await (the vehicle may be released meanwhile) and write
-    // it independently of the profile upsert so one failing never drops the other.
+    // Snapshot the Daily entry, run stats, PPM, and in-run mastery counters synchronously before
+    // any await — eviction or disconnect immediately releases/clears the live vehicle.
     const daily =
       extraPts === 0
         ? dailyScoreDoc(v, cid, toPublicId(cid), playerName, isBotFlag, siteId, nowMs)
@@ -139,36 +141,41 @@ export function createLifecycle(
         console.error('daily score write failed', err);
       });
     }
-    const score = Math.round(v.sPts) + extraPts;
-    const runPts = Math.round(v.runPts ?? v.sPts) + extraPts;
-    const existing = await persistence.getPlayerStats(cid);
-    const prevBestBlitz = existing?.bestBlitzPts ?? 0;
-    const nextBestBlitz =
-      (v.runMode ?? 'blitz') === 'blitz'
-        ? Math.max(prevBestBlitz, runPts)
-        : prevBestBlitz;
-    // Best pallets per real minute over this player's runs (stored for humans and external BYO agents).
     const runPpm =
       v.human && (!isBotFlag || isExternalAgent) && (v.runDeliveries ?? 0) > 0
         ? computeDriverPpm(world, v)
         : 0;
+    const runMastery = runMasteryTracker.consume(v.id);
+    const vehicleSnap = {
+      deliveries: v.deliveries,
+      sPts: v.sPts,
+      runPts: v.runPts,
+      runMode: v.runMode,
+      runDeliveries: v.runDeliveries,
+      runIncidents: v.runIncidents,
+      incidents: v.incidents,
+      streak: v.streak,
+      bestStreak: v.bestStreak,
+      nearMissStreak: v.nearMissStreak,
+      runFinished: v.runFinished,
+    };
+    const existing = await persistence.getPlayerStats(cid);
     const nextPpm = Math.max(existing?.ppm ?? 0, Number.isFinite(runPpm) ? runPpm : 0);
-    const resolvedExternalAgent = isExternalAgent || Boolean(existing?.externalAgent);
-    const resolvedAgentModel = externalMeta?.agentModel ?? existing?.agentModel;
-    await persistence.upsertPlayerStats({
+    const updatedProfile = buildUpdatedPlayerProfile({
+      existing,
       clientId: cid,
-      name: playerName,
+      playerName,
       isBot: isBotFlag,
-      ...(resolvedExternalAgent ? { externalAgent: true } : {}),
-      ...(resolvedAgentModel ? { agentModel: resolvedAgentModel } : {}),
-      totalDeliveries: (existing?.totalDeliveries ?? 0) + v.deliveries,
-      totalScore: (existing?.totalScore ?? 0) + score,
-      ...(nextBestBlitz > 0 ? { bestBlitzPts: nextBestBlitz } : {}),
-      ...(nextPpm > 0 ? { ppm: nextPpm } : {}),
-      shiftsPlayed: (existing?.shiftsPlayed ?? 0) + 1,
-      lastSiteId: siteId,
-      updatedAt: nowMs,
+      externalAgent: isExternalAgent,
+      agentModel: externalMeta?.agentModel,
+      siteId,
+      vehicle: vehicleSnap,
+      extraPts,
+      nextPpm,
+      runMastery,
+      nowMs,
     });
+    await persistence.upsertPlayerStats(updatedProfile);
   }
 
   async function flushSnapshot(nowMs: number = Date.now()): Promise<void> {

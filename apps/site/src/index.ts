@@ -11,6 +11,7 @@ import { createSiteServer } from './server.js';
 export const SITE_VERSION = 1;
 
 export * from './persistence.js';
+export * from './cosmetics.js';
 export * from './governance.js';
 export * from './brain.js';
 export * from './armor-pipeline.js';
