@@ -34,6 +34,42 @@ export interface ChangelogRelease {
 /** Newest first. */
 export const CHANGELOG: readonly ChangelogRelease[] = [
   {
+    date: '2026-12-07',
+    title: 'New Game Modes, Daily Ghosts, Forklift Classes & Wardrobe',
+    items: [
+      {
+        kind: 'new',
+        title: 'Co-Op Shift Quota Waves',
+        body: 'Team up with every driver on the floor to beat escalating wave pallet quotas. Clearing a wave opens an 8-second intermission vote (keys 1 / 2 / 3) for floor-wide mutators — including Turbo Chargers, Double P0, and Blackout 2× — and posts top runs to the Co-Op Hall of Fame.',
+        commits: ['7d5137d', '05cdc56'],
+      },
+      {
+        kind: 'new',
+        title: 'Daily Shift Ghost Racing & Synced 3-Min Blitz Heats',
+        body: 'Race Today\'s #1 and your own Personal Best ghost trucks during Daily Shift (press O or use the top pill to cycle #1 · My Best · Off), or drop into synchronized 3-minute Blitz Heats on 4-minute UTC schedules and shareable ?room=XXXX friend links with a live P1–P8 position ticker and shared podium.',
+        commits: ['d015d47'],
+      },
+      {
+        kind: 'new',
+        title: 'Shift Commander Mode (3-Truck AI Squad)',
+        body: 'Switch to tactical Floor command for a 5-minute shift directing your own 3-truck AI squad. Pick chassis, personas, and target zones up front, quick-tune individual trucks live from the bottom command strip, and climb the Shift Commander League.',
+        commits: ['4d07686'],
+      },
+      {
+        kind: 'new',
+        title: 'Multi-Site Floor Trials Packs, Platinum Medals & Share Codes',
+        body: 'Floor Trials doubles to 36 levels with new regional packs for SLC-2 Hydroponics, PHX-3 Cleanroom, and ABQ-4 Kiln Works, plus Platinum medals (≤ 0.85× par with zero strikes), a Weekly Featured Trial leaderboard, community ff-t1_ share codes, and a Unified 6-Mode Picker on the intro screen and ☰ → Game → Modes.',
+        commits: ['f9e2d2b'],
+      },
+      {
+        kind: 'new',
+        title: 'Forklift Classes, Chase Cam, Site Twists & Mastery Wardrobe',
+        body: 'Pick between Counterbalance, Reach Truck, and Speedster chassis before your shift, drive in 3rd-person Chase Cam (K), tackle mid-shift Floor Crises and site-specific twists (SLC-2 mist puddles, PHX-3 slick epoxy & airlocks, ABQ-4 Kiln Heat Zone), unlock 18 cosmetics in the Mastery Wardrobe (U), and honk your horn (X).',
+        commits: ['7e0486f', '9dd8b23', '37ad9ae', 'b5c90cd'],
+      },
+    ],
+  },
+  {
     date: '2026-11-22',
     title: 'Bring Your Own Agent (BYO Forklift SDK)',
     items: [

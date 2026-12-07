@@ -28,6 +28,8 @@ describe('single modal policy: topLayer', () => {
       'agentDesigner',
       'leaderboard',
       'wardrobe',
+      'heatLobby',
+      'commanderSetup',
       'dispatchersCall',
       'a2ui',
       'chat',
@@ -40,6 +42,8 @@ describe('single modal policy: topLayer', () => {
       agentDesignerOpen: true,
       leaderboardModalOpen: true,
       wardrobeOpen: true,
+      heatLobbyOpen: true,
+      commanderSetupOpen: true,
       dispatchersCallOpen: true,
       a2uiOpen: true,
     };
@@ -57,15 +61,45 @@ describe('single modal policy: topLayer', () => {
         leaderboardModalOpen: false,
       }),
     ).toBe('wardrobe');
+    expect(
+      topLayer({
+        ...everything,
+        helpOpen: false,
+        overlay: null,
+        agentDesignerOpen: false,
+        leaderboardModalOpen: false,
+        wardrobeOpen: false,
+      }),
+    ).toBe('heatLobby');
+    expect(
+      topLayer({
+        ...everything,
+        helpOpen: false,
+        overlay: null,
+        agentDesignerOpen: false,
+        leaderboardModalOpen: false,
+        wardrobeOpen: false,
+        heatLobbyOpen: false,
+      }),
+    ).toBe('commanderSetup');
     expect(topLayer({ helpOpen: false, dispatchersCallOpen: true, a2uiOpen: true, overlay: 'chat' })).toBe('dispatchersCall');
     expect(topLayer({ helpOpen: false, a2uiOpen: true, overlay: 'menu' })).toBe('a2ui');
     expect(topLayer({ helpOpen: false, overlay: 'standings' })).toBe('standings');
     expect(topLayer({ helpOpen: false })).toBeNull();
   });
 
-  it('blocks driving only under intro / results / pick / designer / leaderboard / wardrobe', () => {
+  it('blocks driving only under intro / results / pick / designer / leaderboard / wardrobe / heatLobby / commanderSetup', () => {
     const blocking = LAYER_PRIORITY.filter((l) => blocksDriving(l));
-    expect(blocking).toEqual(['intro', 'results', 'pick', 'agentDesigner', 'leaderboard', 'wardrobe']);
+    expect(blocking).toEqual([
+      'intro',
+      'results',
+      'pick',
+      'agentDesigner',
+      'leaderboard',
+      'wardrobe',
+      'heatLobby',
+      'commanderSetup',
+    ]);
     expect(blocksDriving(null)).toBe(false);
   });
 
@@ -129,5 +163,19 @@ describe('single modal policy: resolveHotkey gating', () => {
     expect(resolveHotkey(key('Escape'), wd)).toBe('closeWardrobe');
     expect(resolveHotkey(key('KeyG'), wd)).toBeNull();
     expect(resolveHotkey(key('KeyX'), wd)).toBeNull();
+  });
+
+  it('Heat Lobby & Shift Commander modals: Esc closes them and all other hotkeys are swallowed', () => {
+    const heat: HotkeyContext = { ...BASE, heatLobbyOpen: true };
+    expect(resolveHotkey(key('Escape'), heat)).toBe('closeHeatLobby');
+    expect(resolveHotkey(key('KeyG'), heat)).toBeNull();
+    expect(resolveHotkey(key('KeyO'), heat)).toBeNull();
+    expect(resolveHotkey(key('Digit1', '1'), heat)).toBeNull();
+
+    const cmd: HotkeyContext = { ...BASE, commanderSetupOpen: true };
+    expect(resolveHotkey(key('Escape'), cmd)).toBe('closeCommanderModal');
+    expect(resolveHotkey(key('KeyG'), cmd)).toBeNull();
+    expect(resolveHotkey(key('KeyO'), cmd)).toBeNull();
+    expect(resolveHotkey(key('Enter'), cmd)).toBeNull();
   });
 });

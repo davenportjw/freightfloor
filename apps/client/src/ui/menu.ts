@@ -11,11 +11,13 @@
  * of `#flyout`, forced open, with their panel headers hidden by CSS.
  */
 import type { RenderLayers } from '../renderer.js';
+import { dailyGhostModeLabel } from '../render/ghost.js';
 import { browserStorage, hasUnseenChanges } from '../changelog.js';
 import type { UiCtx, UiModule } from './context.js';
 import type { CameraViewMode, FlyoutId } from './types.js';
 import { el, kbd, KeyedView, setText } from './dom.js';
 import { mountFleet } from './fleet.js';
+import { mountModePicker, type GameModeId } from './modePicker.js';
 import { mountNetwork } from './network.js';
 import type { PanelHandle } from './panel.js';
 import { mountPresence, presenceView } from './presence.js';
@@ -40,6 +42,7 @@ export const FLYOUT_TITLES: Record<FlyoutId, string> = {
   network: 'Network',
   layers: 'Layers',
   settings: 'Settings',
+  modes: 'Game Modes',
 };
 
 export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): UiModule {
@@ -144,6 +147,18 @@ export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): 
               title: 'Drive from the forklift seat (first person). Turns Lift Mode on while you are in the cab.',
               onClick: () => actions.toggleCabView?.(),
             },
+            {
+              label: 'Daily Ghost',
+              key: 'O',
+              detail: dailyGhostModeLabel(store.ui.dailyGhostMode ?? 'leader'),
+              active: (store.ui.dailyGhostMode ?? 'leader') !== 'off',
+              attrs: { 'data-role': 'menu-daily-ghost-toggle', 'data-act': 'cycle-daily-ghost' },
+              title: 'Cycle Daily Shift ghosts: #1 · My Best · Off (O)',
+              onClick: () => {
+                if (typeof actions.cycleDailyGhostMode === 'function') actions.cycleDailyGhostMode();
+                else store.cycleDailyGhostMode?.();
+              },
+            },
           ],
         ],
         [
@@ -165,6 +180,13 @@ export function mountMenu(menuBtn: HTMLElement, root: HTMLElement, ctx: UiCtx): 
         [
           'Game',
           [
+            {
+              label: 'Modes ▸',
+              active: fly === 'modes',
+              attrs: { 'data-flyout': 'modes', 'data-action': 'open-modes' },
+              title: 'Switch between 3-Min Blitz, Daily Shift, Co-Op Waves, Blitz Heats, Floor Trials, and Shift Commander',
+              onClick: () => actions.setFlyout('modes'),
+            },
             {
               label: 'Wardrobe',
               key: 'U',
@@ -272,7 +294,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
   const close = el('button', { class: 'x', text: '✕', title: 'Close (Esc)', attrs: { type: 'button', 'aria-label': 'Close' } });
   close.addEventListener('click', () => ctx.actions.setFlyout(null));
   root.append(el('div', { class: 'fly-head' }, [title, close]));
-  for (const id of ['fleet', 'drivers', 'value', 'network', 'layers', 'settings'] as FlyoutId[]) {
+  for (const id of ['fleet', 'drivers', 'value', 'network', 'layers', 'settings', 'modes'] as FlyoutId[]) {
     const s = el('div', { class: `fly-section fly-${id}`, attrs: { 'data-flyout-section': id } });
     s.hidden = true;
     sections.set(id, s);
@@ -282,6 +304,17 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
   const presence = mountPresence(sections.get('drivers')!, ctx);
   const value = mountValueChart(sections.get('value')!, ctx);
   const network = mountNetwork(sections.get('network')!, ctx);
+  const resolveMenuMode = (): GameModeId => {
+    const rm = ctx.store.ui.runMode;
+    if (rm === 'daily' || rm === 'coop' || rm === 'heat' || rm === 'commander') return rm;
+    return 'blitz';
+  };
+  const modesPicker = mountModePicker(sections.get('modes')!, {
+    variant: 'compact',
+    activeMode: resolveMenuMode(),
+    weeklyLabel: ctx.store.weeklyTrial?.label,
+    onSelectMode: (mode) => ctx.actions.selectGameMode?.(mode),
+  });
   const panels = [fleet.panel, value.panel, network.panel];
   for (const p of panels) p.setState('open', false);
 
@@ -518,6 +551,12 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
       if (!open) return;
       setText(title, FLYOUT_TITLES[id]);
       for (const [sid, s] of sections) s.hidden = sid !== id;
+      if (id === 'modes') {
+        modesPicker.update({
+          activeMode: resolveMenuMode(),
+          weeklyLabel: store.weeklyTrial?.label,
+        });
+      }
       if (id === 'layers') {
         layersView.render(JSON.stringify(store.layers), () =>
           LAYER_ROWS.map(([k, label, tip]) => {

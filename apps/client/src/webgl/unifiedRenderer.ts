@@ -35,6 +35,7 @@ import {
   type WorldMap,
 } from '@warehouse/sim';
 import type { GuideInfo, RenderGhost, RenderOptions } from '../renderer.js';
+import type { DailyGhostVisual } from '../render/ghost.js';
 import {
   computeRackLiftGaugeLayout,
   type RackLiftController,
@@ -156,6 +157,10 @@ export interface UnifiedRenderOptions extends RenderOptions {
    * 3D headlights and emissive lamps cleanly so the Lights Out floor cone pops.
    */
   darkVisibility?: number;
+  /** Optional Daily Shift live ghost visual (`#1` / `My Best`) rendered in Daily mode. */
+  dailyGhostVisual?: DailyGhostVisual | null;
+  /** Elapsed seconds since the Daily Shift clock started for sampling `dailyGhostVisual`. */
+  dailyGhostElapsedSec?: number;
 }
 
 export interface UnifiedWebGLRendererInit {
@@ -273,23 +278,59 @@ export function computeSmoothShiftTime(
 }
 
 /**
- * Effective nightFactor combining shift lighting, Act 2 `'brownout'` floor crises (bumping to
- * >= 0.68 so headlights, pooled SpotLights, and selective AgX bloom shine while preserving
- * readability), and optional dark Floor Trials visibility.
+ * Effective nightFactor combining shift lighting, Act 2 `'brownout'` floor crises,
+ * Co-Op `'blackout_2x'` mutator darkening (bumping to >= 0.68 so headlights, pooled
+ * SpotLights, and selective AgX bloom shine while preserving readability), and optional
+ * dark Floor Trials visibility.
  */
 export function effectiveNightFactor(
   shiftNightFactor: number,
   darkVisibility?: number,
   crisisKind?: string | null,
+  coopBlackout = false,
 ): number {
   let eff = Number.isFinite(shiftNightFactor) ? Math.max(0, Math.min(1, shiftNightFactor)) : 0;
-  if (crisisKind === 'brownout') {
+  if (crisisKind === 'brownout' || coopBlackout) {
     eff = Math.max(eff, 0.68);
   }
   if (typeof darkVisibility === 'number' && Number.isFinite(darkVisibility) && darkVisibility > 0) {
     eff = Math.max(eff, 0.92);
   }
   return eff;
+}
+
+/**
+ * Pure Fork-Cam Picture-in-Picture rect calculation, clamped at least 8 px above the
+ * right-docked Lift gauge top (`drawDockedLiftGauge`) so the PiP never overlaps the gauge.
+ */
+export function computeForkCamPipRect(
+  vw: number,
+  vh: number,
+  contractsBottom?: number | null,
+): { x: number; y: number; w: number; h: number } {
+  const safeW = Math.max(1, vw);
+  const safeH = Math.max(1, vh);
+  const compact = safeW <= 680;
+  const w = Math.round(Math.min(compact ? 0.42 : 0.24, 360 / safeW) * safeW);
+  let h = Math.round((w * 3) / 4);
+  const x = safeW - w - 16;
+  const baseY = compact ? 96 : 104;
+  const trackH = compact ? 150 : 180;
+  const gaugeCardH = trackH + 30;
+  const gaugeTopY = Math.max(
+    baseY,
+    Math.min(safeH - gaugeCardH - (compact ? 170 : 72), safeH * 0.5 - gaugeCardH / 2 + 60),
+  );
+  const maxAllowedH = gaugeTopY - 24;
+  if (maxAllowedH >= 72 && h > maxAllowedH) {
+    h = Math.floor(maxAllowedH);
+  }
+  let y = baseY;
+  if (typeof contractsBottom === 'number' && Number.isFinite(contractsBottom) && contractsBottom > 0) {
+    y = Math.max(baseY, Math.ceil(contractsBottom) + 12);
+  }
+  const maxY = Math.max(16, Math.min(safeH - h - 84, gaugeTopY - h - 8));
+  return { x, y: Math.min(y, maxY), w, h };
 }
 
 export interface FinishBucketedPrims {
@@ -1630,13 +1671,24 @@ export class UnifiedWebGLRenderer {
     const liftTarget = me && liftOn ? resolveLiftTarget(world, me, g, opts.rackLift) : null;
     const showLift = Boolean(liftTarget && (liftTarget.active || g?.inRange));
 
-    // Read-only shift lighting evaluation (incorporating Act 2 brownout & dark trials).
+    // Read-only shift lighting evaluation (incorporating Act 2 brownout, Co-Op blackout_2x & dark trials).
     const shiftEnabled = frame.visualSettings.shiftLighting;
     const smoothShift = computeSmoothShiftTime(world, frame.smoothT);
     const lighting = computeShiftLighting(smoothShift, world.siteId, shiftEnabled);
     const crisisKind = world.activeCrisis?.kind ?? null;
-    const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind);
-    this.applyLighting(map, world.siteId, lighting, effNight, activeMode, morphT, crisisKind === 'brownout');
+    const coopBlackout = Boolean(
+      world.coopWave?.active && world.coopWave.activeMutators.includes('blackout_2x'),
+    );
+    const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind, coopBlackout);
+    this.applyLighting(
+      map,
+      world.siteId,
+      lighting,
+      effNight,
+      activeMode,
+      morphT,
+      crisisKind === 'brownout' || coopBlackout,
+    );
 
     // Velocity-linked boost intensity (0..1) driving PostFx radial speed-vignette & FOV/zoom kick.
     const meStunned = me ? world.t < (me.stunnedUntil ?? 0) : false;
@@ -2561,21 +2613,18 @@ export class UnifiedWebGLRenderer {
   private pipRect(): { x: number; y: number; w: number; h: number } {
     const compact = this.VW <= 680;
     const w = Math.round(Math.min(compact ? 0.42 : 0.24, 360 / Math.max(1, this.VW)) * this.VW);
-    const h = Math.round((w * 3) / 4);
     const x = this.VW - w - 16;
-    const baseY = compact ? 96 : 104;
-    let y = baseY;
+    let contractsBottom: number | null = null;
     if (typeof document !== 'undefined') {
       const contractsEl = document.getElementById('contracts');
       if (contractsEl && !contractsEl.hidden) {
         const rect = contractsEl.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0 && rect.right > x - 8) {
-          y = Math.max(baseY, Math.ceil(rect.bottom) + 12);
+          contractsBottom = rect.bottom;
         }
       }
     }
-    const maxY = Math.max(baseY, this.VH - h - 84);
-    return { x, y: Math.min(y, maxY), w, h };
+    return computeForkCamPipRect(this.VW, this.VH, contractsBottom);
   }
 
   private renderForkCam(me: Vehicle, p: Pose, r: { x: number; y: number; w: number; h: number }): void {
@@ -2620,7 +2669,7 @@ export class UnifiedWebGLRenderer {
 
   private drawIsoOverlay(
     world: World,
-    opts: RenderOptions,
+    opts: UnifiedRenderOptions,
     me: Vehicle | undefined,
     g: GuideInfo | null,
     frame: PresentationFrame,
@@ -2658,9 +2707,14 @@ export class UnifiedWebGLRenderer {
     // 3. Bot routes.
     if (opts.layers.routes) this.drawRoutes(world, opts, frame);
 
-    // 4. Ghost planner path.
+    // 4. Ghost planner path + Daily Shift live ghosts.
     const showGhost = Boolean(me && opts.layers.ghost && opts.ghost && opts.ghost.points.length >= 2);
     if (showGhost) this.drawGhostPath(opts.ghost!);
+    if (opts.dailyGhostVisual && typeof opts.dailyGhostElapsedSec === 'number') {
+      opts.dailyGhostVisual.drawOnPainter(this.painter, opts.dailyGhostElapsedSec, {
+        reducedMotion: frame.reducedMotion,
+      });
+    }
 
     // 5. Floor Trials floorFx & worldFx callbacks (all 18 levels: ghost trails, putaway slots,
     //    scripted traffic, tumbling pallets, Lights Out fog, ghost forklifts).
@@ -3292,7 +3346,7 @@ export class UnifiedWebGLRenderer {
 
   private drawCabOverlay(
     world: World,
-    opts: RenderOptions,
+    opts: UnifiedRenderOptions,
     me: Vehicle,
     g: GuideInfo | null,
     target: LiftTarget | null,
@@ -3306,6 +3360,12 @@ export class UnifiedWebGLRenderer {
     const VH = this.VH;
     const viewport = { w: VW, h: VH };
     ctx.clearRect(0, 0, VW, VH);
+
+    if (opts.dailyGhostVisual && typeof opts.dailyGhostElapsedSec === 'number') {
+      opts.dailyGhostVisual.drawOnOverlay(ctx, this.projectOverlay, opts.dailyGhostElapsedSec, {
+        viewport,
+      });
+    }
 
     if (g && g.x != null && g.y != null) {
       const col = this.guideColor(g, world, me);

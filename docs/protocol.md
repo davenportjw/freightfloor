@@ -147,10 +147,11 @@ Co-Op Shift Quota Waves Hall of Fame leaderboard across warehouse shards.
 
 **Response (`200`, `CoopHallResponseSchema`)**: `{ entries: CoopHallEntry[], siteId?, updatedAt? }`.
 
-### `GET /api/daily/ghosts[?dayKey=YYYY-MM-DD&publicId=p1_…]`
-Returns the top Daily Ghost recording (`leader`) and optional caller personal best (`myBest`) for the requested UTC day.
+### `GET /api/daily/ghosts[?dayKey=YYYY-MM-DD&clientId=…&publicId=p1_…]` & `POST /api/daily/ghosts`
+Returns or stores compressed 5 Hz Daily Shift ghost recordings (`leader` and caller `myBest`) for the requested UTC day. Always sets `Cache-Control: no-store`, never fabricates placeholder ghosts, and returns real `400` / `503 daily_ghosts_unavailable` errors on invalid payloads or store failure.
 
-**Response (`200`, `DailyGhostsResponseSchema`)**: `{ dayKey, leader: DailyGhostEntry | null, myBest: DailyGhostEntry | null }`.
+- **`GET /api/daily/ghosts`** (`DailyGhostsResponseSchema`): `{ dayKey, leader: DailyGhostEntry | null, myBest: DailyGhostEntry | null }` (`clientId` or `publicId` resolves `myBest`).
+- **`POST /api/daily/ghosts`**: HTTP companion to the `submitDailyGhost` WebSocket message (`{ dayKey, clientId, publicId?, name?, score, deliveries?, track }` with base64url `track <= 24 KB`), keeping the player's highest-scoring valid Daily Shift track for `dayKey`.
 
 ### `POST /api/heats`, `GET /api/heats`, `GET /api/heats/:roomCode`
 Create, list, and inspect Synced Blitz Heat rooms (4–12 char room code, shared seed, synchronized countdown/live/podium phases).

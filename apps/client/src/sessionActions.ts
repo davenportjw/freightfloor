@@ -5,11 +5,20 @@
  * `InputController`, `RackLiftController`, and camera controls without
  * letting UI modules touch WebSocket transport directly.
  */
-import type { ClientMessage, CosmeticLoadout, ForkliftClass, SiteId } from '@warehouse/protocol';
+import type {
+  AgentDirective,
+  ClientMessage,
+  CommanderTruckSpec,
+  CoopMutatorId,
+  CosmeticLoadout,
+  ForkliftClass,
+  SiteId,
+} from '@warehouse/protocol';
 import { flatPathFlag } from '@warehouse/sim';
 import { cabTouchDirs } from './fpv/cabMath.js';
 import type { InputController } from './input.js';
 import { isStaleJoin, type NetClient } from './net.js';
+import { dailyGhostModeLabel, type DailyGhostMode } from './render/ghost.js';
 import type { RenderLayers } from './renderer.js';
 import { resumeInputError, saveResumeCode } from './resumeCode.js';
 import type { ClientStore } from './state.js';
@@ -20,6 +29,7 @@ import { todayDaily } from './ui/daily.js';
 import { dcActionId, dcCanPick } from './ui/dispatchersCall.js';
 import { cycleIndex } from './ui/fareChoice.js';
 import { markHelpSeen, type IntroTab } from './ui/help.js';
+import type { GameModeId } from './ui/modePicker.js';
 import type { NoticeKind } from './ui/notify.js';
 import { presenceView } from './ui/presence.js';
 import type { RackLiftController } from './ui/rackLiftMinigame.js';
@@ -59,6 +69,10 @@ export interface SessionActionsDeps {
   /** Optional Wardrobe profile refresh & local horn preview hooks. */
   refreshCosmetics?: () => Promise<void>;
   onPreviewHorn?: (hornId: string) => void;
+  /** Optional Wave 2 mode refresh hooks. */
+  refreshDailyGhosts?: (force?: boolean) => void;
+  refreshCommanderLeaderboard?: () => Promise<void>;
+  onDailyGhostModeChanged?: (mode: DailyGhostMode) => void;
 }
 
 export function createSessionActions(deps: SessionActionsDeps): Actions {
@@ -93,6 +107,9 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     onSoundVolumeChange,
     refreshCosmetics,
     onPreviewHorn,
+    refreshDailyGhosts,
+    refreshCommanderLeaderboard,
+    onDailyGhostModeChanged,
   } = deps;
 
   let lastHonkAt = -Infinity;
@@ -330,6 +347,147 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
       store.ui.wardrobeOpen = open;
       if (open) void refreshCosmetics?.();
       store.changed();
+    },
+    showHeatLobby(open: boolean) {
+      store.ui.heatLobbyOpen = open;
+      if (open) {
+        store.ui.helpOpen = false;
+        store.ui.overlay = null;
+        store.ui.flyout = null;
+        store.ui.commanderSetupOpen = false;
+        store.ui.heatLobbyError = null;
+      }
+      store.changed();
+    },
+    showCommanderSetup(open: boolean) {
+      store.ui.commanderSetupOpen = open;
+      if (open) {
+        store.ui.helpOpen = false;
+        store.ui.overlay = null;
+        store.ui.flyout = null;
+        store.ui.heatLobbyOpen = false;
+        store.ui.commanderError = null;
+        void refreshCommanderLeaderboard?.();
+      }
+      store.changed();
+    },
+    dismissCommanderSummary() {
+      if (store.commanderSquad) {
+        store.ui.commanderSummaryDismissedAt = store.commanderSquad.runEndsAt;
+      }
+      store.changed();
+    },
+    closeCommanderModal() {
+      if (store.ui.commanderSetupOpen) {
+        store.ui.commanderSetupOpen = false;
+      } else if (store.commanderSquad?.finished) {
+        store.ui.commanderSummaryDismissedAt = store.commanderSquad.runEndsAt;
+      }
+      store.changed();
+    },
+    startCoopWave() {
+      store.ui.runMode = 'coop';
+      send({ type: 'startCoopWave' });
+      store.changed();
+    },
+    voteCoopPerk(mutator: CoopMutatorId) {
+      send({ type: 'voteCoopPerk', mutator });
+    },
+    joinHeatRoom(roomCode: string) {
+      const clean = roomCode.trim().toUpperCase();
+      if (!clean) return;
+      store.ui.heatLobbyError = null;
+      store.ui.runMode = 'heat';
+      send({ type: 'joinHeatRoom', roomCode: clean });
+      store.changed();
+    },
+    leaveHeatRoom() {
+      send({ type: 'leaveHeatRoom' });
+      store.heatRoom = null;
+      store.ui.heatLobbyError = null;
+      store.changed();
+    },
+    startHeatRoom(roomCode: string) {
+      const clean = roomCode.trim().toUpperCase();
+      if (!clean) return;
+      store.ui.heatLobbyError = null;
+      send({ type: 'startHeatRoom', roomCode: clean });
+      store.changed();
+    },
+    startCommanderRun(trucks: CommanderTruckSpec[]) {
+      store.ui.commanderError = null;
+      store.ui.commanderSetupOpen = false;
+      store.ui.commanderSummaryDismissedAt = null;
+      store.ui.runMode = 'commander';
+      rackLift.cancel(store.myVehicle());
+      input.reset();
+      send({ type: 'startCommanderRun', trucks });
+      store.changed();
+    },
+    commanderOrder(vid: string, directive: AgentDirective) {
+      send({ type: 'commanderOrder', vid, directive });
+    },
+    submitDailyGhost(dayKey: string, track: string) {
+      send({ type: 'submitDailyGhost', dayKey, track }, true);
+    },
+    setDailyGhostMode(mode: DailyGhostMode) {
+      store.setDailyGhostMode(mode);
+      onDailyGhostModeChanged?.(mode);
+    },
+    cycleDailyGhostMode() {
+      const next = store.cycleDailyGhostMode();
+      onDailyGhostModeChanged?.(next);
+      const inDaily = store.myVehicle()?.runMode === 'daily' || store.ui.runMode === 'daily';
+      notify(
+        'hint',
+        inDaily
+          ? `Daily Ghost: ${dailyGhostModeLabel(next)}`
+          : `Daily Ghost set to ${dailyGhostModeLabel(next)} (shown during Daily Shift).`,
+      );
+    },
+    selectGameMode(mode: GameModeId) {
+      store.ui.overlay = null;
+      store.ui.flyout = null;
+      if (mode === 'trials') {
+        if (typeof window !== 'undefined' && typeof window.location?.assign === 'function') {
+          window.location.assign('/trials.html');
+        }
+        return;
+      }
+      if (mode === 'heat') {
+        markHelpSeen(safeStorage());
+        actions.showHeatLobby?.(true);
+        return;
+      }
+      if (mode === 'commander') {
+        markHelpSeen(safeStorage());
+        actions.showCommanderSetup?.(true);
+        return;
+      }
+      if (mode === 'coop') {
+        markHelpSeen(safeStorage());
+        store.ui.helpOpen = false;
+        store.ui.runMode = 'coop';
+        if (!store.isDriving() && store.welcomed && store.you) {
+          actions.driveFromFloor();
+        }
+        actions.startCoopWave?.();
+        store.changed();
+        return;
+      }
+      // 'blitz' or 'daily'
+      actions.setRunMode(mode);
+      if (mode === 'daily') {
+        refreshDaily(true);
+        refreshDailyGhosts?.(true);
+      }
+      if (store.ui.helpOpen) {
+        actions.startDriving?.();
+      } else if (store.myVehicle()?.runFinished || store.evictedReason !== null) {
+        actions.retryNewRun(mode);
+      } else if (!store.isDriving() && store.welcomed && store.you) {
+        actions.driveFromFloor();
+      }
     },
     refreshCosmetics() {
       void refreshCosmetics?.();
@@ -569,7 +727,10 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     },
     setRunMode(mode) {
       store.ui.runMode = mode;
-      if (mode === 'daily') refreshDaily();
+      if (mode === 'daily') {
+        refreshDaily();
+        refreshDailyGhosts?.();
+      }
       const me = store.myVehicle();
       if (me) me.runMode = mode;
       send({ type: 'setRunMode', mode }, true);

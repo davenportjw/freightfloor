@@ -64,6 +64,10 @@ export interface WsRouterDeps {
   getRunAiLog: () => RunAiLog | null;
   /** Invoked whenever `welcome` lands (for syncing `document.body.dataset.site`, etc.). */
   onSiteChanged?: (siteId: SiteId) => void;
+  /** Optional hook invoked after `welcome` is applied (e.g. `?room=XXXX` auto-join & Daily ghost fetch). */
+  onWelcome?: () => void;
+  /** Optional hook invoked after `delta` is applied (e.g. 5 Hz Daily ghost sampling & Commander debrief sync). */
+  onDelta?: () => void;
   /** Optional hook invoked for each incoming `SimEvent` in a `delta` (particles, audio, etc.). */
   onSimEvent?: (ev: SimEvent, nowMs: number) => void;
 }
@@ -96,6 +100,8 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
     pollNetwork,
     getRunAiLog,
     onSiteChanged,
+    onWelcome,
+    onDelta,
     onSimEvent,
   } = deps;
 
@@ -173,6 +179,7 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
         maybeAutoKeep();
         checkRunEnd();
         startDrivingIfPending();
+        onWelcome?.();
         void pollNetwork();
         break;
       }
@@ -204,6 +211,7 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
         noteMyOrders();
         maybeAutoKeep();
         checkRunEnd();
+        onDelta?.();
         break;
       }
       case 'brainDecision': {
@@ -265,7 +273,16 @@ export function createWsMessageRouter(deps: WsRouterDeps): (msg: ServerMessage) 
           store.changed();
           break;
         }
-        notify(errorKind(store.hudMode(), Date.now(), getLastOrderAt()), serverErrorText(msg.code, msg.message));
+        const errMsg = serverErrorText(msg.code, msg.message);
+        notify(errorKind(store.hudMode(), Date.now(), getLastOrderAt()), errMsg);
+        if (store.ui.heatLobbyOpen && /heat|room|rate_limited|full/i.test(`${msg.code} ${msg.message}`)) {
+          store.ui.heatLobbyError = errMsg;
+          store.changed();
+        }
+        if (store.ui.commanderSetupOpen && /commander|squad|capacity|rate_limited/i.test(`${msg.code} ${msg.message}`)) {
+          store.ui.commanderError = errMsg;
+          store.changed();
+        }
         // Any server refusal (incl. internal_error / spectator_forbidden / vehicle_changed) answers
         // an in-flight Co-Pilot command: it will not echo. Exclude unrelated cooldown rate limits
         // (e.g. honk/cosmetics/chassis spam) so they don't cancel a pending Co-Pilot command.

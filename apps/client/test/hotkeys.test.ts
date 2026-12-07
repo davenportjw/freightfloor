@@ -128,6 +128,9 @@ describe('hotkeys: docs/gameplay.md ⇄ HOTKEYS ⇄ resolveHotkey', () => {
     expect(resolveHotkey(eventFor('P'), LIVE_CTX)).toBe('cabView');
     expect(resolveHotkey(eventFor('X'), LIVE_CTX)).toBe('honk');
     expect(resolveHotkey(eventFor('X'), FLOOR_CTX)).toBeNull();
+    expect(resolveHotkey(eventFor('O'), LIVE_CTX)).toBe('dailyGhost');
+    expect(resolveHotkey(eventFor('O'), FLOOR_CTX)).toBeNull();
+    expect(resolveHotkey(eventFor('G'), LIVE_CTX)).toBe('agentDesigner');
     expect(resolveHotkey(eventFor('U'), LIVE_CTX)).toBe('wardrobe');
     expect(resolveHotkey(eventFor('U'), FLOOR_CTX)).toBe('wardrobe');
     expect(resolveHotkey(eventFor('U'), { ...LIVE_CTX, wardrobeOpen: true })).toBe('wardrobe');

@@ -4,6 +4,8 @@
  */
 import type {
   AgentDirective,
+  CommanderTruckSpec,
+  CoopMutatorId,
   CosmeticLoadout,
   DifficultyLevel,
   DispatchParams,
@@ -13,9 +15,11 @@ import type {
   SiteId,
 } from '@warehouse/protocol';
 import type { CameraViewMode, ClientStore, DriveCameraMode } from '../state.js';
+import type { DailyGhostMode } from '../render/ghost.js';
 import type { RenderLayers } from '../renderer.js';
 import type { DrawerTab, FlyoutId, LeaderboardModalTab, NoticeKind, UiOverlay } from './types.js';
 import type { IntroTab } from './help.js';
+import type { GameModeId } from './modePicker.js';
 
 export interface Actions {
   select(vid: string | null): void;
@@ -46,6 +50,36 @@ export interface Actions {
   showAgentDesigner(open: boolean): void;
   /** Open or close the Mastery Wardrobe modal (#wardrobeModal). */
   showWardrobe?(open: boolean): void;
+  /** Open or close the Synced Blitz Heats modal (#heatLobbyModal). */
+  showHeatLobby?(open: boolean): void;
+  /** Open or close the Shift Commander Squad Setup modal (#commanderModal). */
+  showCommanderSetup?(open: boolean): void;
+  /** Dismiss a finished Shift Commander debrief modal. */
+  dismissCommanderSummary?(): void;
+  /** Close whichever Shift Commander modal (Setup or Debrief) is open. */
+  closeCommanderModal?(): void;
+  /** Start or join Co-Op Shift Quota Waves (`{ type: 'startCoopWave' }`). */
+  startCoopWave?(): void;
+  /** Vote for a between-wave Co-Op perk mutator (`{ type: 'voteCoopPerk', mutator }`). */
+  voteCoopPerk?(mutator: CoopMutatorId): void;
+  /** Join a Blitz Heat room on the active site (`{ type: 'joinHeatRoom', roomCode }`). */
+  joinHeatRoom?(roomCode: string): void;
+  /** Leave the current Blitz Heat room (`{ type: 'leaveHeatRoom' }`). */
+  leaveHeatRoom?(): void;
+  /** Host starts a 5-second synced countdown for a Blitz Heat room (`{ type: 'startHeatRoom', roomCode }`). */
+  startHeatRoom?(roomCode: string): void;
+  /** Launch a 5-minute Shift Commander run with 3 configured squad trucks (`{ type: 'startCommanderRun', trucks }`). */
+  startCommanderRun?(trucks: CommanderTruckSpec[]): void;
+  /** Issue a live tactical directive to one Shift Commander squad truck (`{ type: 'commanderOrder', vid, directive }`). */
+  commanderOrder?(vid: string, directive: AgentDirective): void;
+  /** Submit a compressed Daily Shift ghost trajectory (`{ type: 'submitDailyGhost', dayKey, track }`). */
+  submitDailyGhost?(dayKey: string, track: string): void;
+  /** Set Daily Shift ghost visibility mode (`'leader' | 'mine' | 'off'`). */
+  setDailyGhostMode?(mode: DailyGhostMode): void;
+  /** Cycle Daily Shift ghost visibility mode (`O` hotkey). */
+  cycleDailyGhostMode?(): void;
+  /** Unified 6-Mode Picker router (`blitz` | `daily` | `coop` | `heat` | `trials` | `commander`). */
+  selectGameMode?(mode: GameModeId): void;
   /** Re-fetch `/api/profile/cosmetics` for the current player. */
   refreshCosmetics?(): void;
   /** Equip a cosmetic loadout (`{ type: 'setCosmetics', cosmetics }`). */

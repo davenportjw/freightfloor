@@ -9,7 +9,9 @@ import {
   getCanonicalBaseSiteId,
   isTimedRun,
   type ClientMessage,
+  type HeatPhase,
   type ServerMessage,
+  type SiteId,
 } from '@warehouse/protocol';
 import {
   blitzLeaderboard,
@@ -17,8 +19,22 @@ import {
   shiftIndex,
   type Vehicle,
 } from '@warehouse/sim';
+import { DailyGhostRecorder } from './dailyGhostRecorder.js';
 import { InputController } from './input.js';
-import { fetchDaily, fetchNetwork, fetchProfileCosmetics, NetClient, type NetStatus } from './net.js';
+import {
+  createHeatRoom,
+  fetchCommanderLeaderboard,
+  fetchDaily,
+  fetchDailyGhosts,
+  fetchHeatRoom,
+  fetchNetwork,
+  fetchProfileCosmetics,
+  fetchWeeklyTrial,
+  isStaleJoin,
+  NetClient,
+  postDailyGhost,
+  type NetStatus,
+} from './net.js';
 import { guardedFrame } from './frameLoop.js';
 import { NetworkPoller } from './networkPoller.js';
 import { blocksDriving } from './ui/modal.js';
@@ -26,7 +42,7 @@ import { WarehouseRenderer, type RenderGhost } from './renderer.js';
 import { PresentationState } from './render/presentationState.js';
 import { Soundscape } from './audio/soundscape.js';
 import type { UnifiedWebGLRenderer } from './webgl/unifiedRenderer.js';
-import { GhostPlanner, ghostPolyline, ghostTarget } from './render/ghost.js';
+import { DailyGhostVisual, GhostPlanner, ghostPolyline, ghostTarget } from './render/ghost.js';
 import {
   ClientStore,
   nextRunDisplayName,
@@ -37,9 +53,12 @@ import {
 } from './state.js';
 import { createSessionActions } from './sessionActions.js';
 import { createWsMessageRouter } from './wsRouter.js';
-import { dailyOf, recordDailyBest } from './ui/daily.js';
+import { createDailyGhostPill, dailyOf, recordDailyBest } from './ui/daily.js';
 import { mountA2ui } from './ui/a2ui.js';
-import { formatDirectiveSummary, mountAgentDesigner } from './ui/agentDesigner.js';
+import { formatDirectiveSummary, mountAgentDesigner, type AgentDesignerModule } from './ui/agentDesigner.js';
+import { mountCommanderHud } from './ui/commanderHud.js';
+import { mountCoopHud } from './ui/coopHud.js';
+import { mountHeatLobbyModal, mountHeatTicker, parseRoomCodeInput } from './ui/heatLobby.js';
 import { offerKey } from './ui/cards.js';
 import { mountChat } from './ui/chat.js';
 import type { UiCtx, UiModule } from './ui/context.js';
@@ -94,6 +113,23 @@ export { applyQuantisedDelta, formatRunDisplayName, nextRunDisplayName, parseRun
 export { reconcilePredictedVehicle } from './input.js';
 
 export const CLIENT_VERSION = 1;
+
+/** Parse an optional `?room=XXXX` query parameter into a normalized Blitz Heat room code. */
+export function parseBootRoomCode(search?: string): string | null {
+  try {
+    const raw =
+      search !== undefined
+        ? search
+        : typeof window !== 'undefined' && window.location
+          ? window.location.search
+          : '';
+    if (!raw) return null;
+    const param = new URLSearchParams(raw).get('room');
+    return param ? parseRoomCodeInput(param) : null;
+  } catch {
+    return null;
+  }
+}
 
 function applyUnifiedViewMode(engine: UnifiedWebGLRenderer, mode: CameraViewMode, nowMs: number): void {
   if (engine.getViewMode() !== mode) {
@@ -195,6 +231,12 @@ function loadClientId(): string {
 function boot(): void {
   const store = new ClientStore();
   let clientId = loadClientId();
+  let pendingRoomCode: string | null = parseBootRoomCode();
+  const dailyGhostRecorder = new DailyGhostRecorder();
+  const dailyGhostVisual = new DailyGhostVisual(store.ui.dailyGhostMode);
+  let submittedDailyGhostKey = '';
+  let lastHeatPhase: HeatPhase | null = null;
+  let lastCommanderFinishedAt: number | null = null;
   let depletedRunVid: string | null = null;
   /** Finished vehicle we are replacing via retryNewRun; its results stay down until the new welcome. */
   let rejoinFinishedVid: string | null = null;
@@ -424,9 +466,80 @@ function boot(): void {
   }
   setInterval(() => {
     if (document.hidden) return;
-    if (store.ui.helpOpen || store.ui.runMode === 'daily' || store.ui.runEnd?.runMode === 'daily') refreshDaily();
+    if (store.ui.helpOpen || store.ui.runMode === 'daily' || store.ui.runEnd?.runMode === 'daily') {
+      refreshDaily();
+      if (store.ui.runMode === 'daily') refreshDailyGhosts();
+    }
   }, DAILY_POLL_MS);
   refreshDaily(true);
+
+  // Daily Shift live ghost tracks (`GET /api/daily/ghosts`): real tracks only, zero fabrication.
+  let dailyGhostsFetchedKey = '';
+  let dailyGhostsFetchedAt = 0;
+  let dailyGhostsInFlight = false;
+  function refreshDailyGhosts(force = false): void {
+    const key = dailyOf(store.myVehicle()).dayKey;
+    const now = Date.now();
+    if (
+      dailyGhostsInFlight ||
+      (!force && dailyGhostsFetchedKey === key && now - dailyGhostsFetchedAt < DAILY_MIN_REFETCH_MS)
+    ) {
+      return;
+    }
+    dailyGhostsInFlight = true;
+    dailyGhostsFetchedKey = key;
+    dailyGhostsFetchedAt = now;
+    void fetchDailyGhosts(key, clientId)
+      .then((res) => {
+        if (res.ok) {
+          store.dailyGhosts = res.data;
+          store.dailyGhostsError = null;
+          dailyGhostVisual.setData(res.data);
+        } else {
+          store.dailyGhostsError = res.error;
+        }
+        store.changed();
+      })
+      .finally(() => {
+        dailyGhostsInFlight = false;
+      });
+  }
+
+  // Commander League leaderboard (`GET /api/commander/leaderboard`): real ranks for debrief modal.
+  async function refreshCommanderLeaderboard(): Promise<void> {
+    const res = await fetchCommanderLeaderboard({ limit: 50, siteId: store.siteId ?? undefined });
+    if (res.ok) {
+      store.commanderLeaderboard = res.data;
+      store.changed();
+    }
+  }
+
+  // Weekly Featured Floor Trial metadata (`GET /api/trials/weekly`) for Mode Picker badge.
+  async function refreshWeeklyTrial(): Promise<void> {
+    const res = await fetchWeeklyTrial();
+    if (res.ok) {
+      store.weeklyTrial = res.data;
+      store.changed();
+    }
+  }
+
+  async function connectAndJoinHeatRoom(targetSiteId: SiteId, roomCode: string): Promise<void> {
+    store.ui.runMode = 'heat';
+    store.ui.heatLobbyError = null;
+    if (store.welcomed && store.siteId === targetSiteId) {
+      actions.joinHeatRoom?.(roomCode);
+      return;
+    }
+    pendingRoomCode = roomCode;
+    try {
+      await net.join(targetSiteId, { roomCode, runMode: 'heat', freshSocket: true });
+    } catch (err) {
+      if (isStaleJoin(err)) return;
+      pendingRoomCode = null;
+      store.ui.heatLobbyError = err instanceof Error ? err.message : String(err);
+      store.changed();
+    }
+  }
 
   // Mastery Wardrobe profile fetch (`GET /api/profile/cosmetics?clientId=...`): surfaces real errors, never mocks unlocks.
   let cosmeticsSeq = 0;
@@ -568,6 +681,11 @@ function boot(): void {
     },
     pollNetwork,
     refreshDaily,
+    refreshDailyGhosts,
+    refreshCommanderLeaderboard,
+    onDailyGhostModeChanged: (mode) => {
+      dailyGhostVisual.setMode(mode);
+    },
     switchHelpTab: (tab) => help.switchTab(tab),
     markIntroDismissedAutoKeep: () => {
       introDismissedAutoKeep = true;
@@ -638,14 +756,206 @@ function boot(): void {
   ];
   const lbModalEl = document.getElementById('leaderboardModal');
   if (lbModalEl) modules.push(mountLeaderboardModal(lbModalEl, ctx));
+  let agentDesigner: AgentDesignerModule | null = null;
   const agentDesignerEl = document.getElementById('agent-designer-modal');
-  if (agentDesignerEl) modules.push(mountAgentDesigner(agentDesignerEl, ctx));
+  if (agentDesignerEl) {
+    agentDesigner = mountAgentDesigner(agentDesignerEl, ctx);
+    modules.push(agentDesigner);
+  }
   const wardrobeEl = document.getElementById('wardrobeModal');
   if (wardrobeEl) modules.push(mountWardrobeModal(wardrobeEl, ctx));
   const touchControlsEl = document.getElementById('touchControls');
   if (touchControlsEl) {
     modules.push(mountTouchControls(touchControlsEl, ctx, () => Boolean(input.held.boost)));
   }
+
+  // ---- Wave 2 Mode HUDs (Co-Op Waves, Daily Ghost Pill, Blitz Heats, Shift Commander) ----
+  const coopHudEl = document.getElementById('coopHud');
+  const coopHud = coopHudEl
+    ? mountCoopHud(coopHudEl, {
+        onVote: (mutator) => actions.voteCoopPerk?.(mutator),
+        onStartCoop: () => actions.startCoopWave?.(),
+        isBlocked: () => store.topLayer() !== null,
+      })
+    : null;
+  if (coopHud && coopHudEl) {
+    modules.push({
+      update() {
+        coopHud.update(store.coopWave ?? store.world.coopWave, store.world.t);
+        document.body.classList.toggle('coop-active', !coopHudEl.hidden);
+      },
+    });
+  }
+
+  const dailyGhostSlotEl = document.getElementById('dailyGhostSlot');
+  if (dailyGhostSlotEl) {
+    const ghostPill = createDailyGhostPill({
+      onSelectMode: (mode) => actions.setDailyGhostMode?.(mode),
+    });
+    dailyGhostSlotEl.replaceChildren(ghostPill.el);
+    modules.push({
+      update() {
+        const driving = store.hudMode() === 'driving';
+        const me = driving ? store.myVehicle() : null;
+        const ov = store.activeOverlay();
+        const show = Boolean(me && me.runMode === 'daily' && ov !== 'results' && ov !== 'pick');
+        dailyGhostSlotEl.hidden = !show;
+        if (!show) return;
+        const key = dailyOf(me).dayKey;
+        ghostPill.update(store.ui.dailyGhostMode, store.dailyGhosts, key);
+      },
+    });
+  }
+
+  const heatLobbyEl = document.getElementById('heatLobbyModal');
+  if (heatLobbyEl) {
+    const heatLobby = mountHeatLobbyModal(heatLobbyEl, {
+      onCreatePrivateRoom: async () => {
+        store.ui.heatLobbyBusy = true;
+        store.ui.heatLobbyError = null;
+        store.changed();
+        try {
+          const res = await createHeatRoom({
+            clientId,
+            siteId: store.siteId ?? undefined,
+            isPublic: false,
+          });
+          if (!res.ok) {
+            store.ui.heatLobbyError = res.error;
+            return;
+          }
+          await connectAndJoinHeatRoom(res.data.room.siteId, res.data.room.roomCode);
+        } finally {
+          store.ui.heatLobbyBusy = false;
+          store.changed();
+        }
+      },
+      onJoinPublicHeat: async () => {
+        store.ui.heatLobbyBusy = true;
+        store.ui.heatLobbyError = null;
+        store.changed();
+        try {
+          const res = await createHeatRoom({
+            clientId,
+            siteId: store.siteId ?? undefined,
+            isPublic: true,
+          });
+          if (!res.ok) {
+            store.ui.heatLobbyError = res.error;
+            return;
+          }
+          await connectAndJoinHeatRoom(res.data.room.siteId, res.data.room.roomCode);
+        } finally {
+          store.ui.heatLobbyBusy = false;
+          store.changed();
+        }
+      },
+      onJoinByCode: async (roomCode) => {
+        store.ui.heatLobbyBusy = true;
+        store.ui.heatLobbyError = null;
+        store.changed();
+        try {
+          const res = await fetchHeatRoom(roomCode);
+          if (!res.ok) {
+            store.ui.heatLobbyError = res.error;
+            return;
+          }
+          await connectAndJoinHeatRoom(res.data.room.siteId, res.data.room.roomCode);
+        } finally {
+          store.ui.heatLobbyBusy = false;
+          store.changed();
+        }
+      },
+      onStartHeat: (roomCode) => actions.startHeatRoom?.(roomCode),
+      onLeaveRoom: () => actions.leaveHeatRoom?.(),
+      onClose: () => actions.showHeatLobby?.(false),
+    });
+    modules.push({
+      update() {
+        heatLobby.update({
+          open: store.ui.heatLobbyOpen,
+          room: store.heatRoom,
+          myPublicId: store.selfPublicId(),
+          worldT: store.world.t,
+          busy: store.ui.heatLobbyBusy,
+          error: store.ui.heatLobbyError,
+          shareOrigin: typeof window !== 'undefined' ? window.location.href : undefined,
+        });
+      },
+    });
+  }
+
+  const heatTickerEl = document.getElementById('heatTicker');
+  if (heatTickerEl) {
+    const heatTicker = mountHeatTicker(heatTickerEl, {
+      onOpenModal: () => actions.showHeatLobby?.(true),
+    });
+    modules.push({
+      update() {
+        heatTicker.update(store.heatRoom, store.selfPublicId(), store.world.t);
+      },
+    });
+  }
+
+  const commanderHudEl = document.getElementById('commanderHud');
+  const commanderModalEl = document.getElementById('commanderModal');
+  if (commanderHudEl && commanderModalEl) {
+    const commanderHud = mountCommanderHud({
+      modalRoot: commanderModalEl,
+      stripRoot: commanderHudEl,
+      agentDesigner,
+      callbacks: {
+        onStartRun: (trucks) => actions.startCommanderRun?.(trucks),
+        onOrder: (vid, directive) => actions.commanderOrder?.(vid, directive),
+        onFocusTruck: (vid) => {
+          actions.select(vid);
+          actions.follow(vid);
+        },
+        onQuickTune: (vid, veh) => {
+          if (!agentDesigner) return;
+          store.ui.agentDesignerOpen = true;
+          agentDesigner.openForSquadTruck({
+            vid,
+            vehicle: veh,
+            onOrder: (targetVid, directive) => actions.commanderOrder?.(targetVid, directive),
+            onClose: () => {
+              store.ui.agentDesignerOpen = false;
+              store.changed();
+            },
+          });
+          store.changed();
+        },
+        onCloseSetup: () => {
+          store.ui.commanderSetupOpen = false;
+          store.changed();
+        },
+        onDismissSummary: () => actions.dismissCommanderSummary?.(),
+        onRunAgain: () => actions.showCommanderSetup?.(true),
+      },
+    });
+    modules.push({
+      update() {
+        const myId = store.selfPublicId();
+        const lb = store.commanderLeaderboard?.leaderboard ?? [];
+        const myEntry = myId ? lb.find((e) => e.publicId === myId) : undefined;
+        const leaderboardRank = myEntry?.rank ?? (myEntry ? lb.indexOf(myEntry) + 1 : null);
+        commanderHud.update({
+          setupOpen: store.ui.commanderSetupOpen,
+          squad: store.commanderSquad,
+          vehicles: store.world.vehicles,
+          nowT: store.world.t,
+          leaderboardRank,
+          error: store.ui.commanderError,
+          focusedVid: store.ui.followVid ?? store.selectedVid,
+        });
+        document.body.classList.toggle(
+          'commander-active',
+          Boolean(store.commanderSquad?.active && !store.commanderSquad.finished),
+        );
+      },
+    });
+  }
+
   modules.push(mountShieldCard(shieldEl, ctx));
   const help = mountHelp(byId('help'), ctx, {
     getCallsign: () => store.you?.name || displayName || 'Assigning…',
@@ -863,6 +1173,32 @@ function boot(): void {
     store.ui.agentDesignerOpen = false;
     store.ui.leaderboardModalOpen = false;
     store.ui.wardrobeOpen = false;
+    store.ui.heatLobbyOpen = false;
+    store.ui.commanderSetupOpen = false;
+    const dailyMeta = me.runMode === 'daily' ? dailyResult(runEndKey, me, finalScore) : undefined;
+    if (me.runMode === 'daily' && runEndKey !== submittedDailyGhostKey) {
+      const rec = dailyGhostRecorder.finish(me, store.world.t);
+      if (rec) {
+        submittedDailyGhostKey = runEndKey;
+        const prevBestScore = store.dailyGhosts?.myBest?.score ?? -1;
+        if (dailyMeta?.isNewBest || prevBestScore < 0 || finalScore >= prevBestScore) {
+          actions.submitDailyGhost?.(rec.dayKey, rec.track);
+          void postDailyGhost({
+            dayKey: rec.dayKey,
+            clientId,
+            ...(store.publicId ? { publicId: store.publicId } : {}),
+            name: currentName,
+            score: finalScore,
+            deliveries,
+            track: rec.track,
+          }).then((res) => {
+            if (res.ok) setTimeout(() => refreshDailyGhosts(true), 600);
+            else notify('error', 'Could not save Daily ghost', res.error);
+          });
+        }
+      }
+      setTimeout(() => refreshDailyGhosts(true), DAILY_AFTER_RUN_MS);
+    }
     store.ui.runEnd = {
       playerName: currentName,
       runNumber,
@@ -883,7 +1219,7 @@ function boot(): void {
       onTimePct,
       ppm,
       runMode: me.runMode ?? store.ui.runMode,
-      ...(me.runMode === 'daily' ? { daily: dailyResult(runEndKey, me, finalScore) } : {}),
+      ...(dailyMeta ? { daily: dailyMeta } : {}),
       ...(me.runTape ? { tape: me.runTape } : {}),
       // The sim ends runs only on the Blitz clock (a flat battery just limps the forklift).
       reason: 'timer',
@@ -981,6 +1317,43 @@ function boot(): void {
     pollNetwork,
     getRunAiLog: runAiLog,
     onSiteChanged: () => syncSiteTheme(),
+    onWelcome: () => {
+      if (pendingRoomCode) {
+        const code = pendingRoomCode;
+        pendingRoomCode = null;
+        store.ui.helpOpen = false;
+        store.ui.heatLobbyOpen = true;
+        actions.joinHeatRoom?.(code);
+        store.changed();
+      }
+      if (store.ui.runMode === 'daily' || store.myVehicle()?.runMode === 'daily') {
+        refreshDailyGhosts(true);
+      }
+    },
+    onDelta: () => {
+      const me = store.isDriving() ? store.myVehicle() : null;
+      if (me && me.runMode === 'daily') {
+        dailyGhostRecorder.sample(me, store.world.t);
+      } else if (dailyGhostRecorder.active && (!me || me.runMode !== 'daily')) {
+        dailyGhostRecorder.reset();
+      }
+      const heatPhase = store.heatRoom?.phase ?? null;
+      if (heatPhase !== lastHeatPhase) {
+        if (heatPhase === 'live' && store.ui.heatLobbyOpen) {
+          store.ui.heatLobbyOpen = false;
+          store.changed();
+        } else if (heatPhase === 'podium' && lastHeatPhase === 'live') {
+          store.ui.heatLobbyOpen = true;
+          store.changed();
+        }
+        lastHeatPhase = heatPhase;
+      }
+      const sq = store.commanderSquad;
+      if (sq?.finished && sq.runEndsAt !== lastCommanderFinishedAt) {
+        lastCommanderFinishedAt = sq.runEndsAt;
+        void refreshCommanderLeaderboard();
+      }
+    },
   });
 
   // ---- render loop --------------------------------------------------------
@@ -1076,29 +1449,59 @@ function boot(): void {
       if (canvas.style.display !== canvasDisplay) canvas.style.display = canvasDisplay;
     }
     const useCab = Boolean(useUnified && cabWanted);
-    const activeRenderer = useUnified && unified ? unified : renderer;
-    activeRenderer.render(
-      store.world,
-      {
-        layers: store.layers,
-        highlightStrategy: store.highlightStrategy,
-        selectedVid: store.selectedVid,
-        myVid: store.hudMode() === 'driving' ? store.renderMyVid() : null,
-        coneMode: store.coneMode,
-        overlays: store.overlays,
-        guide: store.myGuide(),
-        myPose,
-        ghost: store.layers.ghost && me ? ghostFor(me, myPose) : null,
-        myCones: store.coneMode ? (store.floorOrders?.cones.mine ?? []) : undefined,
-        dispatchPreview: store.ui.dispatchOpen
-          ? { sourceZone: store.ui.dispatchDraft.sourceZone, targetBay: store.ui.dispatchDraft.targetBay }
-          : null,
-        rackLiftEnabled,
-        rackLift,
-        driveCameraMode: store.driveCameraMode(),
-      },
-      now,
+    const inDailyGhostRun = Boolean(
+      me && me.runMode === 'daily' && me.runStartedAt != null && !me.runFinished,
     );
+    const dailyGhostElapsedSec =
+      inDailyGhostRun && me && me.runStartedAt != null
+        ? Math.max(0, store.world.t - me.runStartedAt)
+        : undefined;
+    dailyGhostVisual.setMode(store.ui.dailyGhostMode);
+    const renderOpts = {
+      layers: store.layers,
+      highlightStrategy: store.highlightStrategy,
+      selectedVid: store.selectedVid,
+      myVid: store.hudMode() === 'driving' ? store.renderMyVid() : null,
+      coneMode: store.coneMode,
+      overlays: store.overlays,
+      guide: store.myGuide(),
+      myPose,
+      ghost: store.layers.ghost && me ? ghostFor(me, myPose) : null,
+      myCones: store.coneMode ? (store.floorOrders?.cones.mine ?? []) : undefined,
+      dispatchPreview: store.ui.dispatchOpen
+        ? { sourceZone: store.ui.dispatchDraft.sourceZone, targetBay: store.ui.dispatchDraft.targetBay }
+        : null,
+      rackLiftEnabled,
+      rackLift,
+      driveCameraMode: store.driveCameraMode(),
+    };
+    if (useUnified && unified) {
+      unified.render(
+        store.world,
+        {
+          ...renderOpts,
+          ...(inDailyGhostRun
+            ? { dailyGhostVisual, dailyGhostElapsedSec }
+            : {}),
+        },
+        now,
+      );
+    } else {
+      renderer.render(
+        store.world,
+        {
+          ...renderOpts,
+          ...(inDailyGhostRun && dailyGhostElapsedSec !== undefined
+            ? {
+                worldFx: (pt) => {
+                  dailyGhostVisual.drawOnPainter(pt, dailyGhostElapsedSec);
+                },
+              }
+            : {}),
+        },
+        now,
+      );
+    }
     if (motionLog && me) {
       const cam = activeCameraRenderer().cameraSnapshot();
       const p = myPose ?? { x: me.px, y: me.py, a: me.angle };
@@ -1179,6 +1582,7 @@ function boot(): void {
         if (store.ui.helpOpen) help.start();
         break;
       case 'closeAgentDesigner':
+        agentDesigner?.clearSquadTarget();
         actions.showAgentDesigner(false);
         break;
       case 'closeHelp':
@@ -1189,6 +1593,12 @@ function boot(): void {
         break;
       case 'closeWardrobe':
         actions.showWardrobe?.(false);
+        break;
+      case 'closeHeatLobby':
+        actions.showHeatLobby?.(false);
+        break;
+      case 'closeCommanderModal':
+        actions.closeCommanderModal?.();
         break;
       case 'closeOverlay':
         closeOverlay();
@@ -1206,6 +1616,7 @@ function boot(): void {
         actions.takeWheel();
         break;
       case 'agentDesigner':
+        if (store.ui.agentDesignerOpen) agentDesigner?.clearSquadTarget();
         actions.showAgentDesigner(!store.ui.agentDesignerOpen);
         break;
       case 'drawer':
@@ -1249,6 +1660,9 @@ function boot(): void {
         break;
       case 'honk':
         actions.honk?.();
+        break;
+      case 'dailyGhost':
+        actions.cycleDailyGhostMode?.();
         break;
       case 'drive':
         actions.driveFromFloor();
@@ -1347,6 +1761,8 @@ function boot(): void {
       agentDesignerOpen: store.ui.agentDesignerOpen,
       leaderboardModalOpen: store.ui.leaderboardModalOpen,
       wardrobeOpen: store.ui.wardrobeOpen,
+      heatLobbyOpen: store.ui.heatLobbyOpen,
+      commanderSetupOpen: store.isCommanderModalOpen(),
       drawerOpen: store.ui.drawerOpen,
       coneMode: store.coneMode,
       selectedVid: store.selectedVid,
@@ -1403,9 +1819,18 @@ function boot(): void {
   // ---- start --------------------------------------------------------------
   poller.start();
   store.resumeCode = loadResumeCode(safeStorage());
-  if (shouldShowHelpOnBoot(safeStorage())) store.ui.helpOpen = true;
-  updateUi();
-  void net.connect();
+  void refreshWeeklyTrial();
+  if (pendingRoomCode) {
+    store.ui.runMode = 'heat';
+    store.ui.heatLobbyOpen = true;
+    store.ui.helpOpen = false;
+    updateUi();
+    void net.connect(undefined, { roomCode: pendingRoomCode, runMode: 'heat' });
+  } else {
+    if (shouldShowHelpOnBoot(safeStorage())) store.ui.helpOpen = true;
+    updateUi();
+    void net.connect();
+  }
 }
 
 if (typeof document !== 'undefined' && typeof window !== 'undefined' && document.getElementById('world')) {

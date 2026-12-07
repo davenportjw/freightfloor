@@ -26,6 +26,8 @@ export const LAYER_PRIORITY: readonly Exclude<TopLayer, null>[] = [
   'agentDesigner',
   'leaderboard',
   'wardrobe',
+  'heatLobby',
+  'commanderSetup',
   'dispatchersCall',
   'a2ui',
   'chat',
@@ -42,6 +44,10 @@ export interface TopLayerInput {
   leaderboardModalOpen?: boolean;
   /** Mastery Wardrobe modal (`#wardrobeModal`). */
   wardrobeOpen?: boolean;
+  /** Synced Blitz Heats modal (`#heatLobbyModal`). */
+  heatLobbyOpen?: boolean;
+  /** Shift Commander Squad Setup / Debrief modal (`#commanderModal`). */
+  commanderSetupOpen?: boolean;
   /** A Dispatcher's Call minigame card is on screen. */
   dispatchersCallOpen?: boolean;
   /** A (non-minigame) A2UI clarification screen is on screen. */
@@ -56,6 +62,8 @@ export function topLayer(s: TopLayerInput): TopLayer {
   if (s.agentDesignerOpen) return 'agentDesigner';
   if (s.leaderboardModalOpen) return 'leaderboard';
   if (s.wardrobeOpen) return 'wardrobe';
+  if (s.heatLobbyOpen) return 'heatLobby';
+  if (s.commanderSetupOpen) return 'commanderSetup';
   if (s.dispatchersCallOpen) return 'dispatchersCall';
   if (s.a2uiOpen) return 'a2ui';
   if (ov === 'chat' || ov === 'standings' || ov === 'menu') return ov;
@@ -74,6 +82,8 @@ export function blocksDriving(layer: TopLayer): boolean {
     layer === 'pick' ||
     layer === 'agentDesigner' ||
     layer === 'leaderboard' ||
-    layer === 'wardrobe'
+    layer === 'wardrobe' ||
+    layer === 'heatLobby' ||
+    layer === 'commanderSetup'
   );
 }

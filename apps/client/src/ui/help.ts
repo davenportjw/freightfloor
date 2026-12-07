@@ -13,6 +13,7 @@ import { forkliftIcon } from './forkliftIcon.js';
 import { createFocusTrap, type TrapContainer } from './focusTrap.js';
 import type { StorageLike } from './panel.js';
 import { dailyBest, dailyLeaderText, dailyResetText, dailyYouText, todayDaily } from './daily.js';
+import { mountModePicker, type GameModeId } from './modePicker.js';
 import { CHANGE_KIND_LABEL, CHANGELOG, formatReleaseDate, hasUnseenChanges, markChangelogSeen } from '../changelog.js';
 
 export const HELP_SEEN_KEY = 'warehouse.help.seen';
@@ -759,6 +760,40 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
   };
   syncRackLiftHelp(ctx.store.isRackLiftEnabled(), isTouchControlsEnvironment(opts.isMobile));
 
+  // ---- Unified 6-Mode Picker inside #help (Run 1 "Start driving →" CTA remains pinned below) ----
+  const modePickerSlot = el('div', {
+    class: 'intro-mode-picker',
+    attrs: { id: 'modePickerSlot', 'data-role': 'mode-picker-slot' },
+  });
+  const resolveActiveGameMode = (): GameModeId => {
+    const rm = ctx.store.ui.runMode;
+    if (rm === 'daily' || rm === 'coop' || rm === 'heat' || rm === 'commander') return rm;
+    return 'blitz';
+  };
+  const modePicker = mountModePicker(modePickerSlot, {
+    variant: 'grid',
+    storage: opts.storage,
+    activeMode: resolveActiveGameMode(),
+    weeklyLabel: ctx.store.weeklyTrial?.label,
+    onSelectMode: (mode) => {
+      if (typeof ctx.actions.selectGameMode === 'function') {
+        ctx.actions.selectGameMode(mode);
+        return;
+      }
+      if (mode === 'blitz' || mode === 'daily') {
+        if (typeof ctx.actions.setRunMode === 'function') ctx.actions.setRunMode(mode);
+        else ctx.store.ui.runMode = mode;
+        tryEnterFloor();
+      }
+    },
+  });
+  const modePickerSection = el('div', { class: 'intro-mode-picker-wrap', attrs: { 'data-role': 'intro-mode-picker' } }, [
+    el('div', { class: 'intro-mode-picker-head' }, [
+      el('span', { class: 'sub', text: 'Game Modes' }),
+    ]),
+    modePickerSlot,
+  ]);
+
   const playPane = el(
     'section',
     { class: 'intro-pane', attrs: { 'data-pane': 'rules', role: 'region', 'aria-label': 'How to Play' } },
@@ -777,6 +812,7 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
         chargeChip,
       ]),
       el('p', { class: 'intro-goal' }, ['Out-ship the AI forklifts and finish the shift ', b('#1'), '.']),
+      modePickerSection,
       el(
         'aside',
         { class: 'intro-agent-banner', attrs: { 'data-role': 'intro-agent-banner' } },
@@ -1585,6 +1621,10 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       syncCabViewHelp();
       syncChassisHelp();
       syncDailyHelp();
+      modePicker.update({
+        activeMode: resolveActiveGameMode(),
+        weeklyLabel: ctx.store.weeklyTrial?.label,
+      });
       syncSpinup();
       const pending = Boolean(ctx.store.ui.pendingDrive);
       const label = introStartLabel(pending);

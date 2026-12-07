@@ -263,13 +263,15 @@ The HUD has two layouts, chosen automatically (`hudMode` in `apps/client/src/ui/
 - **Forklift Up / Rotate Floor (`'headingUp'`)**: While driving, your forklift stays pointed straight up (`-sy`) on screen and steering rotates the warehouse floor orientation beneath you (`cam.rot = -3π/4 - angle`) around your forklift's world focus point while keeping all 3D vertical extrusions (`z`) upright. The camera also looks ahead: your forklift is anchored in the lower quarter of the screen (`HEADING_UP_ANCHOR_Y = 0.78` of viewport height, eased when toggling) so most of the view shows what is in front of you rather than behind. Returning to Floor view smoothly restores `cam.rot = 0`.
 - Players can switch modes at any time by pressing **`R`**, clicking the **`R` Fixed floor / Forklift up** button in `#dash`, toggling **🧭 Drive Camera** on the `#help` Intro page (`[data-role="intro-drive-camera"]`), or using **☰ → View → Drive camera (`R`)** and **☰ → Settings → Camera**. Persisted in `localStorage['warehouse.camera.driveMode']` and configurable via `?driveCamera=headingUp` (or `?camera=rotate`).
 
-**Cab View (first person, `cabView`, default off)**:
-- Toggle with **`P`**, **☰ → View → Cab View**, **☰ → Settings → Camera → Cab View**, or **🪑 Cab View** on the `#help` Intro page (`[data-role="intro-cab-view"]`). Persisted in `localStorage['warehouse.camera.cabView']`; `?view=cab|iso` (or `?cab=1|0`) overrides. Cab View only draws while you drive. Floor mode always uses the iso view.
-- The camera sits at the operator seat looking down the mast on the unified Three.js WebGL stage (`apps/client/src/webgl/unifiedRenderer.ts`), transitioning smoothly via a 450 ms `CameraMorph` (instant under `prefers-reduced-motion`). Under `?gfx=2d` or without WebGL, the client uses the lean Canvas2D fallback and shows a "Cab View unavailable" error if Cab View is requested without WebGL.
-- The world uses the same shapes and site palettes as the iso view: racks, structs, pallets, dock rigs and forklifts are recorded from the same scenery builders (`drawRack`, `drawCargoItem`, `rigParts`, `vehicleParts`, …) into instanced 3D boxes.
-- Controls: keyboard tank steering is unchanged (W/S throttle, A/D steer). In the cab, the touch stick is **throttle + steer** (up = go, sideways = turn) instead of an absolute direction. The camera turns with the truck, so an absolute `moveAngle` would keep re-aiming as you turn.
-- Drag the cab view (mouse or one finger) to look around. Release, and it springs back down the mast. Nearby rival callsigns and battery bars follow the **Labels** layer.
-- **Lift Mode is forced on while in the cab** (`store.isRackLiftActive()`). While lifting, the head tilts up toward the forks. A **fork laser** turns green or amber when your blades are in the perfect or clean window. Translucent **tolerance slabs** on the target rack face show the server's exact windows. A **Fork Cam** picture-in-picture rides the carriage. A docked mast gauge sits at the right edge. With `prefers-reduced-motion`, there is no tilt and no Fork Cam.
+- **Cab View (first person, `cabView`, default off)**:
+  - Toggle with **`P`**, **☰ → View → Cab View**, **☰ → Settings → Camera → Cab View**, or **🪑 Cab View** on the `#help` Intro page (`[data-role="intro-cab-view"]`). Persisted in `localStorage['warehouse.camera.cabView']`; `?view=cab|iso` (or `?cab=1|0`) overrides. Cab View only draws while you drive. Floor mode always uses the iso view.
+  - The camera sits at the operator seat looking down the mast on the unified Three.js WebGL stage (`apps/client/src/webgl/unifiedRenderer.ts`), transitioning smoothly via a 450 ms `CameraMorph` (instant under `prefers-reduced-motion`). Under `?gfx=2d` or without WebGL, the client uses the lean Canvas2D fallback and shows a "Cab View unavailable" error if Cab View is requested without WebGL.
+  - The world uses the same shapes and site palettes as the iso view: racks, structs, pallets, dock rigs and forklifts are recorded from the same scenery builders (`drawRack`, `drawCargoItem`, `rigParts`, `vehicleParts`, …) into instanced 3D boxes.
+  - Controls: keyboard tank steering is unchanged (W/S throttle, A/D steer). In the cab, the touch stick is **throttle + steer** (up = go, sideways = turn) instead of an absolute direction. The camera turns with the truck, so an absolute `moveAngle` would keep re-aiming as you turn.
+  - Drag the cab view (mouse or one finger) to look around. Release, and it springs back down the mast. Nearby rival callsigns and battery bars follow the **Labels** layer.
+  - **Lift Mode is forced on while in the cab** (`store.isRackLiftActive()`). While lifting, the head tilts up toward the forks. A **fork laser** turns green or amber when your blades are in the perfect or clean window. Translucent **tolerance slabs** on the target rack face show the server's exact windows. A **Fork Cam** picture-in-picture rides the carriage (clamped cleanly above the docked mast gauge at the right edge so the two never overlap). With `prefers-reduced-motion`, there is no tilt and no Fork Cam.
+- **Chase Cam (third-person follow, `chaseView`, default off)**:
+  - Toggle with **`K`**, **☰ → View → Chase Cam (`K`)**, or **☰ → Settings → Camera**. Places a perspective camera behind and slightly above your forklift so you can read aisle corners and load sway directly while driving on the WebGL stage (automatically returns to Iso in Floor view).
 
 On mobile and iPad touch devices (`pointer: coarse`), the Drive HUD displays a virtual thumbstick (`#touchStick`) and action cluster (`#touchActions`). Pulling the thumbstick in any screen direction converts the drag vector through the 2:1 isometric inverse projection (`screenVectorToWorldAngle` -> `moveAngle`, accounting for `cam.rot` in `headingUp` mode so pushing up always drives straight ahead) so the forklift smoothly turns toward that direction on the board and drives forward (`speedNow >= 0`), sliding along aisle walls on diagonal contact without backing up in reverse. Keyboard `WASD` / arrow keys continue to use classic tank controls.
 
@@ -280,7 +282,7 @@ There is no toast stack. Each event or client notice goes to exactly one place, 
 | What | Drive | Floor |
 |---|---|---|
 | Your own scoring / run events (fare rating, combo reset, trailer closed, crazy stop, order reserved, contract done / failed, crash, skid, contract poached, run over) | World popup over your forklift (the contracts card flashes the row that progressed) | Feed (run over: the floor banner) |
-| Things you must act on: low / flat battery, a spill within 4 tiles, your own interact hints, server refusals and errors, Co-Pilot / floor commands that were not executed | **Alert line** (`#alert`) under the objective: one at a time, newest wins, clears after ~4 s (errors ~5 s). Battery / spill alerts are raised when the condition starts and keep live text; the same condition re-raises only after it has been gone for 30 s (`COND_REARM_MS`), so a spill at the edge of the radius doesn't keep re-popping | Feed |
+| Things you must act on: low / flat battery, a spill within 4 tiles, your own interact hints, server refusals and errors, Co-Pilot / floor commands that were not executed, floor-wide Co-Op Wave / Synced Heat / Mid-Shift Crisis announcements, and your own Shift Commander run start/end | **Alert line** (`#alert`) under the objective: one at a time, newest wins, clears after ~4 s (errors ~5 s). Battery / spill alerts are raised when the condition starts and keep live text; the same condition re-raises only after it has been gone for 30 s (`COND_REARM_MS`), so a spill at the edge of the radius doesn't keep re-popping | Feed |
 | Surge relocation offer | Alert line with **Relocate** / ✕ (8 s) | Relocation pill (`#reloc`) |
 | Floor-order refusals (an error within 3 s of a Floor order, a floor-wide hint such as "No free rack slot for a P0", or pressing a disabled order key) | — | One transient line above the orders bar (`#orderNote`, the cone-hint spot), ~4 s |
 | Everything else: other trucks' deliveries, trailers, poaching between others, transfers, other players' run results, status notes ("Sent: …", "Resumed …") | Dropped | Feed (deduped by text, at most 3) |
@@ -306,9 +308,9 @@ The menu (`#menu`) opens flyouts beside it:
 | Group | Items |
 |---|---|
 | Floor | **Team Standings** (`B`) · Fleet · Drivers (online count) · Value created · Network (live sites, Switch) |
-| View | Layers ▸ (Routes · Traffic heat · Labels · Ghost planner) · Day history (`H`, the drawer) · HUD Full / Minimal (`V`) · Drive camera (`R`, `Fixed floor` / `Forklift up`) · Cab View (`P`, first person) |
+| View | Layers ▸ (Routes · Traffic heat · Labels · Ghost planner) · Day history (`H`, the drawer) · HUD Full / Minimal (`V`) · Drive camera (`R`, `Fixed floor` / `Forklift up`) · Chase Cam (`K`, 3rd-person follow) · Cab View (`P`, first person) · Daily Ghost (`O`, `#1 · My Best · Off`) |
 | Co-Pilot | Tune Co-Pilot (`G`, Co-Pilot & Agent Designer modal) |
-| Game | Settings (Camera, Visuals & Sound, Gameplay) · Leaderboard & awards (`L`) · How to play (`?`) · What's new |
+| Game | **Modes ▸** (Unified 6-Mode Picker: Blitz, Daily, Co-Op Waves, Blitz Heats, Floor Trials, Shift Commander) · **Wardrobe** (`U`, Mastery Wardrobe) · Settings (Camera, Visuals & Sound, Gameplay) · Leaderboard & awards (`L`) · How to play (`?`) · What's new |
 
 - **Settings (`☰ → Settings`) — Visuals & Sound**:
   - **Shift Lighting** (default **ON**, `localStorage['warehouse.gfx.shiftLighting']`): subtle architectural daylight progression synced read-only to the shard's 480-minute shift clock (morning → midday → golden shift change → cool twilight with forklift headlights, amber beacons, and charger glows, maintaining a `>= 75%` readability floor). Turning it **OFF** locks constant midday daylight.
@@ -319,7 +321,7 @@ The menu (`#menu`) opens flyouts beside it:
 
 - **Team Standings** (`#standFly`, formerly the Strategy board): every AI driving style and the Humans, ranked by orders/hr **per truck** (so a style does not win by headcount), from the server's `stats.board`. Clicking a row highlights that team on the floor.
 - **🏆 Leaderboard & awards** (`[data-action="open-leaderboard-modal"]`, `L`) opens the **Full-Screen Leaderboard & Silly Superlatives** modal (`#leaderboardModal`). It shows Live Shift Standings, Floor Superlatives & Silly Awards, and Cross-Site Network Champions & Shift Hall of Fame.
-- **Intro Page (`#help`)**: opens on boot unless `localStorage['warehouse.help.seen'] === 'skip'` (`shouldShowHelpOnBoot`). Its header includes a GitHub repository icon link (`.intro-github-link` → `https://github.com/davenportjw/freightfloor`), its footer includes a `Powered by Davenporter ↗` pill link (`.intro-powered-link` → `https://davenporter.com`), and it opens on **How to Play** (`[data-pane="rules"]`, step tiles, scoring chips, **🏗️ Lift Mode** toggle, **🧭 Drive Camera** toggle (`Fixed Floor` vs `Forklift Up`), and the **All controls** table). On mobile / coarse-pointer viewports (`isTouchControlsEnvironment`), the Intro Page adapts its step tiles, boost/charge chips, **All controls** table (`TOUCH_CONTROLS`), and Decision Lifecycle matrix to describe the virtual joystick and touch action buttons (`Joystick`, `Boost`, `Pick / Drop / Charge`, `Take #Order`) instead of keyboard shortcuts (`WASD`, `Shift`, `E`, `Q`). A single **🧠 How the AI works** secondary pill button (`[data-intro-tab="ai"]`, `.btn.intro-ai-link`) swaps to The AI Inside (`[data-pane="ai-concepts"]`) and the 🔄 Decision Lifecycle (`[data-pane="decision-lifecycle"]`) stacked, with **← How to Play** (`[data-intro-tab="play"]`, `.btn.intro-back-link`) to go back. **Start driving →** (`[data-action="close-intro"]`, or `Enter`) closes it and puts you in a forklift (`quickDrive()`); pressed before the server's welcome arrives, it shows **Connecting…** and drives as soon as you are connected. No other hotkey fires behind the intro.
+- **Intro Page (`#help`)**: opens on boot unless `localStorage['warehouse.help.seen'] === 'skip'` (`shouldShowHelpOnBoot`). Its header includes a GitHub repository icon link (`.intro-github-link` → `https://github.com/davenportjw/freightfloor`), its footer includes a `Powered by Davenporter ↗` pill link (`.intro-powered-link` → `https://davenporter.com`), and it opens on **How to Play** (`[data-pane="rules"]`, step tiles, scoring chips, **🏗️ Lift Mode** toggle, **🧭 Drive Camera** toggle (`Fixed Floor` vs `Forklift Up`), the **Unified 6-Mode Picker** (`#modePickerSlot`) showing live Floor Trials stars & platinums, and the **All controls** table). On mobile / coarse-pointer viewports (`isTouchControlsEnvironment`), the Intro Page adapts its step tiles, boost/charge chips, **All controls** table (`TOUCH_CONTROLS`), and Decision Lifecycle matrix to describe the virtual joystick and touch action buttons (`Joystick`, `Boost`, `Pick / Drop / Charge`, `Take #Order`) instead of keyboard shortcuts (`WASD`, `Shift`, `E`, `Q`). A single **🧠 How the AI works** secondary pill button (`[data-intro-tab="ai"]`, `.btn.intro-ai-link`) swaps to The AI Inside (`[data-pane="ai-concepts"]`) and the 🔄 Decision Lifecycle (`[data-pane="decision-lifecycle"]`) stacked, with **← How to Play** (`[data-intro-tab="play"]`, `.btn.intro-back-link`) to go back. **Start driving →** (`[data-action="close-intro"]`, or `Enter`) closes it and puts you in a forklift (`quickDrive()`); pressed before the server's welcome arrives, it shows **Connecting…** and drives as soon as you are connected. No other hotkey fires behind the intro.
 - **Resume code**: when the lobby returns `resumeToken` on a human join, the client stores it in `localStorage['warehouse.resumeCode']` and shows it as **Your resume code** with a **Copy** button in the Drivers panel (`[data-role="resume-code"]`). Pasting it into the **Resume** field in the Drivers panel sends it as the join request's `resume`; on success the client adopts the returned `clientId` (a different identity reconnects on a fresh socket). The raw `clientId` in `localStorage['warehouse_client_id']` is a private credential for lobby calls: only the lobby's `JoinResponse.clientId` (fresh join or resume) may replace it, never `welcome.you.clientId` or any other site-sent id (those are publicIds, and the client refuses any `p1_…` value; `apps/client/src/identity.ts`), and it is never displayed. The client keeps `JoinResponse.publicId` to highlight its own `/api/network` leaderboard row (`row.publicId`, falling back to `row.clientId`; then `welcome.you.clientId`). A bare callsign only resumes on the browser that already owns it. A bad code shows the lobby's `invalid_resume_code` message under the field. A `503 queue_unavailable` from `/api/join` is shown in the connection line with the normal reconnect countdown; from `/api/queue*` it raises one **Waiting line unavailable** alert per outage while polling keeps retrying.
 
 ### Floor orders
@@ -339,9 +341,9 @@ The fleet stepper adds or removes AI agents (shared cooldown; only removable age
 
 Hotkeys never fire while you are typing in a text box (the one exception: `Esc` on an A2UI screen closes it). Driving keys are only captured while you are driving. Some keys mean different things in the Drive HUD, the Floor HUD, and the contract pick sheet.
 
-**Single modal policy** (`topLayer` in `apps/client/src/ui/modal.ts`). Exactly one layer is "on top", by this priority: intro (`#help`) > results sheet > contract pick sheet > Agent Designer / Leaderboard / Wardrobe modal > Dispatcher's Call card > A2UI builder > chat / standings / menu. That layer gates every hotkey and the driving keys:
+**Single modal policy** (`topLayer` in `apps/client/src/ui/modal.ts`). Exactly one layer is "on top", by this priority: intro (`#help`) > results sheet > contract pick sheet > Agent Designer / Leaderboard / Wardrobe / Heat Lobby / Shift Commander Setup modal > Dispatcher's Call card > A2UI builder > chat / standings / menu. That layer gates every hotkey and the driving keys:
 
-- **Blocking layers** (intro, results, pick sheet, Agent Designer, Leaderboard, Wardrobe) swallow the driving keys (W A S D / arrows / Shift / Space / E) and get only their own keys: intro `Enter`; results `Enter`; pick sheet `Enter` and `1 2 3`; Agent Designer `G`; Leaderboard `L`; Wardrobe `U`. Keyboard focus is trapped inside the intro, Leaderboard, Wardrobe and results sheet while they are open, and returns to where it was when they close.
+- **Blocking layers** (intro, results, pick sheet, Agent Designer, Leaderboard, Wardrobe, Heat Lobby, Shift Commander Setup) swallow the driving keys (W A S D / arrows / Shift / Space / E) and get only their own keys: intro `Enter`; results `Enter`; pick sheet `Enter` and `1 2 3`; Agent Designer `G`; Leaderboard `L`; Wardrobe `U`; Heat Lobby `Esc`; Shift Commander Setup `Esc`. Keyboard focus is trapped inside the intro, Leaderboard, Wardrobe and results sheet while they are open, and returns to where it was when they close.
 - **In-HUD cards** (Dispatcher's Call card, A2UI builder) let you keep driving, but no other hotkey fires while they are up; `Esc` closes them.
 - Opening the results sheet closes the Agent Designer and Leaderboard. A modal opened on top of a sheet (for example **Full standings** from results) hides that sheet until the modal closes, so `Enter` never acts on a sheet you cannot see.
 
@@ -361,7 +363,8 @@ Hotkeys never fire while you are typing in a text box (the one exception: `Esc` 
 | K | Chase Cam on / off: 3rd-person follow camera behind your forklift (while driving) |
 | P | Cab View on / off: first-person from the forklift seat (while driving; turns Lift Mode on) |
 | X | Honk your equipped forklift horn (only while driving) |
-| 1 2 3 | Contract pick sheet: toggle card 1 / 2 / 3 |
+| O | Cycle Daily Shift ghosts: #1 · My Best · Off (while driving) |
+| 1 2 3 | Contract pick sheet: toggle card 1 / 2 / 3 · Co-Op intermission: vote perk 1 / 2 / 3 |
 | 1 2 3 4 | Floor HUD: Floor orders: 1 ⚡ Rush · 2 ★ P0 · 3 🚧 Cones · 4 📦 Dispatch |
 | B | Floor HUD: open / close Team Standings |
 | G | Open / close Co-Pilot & Agent Designer modal (`#agent-designer-modal`) |
@@ -369,7 +372,7 @@ Hotkeys never fire while you are typing in a text box (the one exception: `Esc` 
 | H | Open / close the day history drawer |
 | L | Toggle Full-Screen Leaderboard & Silly Superlatives modal (`#leaderboardModal`) |
 | U | Open / close the Mastery Wardrobe modal (`#wardrobeModal`) |
-| Esc | Close things only: the top layer first (intro, results, pick sheet, Agent Designer, Leaderboard, Dispatcher's Call card, A2UI screen), then the menu / flyout / dispatch drawer, finish cone placing, hand back an AI vehicle, deselect, or close the drawer (in that order). On the pick sheet it tucks the deal away; on results it means Watch the floor. It never toggles the Co-Pilot (that is `C`). |
+| Esc | Close things only: the top layer first (intro, results, pick sheet, Agent Designer, Leaderboard, Wardrobe, Heat Lobby, Shift Commander Setup, Dispatcher's Call card, A2UI screen), then the menu / flyout / dispatch drawer, finish cone placing, hand back an AI vehicle, deselect, or close the drawer (in that order). On the pick sheet it tucks the deal away; on results it means Watch the floor. It never toggles the Co-Pilot (that is `C`). |
 | ? | Open the Intro & Rules page (`#help`); `Esc` or the close button dismisses it |
 
 This table, the in-app **All controls** table (`HOTKEYS` in `apps/client/src/ui/hotkeys.ts`) and the real key resolver (`resolveHotkey`) are kept in sync by `apps/client/test/hotkeys.test.ts`, which checks in both directions across the Drive, Floor and pick-sheet contexts.
@@ -482,3 +485,95 @@ Keyboard: `W A S D` / arrows to drive, `Shift` to boost, `E` to lift or drop, `R
 | G | Cycle the ghost selector (World #1 → Next to beat → My best → Off) |
 | Enter | Next level (on the result card) |
 | 1–9 | Pick an unlocked level |
+
+### Multi-Site Packs, Platinum Medals, Weekly Featured Trial & Share Codes
+
+Floor Trials expands beyond the 18 Denver Hub (`DEN-1`) levels to **36 handcrafted levels across all four regional warehouses**, plus a **Custom** tab for community share codes:
+
+- **Regional Packs (`packages/sim/src/trialSitePacks.ts`)**:
+  - **DEN-1 — Denver Hub**: 18 core levels (Getting Started 1–6 + Challenges 7–18).
+  - **SLC-2 — Hydroponics Pack**: 6 conservatory levels featuring wet lanes, glass terrariums, and botanical sorting.
+  - **PHX-3 — Cleanroom Pack**: 6 wafer fab levels with slick epoxy lanes, HEPA cone slaloms, timed airlocks, and AGV traffic shuttles.
+  - **ABQ-4 — Kiln Works Pack**: 6 artisan kiln levels combining heavy ceramics, wobbly racks, and a Lights-Out Finale.
+- **Platinum Medals**: Clearing any level with **0 strikes** in **≤ 0.85× par** earns a **Platinum** medal alongside ★★★. Total earned stars and platinums sync to `localStorage['ff.trials.v1']` and surface on the Unified Mode Picker card.
+- **Weekly Featured Trial (`GET /api/trials/weekly`)**: Each UTC week spotlights a regional Floor Trial with a shared cross-player medal leaderboard (`bronze`, `silver`, `gold`, `platinum`).
+- **Custom Trial Share Codes (`ff-t1_<base64url>`)**: Encode and share self-contained custom Floor Trials (`packages/sim/src/trialShareCode.ts`) on any of the four regional maps (`den-1`, `slc-2`, `phx-3`, `abq-4`). Decoded share codes are validated strictly against real map geometry, object caps, and full A* routability before launching.
+
+---
+
+## 9. Driving Depth, Forklift Classes, Mastery & Multiplayer Game Modes
+
+### Tactile Driving Feel & Forklift Classes
+
+Manual forklift driving models rear-steer slip, live inertia-driven cargo stack sway, glancing wall-scrape forgiveness, and a **Near-Miss** surge when threading cleanly past another forklift at speed. Drivers can select one of three **Forklift Classes** (`setChassis`, switchable in Free Range or before a timed run clock starts):
+
+| Class | Speed | Turn Rate | Stack Cap (Upgraded) | Lift Window | Charge Rate | Specialty |
+|---|---|---|---|---|---|---|
+| **Counterbalance** | `1.00×` | `1.00×` | `2` (`3` w/ Heavy Fork) | `1.00×` | `1.00×` | Balanced workhorse with glancing wall-scrape shield |
+| **Reach Truck** | `0.96×` | `1.22×` | `2` (`2`) | `1.35×` | `1.00×` | Tight-turn precision, wide rack-lift windows & narrow-aisle assist |
+| **Speedster** | `1.15×` | `1.08×` | `1` (`1`) | `0.95×` | `1.30×` | Solo sprint chassis with fast battery charging |
+
+### Regional Site Mechanics
+
+Each regional warehouse pairs its layout and cargo theme with a signature floor rule (`packages/sim/src/engine/siteRules.ts`):
+
+- **DEN-1 (Denver Express Hub)**: Balanced concrete grip, elevated Carpool bay pairing (`0.35`), and Express Convoy crisis bias.
+- **SLC-2 (Salt Lake Botanical Conservatory)**: High share of perishable botanicals and periodic highway mist puddles (every `22` game-min, up to 2 active) that kick careless turns.
+- **PHX-3 (Phoenix Silicon Cleanroom)**: Slick epoxy floors (`1.08×` speed, `0.72×` braking, `1.25×` lateral slip) plus timed cleanroom airlock bay windows (`40` game-min cycle, `30` min open, `1.15×` airlock drop bonus).
+- **ABQ-4 (Albuquerque Kiln Works)**: Heavy/fragile artisan freight and the east staging **Kiln Heat Zone** (`x >= 46`), trading `1.25×` battery drain for `1.30×` delivery payouts.
+
+### 3-Act Blitz Pacing & Mid-Shift Floor Crises
+
+Every 3-Minute Blitz naturally unfolds across three acts:
+1. **Act 1 — Opening Deal**: Draft contracts, lock in your forklift class, and build early combo rhythm.
+2. **Act 2 — Mid-Shift Floor Crisis**: Around `55` game-min into a cycle, a shard-wide crisis triggers for `35–45` game-min (`packages/sim/src/engine/crises.ts`):
+   - **Express Convoy**: Two featured outbound bays pay **2×**.
+   - **Grid Brownout**: Warehouse lighting dims while chargers run **1.5×** faster and P0 orders pay **2×**.
+   - **Cross-Dock Surge**: Rapid west-dock inbound drops with a **+15** cross-dock bonus.
+   - **Hazmat Leak**: Highway spills spawn alongside a **+12** Returns (`RET`) bay bonus.
+3. **Act 3 — Last Truck & Buzzer Beater**: Final-stretch urgency with a short grace window to finish a pallet already rolling into its bay.
+
+### Mastery Wardrobe (`U`) & Horns (`X`)
+
+Press **`U`** (or **☰ → Game → Wardrobe**) to open the **Mastery Wardrobe** (`#wardrobeModal`). Earn 18 server-authoritative unlocks across four cosmetic slots (**Livery**, **Operator Hat**, **Beacon**, **Horn**) by hitting real gameplay milestones (deliveries, Blitz score, streak, perfect lifts, near misses, cross-docks, crises cleared, clean shifts, and Floor Trials stars). Loadouts are validated against `GET /api/profile/cosmetics` and equipped via `setCosmetics` — never fabricated on the client. Press **`X`** while driving to honk your equipped horn (`honk`).
+
+### Unified 6-Mode Picker
+
+Available directly on the **Intro Page** (`#help`, alongside How to Play without interrupting Run 1's **Start driving →** flow) and via **☰ → Game → Modes**:
+
+| Mode | Format | How to Enter |
+|---|---|---|
+| **3-Min Blitz** | Solo/live 3-minute scored shift with contracts & crises | Default Run 1 / Mode Picker → Blitz |
+| **Daily Shift** | Seeded daily modifier + cross-shard leaderboard + Ghost Racing | Mode Picker → Daily Shift |
+| **Co-Op Waves** | Shared-floor team wave quotas + intermission mutator votes | Mode Picker → Co-Op Waves (`startCoopWave`) |
+| **Blitz Heats** | Synchronized 3-minute PvP races (public 4-min UTC or `?room=XXXX`) | Mode Picker → Blitz Heats (`#heatLobbyModal`) |
+| **Floor Trials** | 36 solo precision levels across 4 sites + Weekly Trial + Share Codes | Mode Picker → Floor Trials (`/trials.html`) |
+| **Shift Commander** | 5-minute RTS shift commanding a 3-truck AI squad | Mode Picker → Shift Commander (`#commanderModal`) |
+
+### Co-Op Shift Quota Waves (`coop`)
+
+Team up with every active human driver on the shard to clear escalating pallet quotas (`packages/sim/src/engine/coopWaves.ts`):
+- **Wave Quotas & Timers**: Wave 1 starts at a `10`-pallet base quota (`+5` per wave, scaled smoothly by active human driver count) with `90–120` game-min on the wave clock.
+- **Intermission Perk Votes (`1` / `2` / `3`)**: Clearing a wave awards `100 × wave + remaining clock` bonus points and starts an **8-second intermission** where players vote (`voteCoopPerk`, keys `1`/`2`/`3` or clicking `#coopHud`) among 3 randomly offered mutators (up to 3 active simultaneously):
+  - `turbo_chargers` (`2×` charger rate), `overclock_conveyors` (`+25%` conveyor bay bonus), `double_p0` (`2×` P0 spawns & payouts), `blackout_2x` (warehouse floodlights dim to headlight cones with `>= 0.68` night factor for **2×** delivery score), `express_docks` (`+12` cross-dock bonus), and `extra_fork_reach` (`+0.35` tile reach).
+- **Co-Op Hall of Fame**: Completed Co-Op runs record highest wave and team score to `GET /api/coop/hall`.
+
+### Daily Shift Ghost Racing (`daily`)
+
+While driving a **Daily Shift**, race translucent ghost trucks recorded from real runs on the same UTC day:
+- On entering Daily Shift, the client fetches Today's **#1** and your **My Best** ghost tracks via `GET /api/daily/ghosts?dayKey=YYYY-MM-DD&clientId=...` (surfacing real errors cleanly and never fabricating placeholder ghosts).
+- Your own run is sampled at **5 Hz** (`apps/client/src/dailyGhostRecorder.ts`) and uploaded on run finish when it sets or matches your personal best (`submitDailyGhost` WS + `POST /api/daily/ghosts`).
+- Press **`O`** (or click the Daily Ghost pill in `#dailyGhostSlot` / **☰ → View → Daily Ghost**) to cycle **`#1` → `My Best` → `Off`** across Isometric, Chase, and Cab views.
+
+### Synchronized 3-Min Blitz Heats (`heat`)
+
+Compete head-to-head in synchronized 3-minute Blitz races where every entrant starts on the exact same countdown with an identical seeded 3-card opening hand (`packages/sim/src/engine/heats.ts`):
+- **Public & Private Rooms**: Join scheduled public heats (aligned to every **4 minutes UTC**: `:00 / :04 / :08…`) or create a private room (`POST /api/heats`, `2–16` players, default `8`) with a shareable **`?room=XXXX`** link. Opening a `?room=XXXX` URL automatically passes `roomCode` into `POST /api/join`, opens the Heat Lobby modal (`#heatLobbyModal`), and joins the room on `welcome`.
+- **Live Ticker & Podium**: During the 3-minute race, a compact **P1–P8 ticker** (`#heatTicker`) tracks live standings and gap to the leader; at `00:00` the room transitions to a shared podium summary.
+
+### Shift Commander Mode (`commander`)
+
+Step out of the cab and direct a **3-truck autonomous AI squad** for a 5-minute (`300` game-min) tactical shift (`packages/sim/src/engine/commander.ts`):
+- **Squad Setup (`#commanderModal`)**: Pick each of your 3 trucks' chassis (`Counterbalance`, `Reach Truck`, `Speedster`), strategy persona (`Sprinter`, `Hauler`, `Strategist`, `Sentinel`), and optional focus zone/bay, then launch via `startCommanderRun` (up to `2` active commanders per shard, without consuming human driver seats).
+- **Live Floor Command (`#commanderHud`)**: Monitor all 3 squad trucks from the bottom command strip in Floor View and click **Quick Tune** on any truck to open the Agent Designer bound to that vehicle (`commanderOrder`).
+- **Commander League Scoring (`GET /api/commander/leaderboard`)**: Squad score totals deliveries across all 3 trucks plus a **+150** zero-incident bonus (`-40` per squad incident), ranked on the Shift Commander League leaderboard.

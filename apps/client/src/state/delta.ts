@@ -9,12 +9,17 @@ import {
   dequantiseCoord,
   FORKLIFT_CLASSES,
   isTimedRun,
+  RUN_MODES,
   type ActiveCrisis,
   type BayWindow,
+  type CommanderSquadState,
+  type CoopWaveState,
   type ForkliftClass,
   type HeatLayer,
+  type HeatRoomState,
   type OrderDelta,
   type QuantisedVehicleDelta,
+  type RunMode,
   type ValueSample,
   type VehicleDecision,
 } from '@warehouse/protocol';
@@ -252,6 +257,9 @@ export function makeClientVehicle(d: QuantisedVehicleDelta): Vehicle {
     ...(typeof d.nearMissStreak === 'number' ? { nearMissStreak: d.nearMissStreak } : {}),
     ...(d.buzzerGraceUntil !== undefined ? { buzzerGraceUntil: d.buzzerGraceUntil } : {}),
     ...(typeof d.honkAt === 'number' ? { honkAt: d.honkAt } : {}),
+    ...(d.heatRoomCode !== undefined ? { heatRoomCode: d.heatRoomCode } : {}),
+    ...(d.commanderId !== undefined ? { commanderId: d.commanderId } : {}),
+    ...(typeof d.isCommanderSquad === 'boolean' ? { isCommanderSquad: d.isCommanderSquad } : {}),
   };
 }
 
@@ -288,6 +296,37 @@ export function applyBayWindowsDelta(
     next[bayId] = { ...win };
   }
   w.bayWindows = next;
+}
+
+/** Merge incoming `coopWave` (`null` clears; `undefined` leaves current value unchanged). */
+export function applyCoopWaveDelta(w: World, coopWave: CoopWaveState | null | undefined): void {
+  if (coopWave === undefined) return;
+  w.coopWave = coopWave
+    ? {
+        ...coopWave,
+        activeMutators: [...coopWave.activeMutators],
+        voteOptions: [...coopWave.voteOptions],
+        voteCounts: { ...coopWave.voteCounts },
+      }
+    : null;
+}
+
+/** Clone a per-player scoped Blitz Heat room state for immutable store updates. */
+export function cloneHeatRoomState(heatRoom: HeatRoomState | null): HeatRoomState | null {
+  if (!heatRoom) return null;
+  return {
+    ...heatRoom,
+    players: heatRoom.players.map((p) => ({ ...p })),
+  };
+}
+
+/** Clone a per-player scoped Shift Commander squad state for immutable store updates. */
+export function cloneCommanderSquadState(squad: CommanderSquadState | null): CommanderSquadState | null {
+  if (!squad) return null;
+  return {
+    ...squad,
+    squadVids: [...squad.squadVids],
+  };
 }
 
 /**
@@ -374,7 +413,7 @@ export function applyQuantisedDelta(
     if (typeof d.skids === 'number') v.skids = d.skids;
     if (typeof d.palletDrops === 'number') v.palletDrops = d.palletDrops;
     if (typeof d.deliveries === 'number') v.deliveries = d.deliveries;
-    if (d.runMode === 'blitz' || d.runMode === 'freerange' || d.runMode === 'daily') v.runMode = d.runMode;
+    if (d.runMode && (RUN_MODES as readonly string[]).includes(d.runMode)) v.runMode = d.runMode as RunMode;
     if (d.dailyKey !== undefined) v.dailyKey = d.dailyKey;
     if (d.runTape !== undefined) v.runTape = d.runTape;
     if (d.runStartedAt !== undefined) {
@@ -432,6 +471,9 @@ export function applyQuantisedDelta(
     if (d.buzzerGraceUntil !== undefined) v.buzzerGraceUntil = d.buzzerGraceUntil;
     else if (v.buzzerGraceUntil != null && w.t >= v.buzzerGraceUntil) v.buzzerGraceUntil = null;
     if (typeof d.honkAt === 'number') v.honkAt = d.honkAt;
+    if (d.heatRoomCode !== undefined) v.heatRoomCode = d.heatRoomCode;
+    if (d.commanderId !== undefined) v.commanderId = d.commanderId;
+    if (typeof d.isCommanderSquad === 'boolean') v.isCommanderSquad = d.isCommanderSquad;
     if (typeof d.extra === 'boolean') v.extra = d.extra;
     if (d.tactics && typeof d.tactics === 'object') v.tactics = { ...v.tactics, ...d.tactics };
     if (Array.isArray(d.path)) v.path = unflattenPath(d.path);

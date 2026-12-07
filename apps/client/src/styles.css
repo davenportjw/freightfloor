@@ -19,6 +19,10 @@
 @import './styles/modals.css';
 @import './styles/agentDesigner.css';
 @import './styles/wardrobe.css';
+@import './styles/coop.css';
+@import './styles/heats.css';
+@import './styles/modePicker.css';
+@import './styles/commander.css';
 @import './styles/responsive.css';
 
 /* ---- Top-bar HUD geometry & core button/segmented-control primitives (single source of truth) ---- */
@@ -184,4 +188,45 @@
     border-color: var(--blue-d);
     color: #fff;
   }
+
+  /* ---- Wave 2 mode mount placement (clear of existing Drive & Floor HUD) ---- */
+  #heatTicker {
+    position: fixed;
+    left: var(--gap);
+    top: calc(var(--gap) + 56px);
+    z-index: 22;
+    pointer-events: auto;
+  }
+  #heatTicker[hidden] { display: none; }
+
+  body[data-mode='driving'] #coopHud { top: 82px; }
+  body[data-mode='floor'] #coopHud { top: 68px; }
+  body[data-mode='driving'].coop-active .top-stack { top: 158px; }
+
+  .daily-ghost-slot {
+    display: flex;
+    justify-content: center;
+  }
+  .daily-ghost-slot[hidden] { display: none; }
+
+  .intro-mode-picker-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .intro-mode-picker-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .intro-mode-picker-head .sub {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  body.commander-active #orders { display: none; }
 }

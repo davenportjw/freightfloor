@@ -218,7 +218,7 @@ export function createDailyGhostPill(callbacks: DailyGhostPillCallbacks): DailyG
     const b = el('button', {
       class: 'daily-ghost-pill__opt',
       text: dailyGhostModeLabel(m),
-      title: `Show Daily Ghost: ${dailyGhostModeLabel(m)} (G to cycle)`,
+      title: `Show Daily Ghost: ${dailyGhostModeLabel(m)} (O to cycle)`,
       attrs: {
         type: 'button',
         'data-ghost-mode': m,

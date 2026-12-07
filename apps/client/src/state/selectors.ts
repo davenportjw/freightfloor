@@ -245,6 +245,8 @@ export function selectActiveOverlay(state: {
   agentDesignerOpen: boolean;
   leaderboardModalOpen: boolean;
   wardrobeOpen?: boolean;
+  heatLobbyOpen?: boolean;
+  commanderSetupOpen?: boolean;
 }): ActiveOverlay {
   return activeOverlay({
     mode: state.mode,
@@ -252,7 +254,13 @@ export function selectActiveOverlay(state: {
     hand: state.welcomed ? state.hand : null,
     dealMinimizedKey: state.dealMinimizedKey,
     overlay: state.overlay,
-    modalOpen: state.helpOpen || state.agentDesignerOpen || state.leaderboardModalOpen || Boolean(state.wardrobeOpen),
+    modalOpen:
+      state.helpOpen ||
+      state.agentDesignerOpen ||
+      state.leaderboardModalOpen ||
+      Boolean(state.wardrobeOpen) ||
+      Boolean(state.heatLobbyOpen) ||
+      Boolean(state.commanderSetupOpen),
   });
 }
 
@@ -267,6 +275,8 @@ export function selectTopLayer(
     agentDesignerOpen: boolean;
     leaderboardModalOpen: boolean;
     wardrobeOpen?: boolean;
+    heatLobbyOpen?: boolean;
+    commanderSetupOpen?: boolean;
     dispatchersCall: DispatchersCallCard | null;
     activeA2uiOpen: boolean;
   },
@@ -278,6 +288,8 @@ export function selectTopLayer(
     agentDesignerOpen: state.agentDesignerOpen,
     leaderboardModalOpen: state.leaderboardModalOpen,
     wardrobeOpen: state.wardrobeOpen,
+    heatLobbyOpen: state.heatLobbyOpen,
+    commanderSetupOpen: state.commanderSetupOpen,
     dispatchersCallOpen: selectDispatchersCallVisible(state.dispatchersCall, now),
     a2uiOpen: state.activeA2uiOpen,
   });

@@ -13,14 +13,20 @@ import {
   type BoardRow,
   type BrainHealthMessage,
   type CommandEchoMessage,
+  type CommanderLeaderboardResponse,
+  type CommanderSquadState,
+  type CoopHallResponse,
+  type CoopWaveState,
   type CosmeticLoadout,
   type DailyBoardResponse,
+  type DailyGhostsResponse,
   type DeltaMessage,
   type DispatchSourceZone,
   type DispatchTargetBay,
   type EvictionReason,
   type FloorOrdersStatus,
   type ForkliftClass,
+  type HeatRoomState,
   type LeaderboardEntry,
   type Phase,
   type PlayerSessionInfo,
@@ -34,6 +40,7 @@ import {
   type SiteLimits,
   type SiteStatus,
   type VehicleDecision,
+  type WeeklyTrialResponse,
   type WelcomeMessage,
 } from '@warehouse/protocol';
 import {
@@ -63,7 +70,9 @@ import {
   type WorldSnapshotV5,
 } from '@warehouse/sim';
 import type { RenderLayers, RenderVehicleOverlay } from './renderer.js';
+import { cycleDailyGhostMode as advanceDailyGhostMode, type DailyGhostMode } from './render/ghost.js';
 import type { RivalDecision, RunAiLog, ShieldCard } from './ui/aiInsight.js';
+import { loadDailyGhostMode, saveDailyGhostMode } from './ui/daily.js';
 import { fareOfferKey } from './ui/fareChoice.js';
 import {
   DRAWER_TABS,
@@ -85,11 +94,14 @@ import {
   appendSeries,
   applyActiveCrisisDelta,
   applyBayWindowsDelta,
+  applyCoopWaveDelta,
   applyOrdersDelta,
   applyQuantisedDelta,
   ARCHETYPES,
   BRAIN_LOG_CAP,
   brainEntryFromEvent,
+  cloneCommanderSquadState,
+  cloneHeatRoomState,
   createSideState,
   denseHeat,
   EVENT_CAP,
@@ -190,10 +202,13 @@ export {
   appendSeries,
   applyActiveCrisisDelta,
   applyBayWindowsDelta,
+  applyCoopWaveDelta,
   applyOrdersDelta,
   applyQuantisedDelta,
   BRAIN_LOG_CAP,
   brainEntryFromEvent,
+  cloneCommanderSquadState,
+  cloneHeatRoomState,
   createSideState,
   denseHeat,
   EVENT_CAP,
@@ -292,6 +307,20 @@ export interface UiState {
   agentDesignerOpen: boolean;
   /** Mastery Wardrobe modal (#wardrobeModal). */
   wardrobeOpen: boolean;
+  /** Synced Blitz Heats modal (#heatLobbyModal). */
+  heatLobbyOpen: boolean;
+  /** True while a Heat Lobby HTTP action is in flight. */
+  heatLobbyBusy: boolean;
+  /** Last real Heat Lobby error message (null when healthy). */
+  heatLobbyError: string | null;
+  /** Shift Commander Squad Setup modal (#commanderModal). */
+  commanderSetupOpen: boolean;
+  /** Last real Shift Commander error message (null when healthy). */
+  commanderError: string | null;
+  /** `runEndsAt` of the last finished Shift Commander debrief the player dismissed. */
+  commanderSummaryDismissedAt: number | null;
+  /** Daily Shift ghost display preference (`'leader' | 'mine' | 'off'`), persisted. */
+  dailyGhostMode: DailyGhostMode;
   /** Selected forklift chassis class ('counterbalance' | 'reach' | 'speedster'), persisted. */
   chassis: ForkliftClass;
   /** True while waiting for an `agentCommand` response / `commandEcho` from the server. */
@@ -405,6 +434,22 @@ export class ClientStore {
   queue: QueueStatus | null = null;
   /** Today's Daily Shift leaderboard from `GET /api/daily` (null until fetched / on error). */
   dailyBoard: DailyBoardResponse | null = null;
+  /** Today's Daily Shift live ghost tracks from `GET /api/daily/ghosts` (null until fetched / on error). */
+  dailyGhosts: DailyGhostsResponse | null = null;
+  /** Last real Daily ghosts fetch error (never fabricates ghosts on failure). */
+  dailyGhostsError: string | null = null;
+  /** Active Co-Op Shift Quota Wave state from welcome/delta (mirrored on `world.coopWave`). */
+  coopWave: CoopWaveState | null = null;
+  /** Active per-player scoped Blitz Heat room state from welcome/delta. */
+  heatRoom: HeatRoomState | null = null;
+  /** Active per-player scoped Shift Commander squad state from welcome/delta. */
+  commanderSquad: CommanderSquadState | null = null;
+  /** Commander League leaderboard from `GET /api/commander/leaderboard`. */
+  commanderLeaderboard: CommanderLeaderboardResponse | null = null;
+  /** Co-Op Shift Quota Hall of Fame from `GET /api/coop/hall`. */
+  coopHall: CoopHallResponse | null = null;
+  /** Weekly Featured Floor Trial metadata & leaderboard from `GET /api/trials/weekly`. */
+  weeklyTrial: WeeklyTrialResponse | null = null;
   /** Whether to automatically claim the seat as soon as our queue lease becomes 'ready'. */
   autoClaimSeat = true;
   /** Reason the server evicted our driver slot at run end / idle / contention lease expiry. */
@@ -475,6 +520,13 @@ export class ClientStore {
     leaderboardModalTab: 'all',
     agentDesignerOpen: false,
     wardrobeOpen: false,
+    heatLobbyOpen: false,
+    heatLobbyBusy: false,
+    heatLobbyError: null,
+    commanderSetupOpen: false,
+    commanderError: null,
+    commanderSummaryDismissedAt: null,
+    dailyGhostMode: loadDailyGhostMode(typeof window !== 'undefined' ? (() => { try { return window.localStorage; } catch { return null; } })() : null),
     chassis: readChassisPref(),
     agentCommandPending: false,
     lastAgentEcho: null,
@@ -845,8 +897,38 @@ export class ClientStore {
     if (siteChanged) {
       this.brainHealth = null;
       this.phaseInfo = null;
+      this.coopWave = null;
+      this.heatRoom = null;
+      this.commanderSquad = null;
+      ui.heatLobbyError = null;
+      ui.commanderError = null;
     }
     this.changed();
+  }
+
+  /** Set and persist Daily Shift ghost display mode (`'leader' | 'mine' | 'off'`). */
+  setDailyGhostMode(mode: DailyGhostMode): void {
+    this.ui.dailyGhostMode = mode;
+    try {
+      saveDailyGhostMode(typeof window !== 'undefined' ? window.localStorage : null, mode);
+    } catch {
+      /* storage unavailable */
+    }
+    this.changed();
+  }
+
+  /** Cycle Daily Shift ghost display mode (`#1` -> `My Best` -> `Off` -> `#1`). */
+  cycleDailyGhostMode(): DailyGhostMode {
+    const next = advanceDailyGhostMode(this.ui.dailyGhostMode);
+    this.setDailyGhostMode(next);
+    return next;
+  }
+
+  /** True while either Shift Commander Setup or an undismissed post-run Commander Debrief modal is shown. */
+  isCommanderModalOpen(): boolean {
+    if (this.ui.commanderSetupOpen) return true;
+    const sq = this.commanderSquad;
+    return Boolean(sq?.finished && this.ui.commanderSummaryDismissedAt !== sq.runEndsAt);
   }
 
   /** Apply an incoming commandEcho that carries an AgentDirective immediately to our vehicle. */
@@ -906,6 +988,8 @@ export class ClientStore {
       agentDesignerOpen: this.ui.agentDesignerOpen,
       leaderboardModalOpen: this.ui.leaderboardModalOpen,
       wardrobeOpen: this.ui.wardrobeOpen,
+      heatLobbyOpen: this.ui.heatLobbyOpen,
+      commanderSetupOpen: this.isCommanderModalOpen(),
     });
   }
 
@@ -923,6 +1007,8 @@ export class ClientStore {
         agentDesignerOpen: this.ui.agentDesignerOpen,
         leaderboardModalOpen: this.ui.leaderboardModalOpen,
         wardrobeOpen: this.ui.wardrobeOpen,
+        heatLobbyOpen: this.ui.heatLobbyOpen,
+        commanderSetupOpen: this.isCommanderModalOpen(),
         dispatchersCall: this.dispatchersCall,
         activeA2uiOpen: this.activeA2ui !== null,
       },
@@ -1037,6 +1123,22 @@ export class ClientStore {
     if (msg.snapshot && 'bayWindows' in msg.snapshot) {
       applyBayWindowsDelta(restored, msg.snapshot.bayWindows);
     }
+    if (msg.snapshot && 'coopWave' in msg.snapshot) {
+      applyCoopWaveDelta(restored, msg.snapshot.coopWave);
+    }
+    this.coopWave = restored.coopWave ?? null;
+    if (msg.snapshot && 'heatRoom' in msg.snapshot) {
+      this.heatRoom = msg.snapshot.heatRoom ? cloneHeatRoomState(msg.snapshot.heatRoom) : null;
+    } else if (siteChanged) {
+      this.heatRoom = null;
+    }
+    if (msg.snapshot && 'commanderSquad' in msg.snapshot) {
+      this.commanderSquad = msg.snapshot.commanderSquad
+        ? cloneCommanderSquadState(msg.snapshot.commanderSquad)
+        : null;
+    } else if (siteChanged) {
+      this.commanderSquad = null;
+    }
     this.world = restored;
     this.you = msg.you;
     this.myVid = msg.you.vid;
@@ -1127,6 +1229,16 @@ export class ClientStore {
     if (Array.isArray(msg.orders)) applyOrdersDelta(w, msg.orders);
     if (msg.activeCrisis !== undefined) applyActiveCrisisDelta(w, msg.activeCrisis);
     if (msg.bayWindows !== undefined) applyBayWindowsDelta(w, msg.bayWindows);
+    if (msg.coopWave !== undefined) {
+      applyCoopWaveDelta(w, msg.coopWave);
+      this.coopWave = w.coopWave ?? null;
+    }
+    if (msg.heatRoom !== undefined) {
+      this.heatRoom = msg.heatRoom ? cloneHeatRoomState(msg.heatRoom) : null;
+    }
+    if (msg.commanderSquad !== undefined) {
+      this.commanderSquad = msg.commanderSquad ? cloneCommanderSquadState(msg.commanderSquad) : null;
+    }
     if (Array.isArray(msg.hazards)) {
       w.spills = msg.hazards;
       w.hazards = msg.hazards;

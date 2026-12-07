@@ -21,8 +21,24 @@ export const FEED_TTL_MS = 6000;
 
 export type FeedTone = 'good' | 'bad' | 'warn' | 'you' | '';
 
-const GOOD = new Set(['card', 'p0done', 'retune', 'expand', 'deliver', 'delivered', 'shift', 'day']);
-const BAD = new Set(['incident', 'brain_error', 'error', 'crash', 'collision', 'drop']);
+const GOOD = new Set([
+  'card',
+  'p0done',
+  'retune',
+  'expand',
+  'deliver',
+  'delivered',
+  'shift',
+  'day',
+  'coop_wave_start',
+  'coop_wave_clear',
+  'coop_perk_selected',
+  'heat_start',
+  'heat_end',
+  'commander_start',
+  'commander_end',
+]);
+const BAD = new Set(['incident', 'brain_error', 'error', 'crash', 'collision', 'drop', 'coop_wave_fail']);
 const WARN = new Set(['hazard', 'poach', 'preempt', 'rush', 'p0', 'late', 'spill']);
 
 /** Feed tone: my own vehicle → you (teal), else by event type. Decisions / near-misses are skipped. */

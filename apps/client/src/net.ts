@@ -6,6 +6,13 @@
  */
 import type {
   ClientMessage,
+  CommanderLeaderboardResponse,
+  CoopHallResponse,
+  CreateHeatRoomRequest,
+  DailyBoardResponse,
+  DailyGhostsResponse,
+  HeatListResponse,
+  HeatRoomResponse,
   JoinResponse,
   NetworkResponse,
   ProfileCosmeticsResponse,
@@ -13,9 +20,18 @@ import type {
   RunMode,
   ServerMessage,
   SiteId,
-  DailyBoardResponse,
+  WeeklyTrialResponse,
 } from '@warehouse/protocol';
-import { DailyBoardResponseSchema, ProfileCosmeticsResponseSchema } from '@warehouse/protocol';
+import {
+  CommanderLeaderboardResponseSchema,
+  CoopHallResponseSchema,
+  DailyBoardResponseSchema,
+  DailyGhostsResponseSchema,
+  HeatListResponseSchema,
+  HeatRoomResponseSchema,
+  ProfileCosmeticsResponseSchema,
+  WeeklyTrialResponseSchema,
+} from '@warehouse/protocol';
 import { lobbyErrorMessage } from './resumeCode.js';
 
 export const RECONNECT_BASE_MS = 500;
@@ -84,6 +100,8 @@ export interface JoinOptions {
   freshSocket?: boolean;
   runMode?: RunMode;
   resume?: string;
+  /** Optional Synced Blitz Heat room code (`?room=XXXX`) for shard placement affinity. */
+  roomCode?: string;
 }
 
 export interface NetHandlers {
@@ -202,6 +220,7 @@ export class NetClient {
           ...(opts.requeue !== undefined ? { requeue: opts.requeue } : {}),
           ...(opts.spectateOnly !== undefined ? { spectateOnly: opts.spectateOnly } : {}),
           ...(opts.seatLeaseId ? { seatLeaseId: opts.seatLeaseId } : {}),
+          ...(opts.roomCode ? { roomCode: opts.roomCode } : {}),
         }),
         signal: abort.signal,
       }).catch((err: unknown) => {
@@ -435,10 +454,10 @@ export class NetClient {
   }
 
   /** join() with automatic retry/backoff; never throws. */
-  async connect(prefer?: SiteId): Promise<void> {
+  async connect(prefer?: SiteId, opts?: JoinOptions): Promise<void> {
     if (this.joining) return;
     try {
-      await this.join(prefer);
+      await this.join(prefer, opts);
     } catch (err) {
       if (isStaleJoin(err)) return;
       this.scheduleReconnect(err instanceof Error ? err.message : String(err));
@@ -595,6 +614,165 @@ export async function fetchProfileCosmetics(clientId: string): Promise<ProfileCo
     if (!res.ok) return { ok: false, error: `/api/profile/cosmetics ${await readError(res)}` };
     const parsed = ProfileCosmeticsResponseSchema.safeParse(await res.json());
     if (!parsed.success) return { ok: false, error: '/api/profile/cosmetics returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type HeatListFetch = { ok: true; data: HeatListResponse } | { ok: false; error: string };
+export type HeatRoomFetch = { ok: true; data: HeatRoomResponse } | { ok: false; error: string };
+
+/** `GET /api/heats`: active scheduled public Blitz Heat rooms. */
+export async function fetchHeats(): Promise<HeatListFetch> {
+  try {
+    const res = await fetch('/api/heats');
+    if (!res.ok) return { ok: false, error: `/api/heats ${await readError(res)}` };
+    const parsed = HeatListResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/heats returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** `GET /api/heats/:roomCode`: look up a Blitz Heat room and its target shard. */
+export async function fetchHeatRoom(roomCode: string): Promise<HeatRoomFetch> {
+  const clean = roomCode.trim().toUpperCase();
+  if (!clean) return { ok: false, error: 'Room code is required.' };
+  try {
+    const res = await fetch(`/api/heats/${encodeURIComponent(clean)}`);
+    if (!res.ok) return { ok: false, error: `/api/heats/${clean} ${await readError(res)}` };
+    const parsed = HeatRoomResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: `/api/heats/${clean} returned an unexpected payload` };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** `POST /api/heats`: create a private Blitz Heat room or join/create the next public UTC heat slot. */
+export async function createHeatRoom(req: Partial<CreateHeatRoomRequest> = {}): Promise<HeatRoomFetch> {
+  try {
+    const res = await fetch('/api/heats', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    });
+    if (!res.ok) return { ok: false, error: `/api/heats ${await readError(res)}` };
+    const parsed = HeatRoomResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/heats returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type DailyGhostsFetch = { ok: true; data: DailyGhostsResponse } | { ok: false; error: string };
+
+/** `GET /api/daily/ghosts?dayKey=...&clientId=...`: real leader + personal best ghost tracks (never fabricated). */
+export async function fetchDailyGhosts(
+  dayKey: string,
+  clientId?: string | null,
+): Promise<DailyGhostsFetch> {
+  try {
+    const params = new URLSearchParams();
+    if (dayKey) params.set('dayKey', dayKey);
+    if (clientId && clientId.trim()) params.set('clientId', clientId.trim());
+    const qs = params.toString();
+    const res = await fetch(`/api/daily/ghosts${qs ? `?${qs}` : ''}`);
+    if (!res.ok) return { ok: false, error: `/api/daily/ghosts ${await readError(res)}` };
+    const parsed = DailyGhostsResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/daily/ghosts returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface PostDailyGhostInput {
+  dayKey: string;
+  clientId: string;
+  publicId?: string;
+  name: string;
+  score: number;
+  deliveries: number;
+  track: string;
+}
+
+export type PostDailyGhostResult =
+  | { ok: true; saved: boolean }
+  | { ok: false; error: string };
+
+/** `POST /api/daily/ghosts`: upload a compressed Daily Shift ghost track (surfaces real HTTP errors). */
+export async function postDailyGhost(payload: PostDailyGhostInput): Promise<PostDailyGhostResult> {
+  try {
+    const res = await fetch('/api/daily/ghosts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return { ok: false, error: `/api/daily/ghosts ${await readError(res)}` };
+    const body = (await res.json().catch(() => ({}))) as { saved?: boolean };
+    return { ok: true, saved: body.saved !== false };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type CommanderLeaderboardFetch =
+  | { ok: true; data: CommanderLeaderboardResponse }
+  | { ok: false; error: string };
+
+/** `GET /api/commander/leaderboard`: top Shift Commander League scores (real errors surfaced on failure). */
+export async function fetchCommanderLeaderboard(
+  opts: { limit?: number; siteId?: SiteId } = {},
+): Promise<CommanderLeaderboardFetch> {
+  try {
+    const params = new URLSearchParams();
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) params.set('limit', String(Math.floor(opts.limit)));
+    if (opts.siteId) params.set('siteId', opts.siteId);
+    const qs = params.toString();
+    const res = await fetch(`/api/commander/leaderboard${qs ? `?${qs}` : ''}`);
+    if (!res.ok) return { ok: false, error: `/api/commander/leaderboard ${await readError(res)}` };
+    const parsed = CommanderLeaderboardResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/commander/leaderboard returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type WeeklyTrialFetch = { ok: true; data: WeeklyTrialResponse } | { ok: false; error: string };
+
+/** `GET /api/trials/weekly`: current UTC ISO-week Featured Floor Trial & top leaderboard. */
+export async function fetchWeeklyTrial(): Promise<WeeklyTrialFetch> {
+  try {
+    const res = await fetch('/api/trials/weekly');
+    if (!res.ok) return { ok: false, error: `/api/trials/weekly ${await readError(res)}` };
+    const parsed = WeeklyTrialResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/trials/weekly returned an unexpected payload' };
+    return { ok: true, data: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type CoopHallFetch = { ok: true; data: CoopHallResponse } | { ok: false; error: string };
+
+/** `GET /api/coop/hall`: Co-Op Shift Quota Waves Hall of Fame. */
+export async function fetchCoopHall(
+  opts: { limit?: number; siteId?: SiteId } = {},
+): Promise<CoopHallFetch> {
+  try {
+    const params = new URLSearchParams();
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) params.set('limit', String(Math.floor(opts.limit)));
+    if (opts.siteId) params.set('siteId', opts.siteId);
+    const qs = params.toString();
+    const res = await fetch(`/api/coop/hall${qs ? `?${qs}` : ''}`);
+    if (!res.ok) return { ok: false, error: `/api/coop/hall ${await readError(res)}` };
+    const parsed = CoopHallResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return { ok: false, error: '/api/coop/hall returned an unexpected payload' };
     return { ok: true, data: parsed.data };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

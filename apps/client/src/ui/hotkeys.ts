@@ -19,6 +19,8 @@ export type HotkeyAction =
   | 'closeHelp'
   | 'closeLeaderboardModal'
   | 'closeWardrobe'
+  | 'closeHeatLobby'
+  | 'closeCommanderModal'
   | 'closeDispatchersCall'
   | 'closeA2ui'
   | 'closeOverlay'
@@ -39,6 +41,7 @@ export type HotkeyAction =
   | 'chaseView'
   | 'cabView'
   | 'honk'
+  | 'dailyGhost'
   | 'drive'
   | 'pick:1'
   | 'pick:2'
@@ -70,7 +73,8 @@ export const HOTKEYS: ReadonlyArray<{ key: string; action: string }> = [
   { key: 'K', action: 'Chase Cam on / off: 3rd-person follow camera behind your forklift (while driving)' },
   { key: 'P', action: 'Cab View on / off: first-person from the forklift seat (while driving; turns Lift Mode on)' },
   { key: 'X', action: 'Honk your equipped forklift horn (only while driving)' },
-  { key: '1 2 3', action: 'Contract pick sheet: toggle card 1 / 2 / 3' },
+  { key: 'O', action: 'Cycle Daily Shift ghosts: #1 · My Best · Off (while driving)' },
+  { key: '1 2 3', action: 'Contract pick sheet: toggle card 1 / 2 / 3 · Co-Op intermission: vote perk 1 / 2 / 3' },
   { key: '1 2 3 4', action: 'Floor view: Floor orders — 1 Rush · 2 ★ P0 · 3 🚧 Cones · 4 📦 Dispatch' },
   { key: 'B', action: 'Floor view: open / close Team Standings' },
   { key: 'G', action: 'Open / close Tune Co-Pilot (Co-Pilot & Agent Designer)' },
@@ -101,6 +105,8 @@ export interface HotkeyContext {
   agentDesignerOpen?: boolean;
   leaderboardModalOpen?: boolean;
   wardrobeOpen?: boolean;
+  heatLobbyOpen?: boolean;
+  commanderSetupOpen?: boolean;
   drawerOpen: boolean;
   coneMode: boolean;
   selectedVid: string | null;
@@ -129,6 +135,8 @@ export function hotkeyLayer(ctx: HotkeyContext): TopLayer {
     agentDesignerOpen: ctx.agentDesignerOpen,
     leaderboardModalOpen: ctx.leaderboardModalOpen,
     wardrobeOpen: ctx.wardrobeOpen,
+    heatLobbyOpen: ctx.heatLobbyOpen,
+    commanderSetupOpen: ctx.commanderSetupOpen,
     dispatchersCallOpen: ctx.dispatchersCallOpen,
     a2uiOpen: ctx.a2uiOpen,
   });
@@ -171,6 +179,10 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
         return 'closeLeaderboardModal';
       case 'wardrobe':
         return 'closeWardrobe';
+      case 'heatLobby':
+        return 'closeHeatLobby';
+      case 'commanderSetup':
+        return 'closeCommanderModal';
       case 'dispatchersCall':
         return 'closeDispatchersCall';
       case 'a2ui':
@@ -201,6 +213,8 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return ev.code === 'KeyL' ? 'leaderboardModal' : null;
     case 'wardrobe':
       return ev.code === 'KeyU' ? 'wardrobe' : null;
+    case 'heatLobby':
+    case 'commanderSetup':
     case 'dispatchersCall':
     case 'a2ui':
       return null;
@@ -227,6 +241,8 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return 'cabView';
     case 'KeyX':
       return ctx.driving && !overlay ? 'honk' : null;
+    case 'KeyO':
+      return ctx.driving && !overlay ? 'dailyGhost' : null;
     case 'KeyC':
       return ctx.driving && !overlay ? 'toggleCopilot' : null;
     case 'KeyG':

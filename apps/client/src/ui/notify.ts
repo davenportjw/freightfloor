@@ -106,7 +106,8 @@ export function errorKind(mode: HudMode, now: number, lastOrderAt: number | null
 
 /**
  * Route a sim event. DRIVE: popup when it is one of *my* scoring/run/driving events (has a
- * callout), alert for my own interact hints and floor-wide `crisis_start`, otherwise drop.
+ * callout), alert for my own interact hints, floor-wide crises, Co-Op wave / Blitz Heat
+ * lifecycle events, and my own Shift Commander events, otherwise drop.
  * FLOOR: the feed (minus decisions / near-misses / per-driver hints), except a floor-wide hint
  * (no vehicle, e.g. "No free rack slot for a P0"), which is the answer to a Floor order → the
  * order line.
@@ -120,7 +121,23 @@ export function routeSimEvent(
   const vid = typeof ev.vid === 'string' ? ev.vid : null;
   if (mode === 'driving') {
     if (ev.type === 'hint') return vid !== null && vid === myVid ? 'alert' : 'drop';
-    if (ev.type === 'crisis_start' || ev.type === 'crisis_end') return 'alert';
+    if (
+      ev.type === 'crisis_start' ||
+      ev.type === 'crisis_end' ||
+      ev.type === 'coop_wave_start' ||
+      ev.type === 'coop_wave_clear' ||
+      ev.type === 'coop_wave_fail' ||
+      ev.type === 'coop_perk_selected' ||
+      ev.type === 'heat_start' ||
+      ev.type === 'heat_end'
+    ) {
+      return 'alert';
+    }
+    if (ev.type === 'commander_start' || ev.type === 'commander_end') {
+      const cmdId = typeof ev.commanderId === 'string' ? ev.commanderId : null;
+      const cmdPub = typeof ev.commanderPublicId === 'string' ? ev.commanderPublicId : null;
+      return myKey !== null && (cmdId === myKey || cmdPub === myKey) ? 'alert' : 'drop';
+    }
     return calloutFor(ev, myVid, myKey) || eventCalloutFor(ev, myVid) ? 'popup' : 'drop';
   }
   if (ev.type === 'hint') return vid === null ? 'orderLine' : 'drop';

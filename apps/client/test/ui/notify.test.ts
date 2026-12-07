@@ -198,4 +198,28 @@ describe('own-event popups', () => {
     });
     expect(eventCalloutFor(ev('honk', { vid: 'TU-02', horn: 'airhorn' }), ME)).toBeNull();
   });
+
+  it('routes all 8 Wave 2 events (Co-Op, Blitz Heats, Shift Commander) in Drive and Floor', () => {
+    const floorWideWave2 = [
+      'coop_wave_start',
+      'coop_wave_clear',
+      'coop_wave_fail',
+      'coop_perk_selected',
+      'heat_start',
+      'heat_end',
+    ] as const;
+
+    for (const kind of floorWideWave2) {
+      expect(routeSimEvent(ev(kind), 'driving', ME, KEY), `drive:${kind}`).toBe('alert');
+      expect(routeSimEvent(ev(kind), 'floor', null, KEY), `floor:${kind}`).toBe('feed');
+    }
+
+    // Shift Commander events alert the owning commander in Drive, stay quiet for other drivers, and show in Floor feed.
+    expect(routeSimEvent(ev('commander_start', { commanderId: KEY }), 'driving', ME, KEY)).toBe('alert');
+    expect(routeSimEvent(ev('commander_end', { commanderPublicId: KEY }), 'driving', ME, KEY)).toBe('alert');
+    expect(routeSimEvent(ev('commander_start', { commanderId: 'other-cmd' }), 'driving', ME, KEY)).toBe('drop');
+    expect(routeSimEvent(ev('commander_end', { commanderId: 'other-cmd' }), 'driving', ME, KEY)).toBe('drop');
+    expect(routeSimEvent(ev('commander_start', { commanderId: 'other-cmd' }), 'floor', null, KEY)).toBe('feed');
+    expect(routeSimEvent(ev('commander_end', { commanderId: 'other-cmd' }), 'floor', null, KEY)).toBe('feed');
+  });
 });

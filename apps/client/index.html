@@ -130,8 +130,11 @@
     </div>
 
     <div id="run" class="hud run" data-role="run-capsule" hidden></div>
+    <div id="coopHud" class="hud coop-hud" hidden></div>
+    <div id="heatTicker" hidden></div>
     <div id="topStack" class="top-stack">
       <div id="objective" class="hud objective" hidden></div>
+      <div id="dailyGhostSlot" class="daily-ghost-slot" hidden></div>
       <div id="fare" class="fare" hidden></div>
       <div id="alert" class="hud" role="status" hidden></div>
       <div id="reloc" class="hud reloc" hidden></div>
@@ -148,6 +151,7 @@
     <div id="dispatchPop" class="hud dispatch-pop" hidden></div>
     <div id="coneHint" class="hud cone-hint" hidden></div>
     <div id="orderNote" class="hud order-note" role="status" data-role="order-note" hidden></div>
+    <div id="commanderHud" hidden></div>
 
     <div id="chat" class="hud chat" hidden></div>
     <nav id="menu" class="hud menu" aria-label="Menu" hidden></nav>
@@ -164,10 +168,12 @@
     <div id="standingsSheet" class="hud sheet standings" role="dialog" aria-label="Standings" hidden></div>
     <div id="runEnd" class="sheet-host" hidden></div>
 
-    <div id="help" class="overlay" hidden></div>
+    <div id="help" class="overlay" hidden><div id="modePickerSlot" hidden></div></div>
     <div id="leaderboardModal" class="overlay" hidden></div>
     <div id="agent-designer-modal" class="overlay" hidden></div>
     <div id="wardrobeModal" class="overlay" hidden></div>
+    <div id="heatLobbyModal" class="overlay" hidden></div>
+    <div id="commanderModal" class="cm-overlay" hidden></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -15,9 +15,9 @@ export type UiOverlay = 'chat' | 'standings' | 'menu';
 /** Resolved top HUD overlay (derived sheets take priority over explicit overlays). */
 export type ActiveOverlay = 'results' | 'pick' | UiOverlay | null;
 
-/** Menu flyouts: each hosts one existing panel module (or the Layers / Settings list). */
-export type FlyoutId = 'board' | 'fleet' | 'drivers' | 'value' | 'network' | 'layers' | 'settings';
-export const FLYOUT_IDS: FlyoutId[] = ['board', 'fleet', 'drivers', 'value', 'network', 'layers', 'settings'];
+/** Menu flyouts: each hosts one existing panel module (or the Layers / Settings / Modes list). */
+export type FlyoutId = 'board' | 'fleet' | 'drivers' | 'value' | 'network' | 'layers' | 'settings' | 'modes';
+export const FLYOUT_IDS: FlyoutId[] = ['board', 'fleet', 'drivers', 'value', 'network', 'layers', 'settings', 'modes'];
 
 /** Single-modal priority layer (see ui/modal.ts). */
 export type TopLayer =
@@ -27,6 +27,8 @@ export type TopLayer =
   | 'agentDesigner'
   | 'leaderboard'
   | 'wardrobe'
+  | 'heatLobby'
+  | 'commanderSetup'
   | 'dispatchersCall'
   | 'a2ui'
   | 'chat'
