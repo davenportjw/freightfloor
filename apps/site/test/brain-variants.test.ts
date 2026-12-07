@@ -3,6 +3,7 @@ import type { Decisions } from '@google/genai';
 import {
   BrainDecisionMessageSchema,
   GEMINI_DECISION_MODEL,
+  GEMINI_RESPONSE_SCHEMAS,
   ServerMessageSchema,
   VehicleDecisionSchema,
 } from '@warehouse/protocol';
@@ -26,6 +27,7 @@ import {
   HybridBrainClient,
   PERSONA_RUBRICS,
   PERSONA_SYSTEM_INSTRUCTIONS,
+  parseAndMapDecision,
   probeDecisionsAdcSupport,
   renderDecisionPrompt,
   resolveBrainVariant,
@@ -157,12 +159,14 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     spawnPlayerVehicle(w, 'evil-client', 'InjectedCallsign99', 'blitz');
 
     const req1 = emitContractRequestIfNeeded(w, sprinter1)!;
+    expect(req1.options.length).toBeLessThanOrEqual(4);
     const rendered1 = renderDecisionPrompt(w, req1);
     expect(rendered1.systemInstruction).toBe(PERSONA_SYSTEM_INSTRUCTIONS.Sprinter);
     expect(rendered1.systemInstruction).toContain(PERSONA_RUBRICS.Sprinter);
     expect(rendered1.systemInstruction).not.toContain(sprinter1.id);
-    expect(rendered1.prompt).toContain(`Agent: ${sprinter1.id}`);
-    expect(rendered1.prompt).toContain('bayFill=');
+    expect(rendered1.prompt).toContain(`contract ${sprinter1.id}`);
+    expect(rendered1.prompt).toContain('id|bay|fill|z|d|slk|val|cg|flg');
+    expect(rendered1.prompt).not.toContain('Output JSON format:');
     expect(rendered1.prompt).not.toContain('InjectedCallsign99');
 
     if (sprinter2 !== sprinter1) {
@@ -555,5 +559,52 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     expect(hRecovered.decisionsStandbyReason).toBeUndefined();
     expect(broadcasts.at(-1)?.model).toBe(GEMINI_DECISION_MODEL);
     expect(broadcasts.at(-1)?.confidence).toBeCloseTo(0.89, 2);
+  });
+
+  it('parses reason-less compact schema responses and synthesizes factual notes', () => {
+    // Verify none of the Gemini output schemas ask the model to emit free-text reason/note.
+    for (const kind of ['contract', 'hazard', 'tactics', 'cards'] as const) {
+      const props = (GEMINI_RESPONSE_SCHEMAS[kind].properties ?? {}) as Record<string, unknown>;
+      expect(props).not.toHaveProperty('reason');
+      expect(props).not.toHaveProperty('note');
+    }
+
+    const w = createWorld({ siteId: 'den-1', seed: 9401, agents: 4 });
+    w.pendingDecisions.length = 0;
+    for (const v of w.vehicles) {
+      v.battery = 90;
+      v.state = 'idle';
+      v.orders = [];
+      v.cargo = [];
+    }
+    for (let i = 0; i < 8; i++) postOrder(w, { force: true });
+
+    const v = w.vehicles[0]!;
+    const contractReq = emitContractRequestIfNeeded(w, v)!;
+    expect(contractReq.options.length).toBe(4);
+    const firstOpt = contractReq.options[0] as { orderId: number; bay: string; value: number };
+    const mappedContract = parseAndMapDecision(
+      contractReq,
+      JSON.stringify({ orderIds: [String(firstOpt.orderId)] }),
+    );
+    expect(mappedContract.note).toContain(firstOpt.bay);
+    expect(mappedContract.note).toContain(`${firstOpt.value}pt`);
+
+    const spill = spawnSpill(w, v.tile.x + 1, v.tile.y)!;
+    const hazardReq = emitHazardRequestIfNeeded(w, v, spill)!;
+    const mappedHazard = parseAndMapDecision(hazardReq, JSON.stringify({ choice: 'wait' }));
+    expect(mappedHazard.note).toContain('wait');
+
+    const tacticsReq = emitTacticsRequest(w, v)!;
+    const mappedTactics = parseAndMapDecision(
+      tacticsReq,
+      JSON.stringify({ speed: 1.1, buffer: 2, respect: 0.75, chargeAt: 20, batch: 1 }),
+    );
+    expect(mappedTactics.note).toContain('spd 1.10');
+
+    const [cardsReq] = dealShiftCards(w);
+    const firstCard = cardsReq!.options[0] as { id: string; title: string };
+    const mappedCards = parseAndMapDecision(cardsReq!, JSON.stringify({ keep: [firstCard.id] }));
+    expect(mappedCards.note).toContain(firstCard.title);
   });
 });

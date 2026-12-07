@@ -31,9 +31,9 @@ describe('site: fare & card wiring (Phases 1-2)', () => {
     opts.push({ ...opts[0], id: 'human-only-x', cardType: 'crazy_stop', title: 'Crazy Stop' });
     const { prompt } = renderDecisionPrompt(world, req);
     expect(prompt).not.toContain('human-only-x');
-    expect(prompt).toContain('rarity=');
-    expect(prompt).toContain('at most one wild');
-    for (const o of opts.slice(0, -1)) expect(prompt).toContain(`id="${o.id}"`);
+    expect(prompt).toContain('id|type|rar|pts|goal|title|perk');
+    expect(prompt).toContain('max 1 wild');
+    for (const o of opts.slice(0, -1)) expect(prompt).toContain(`${o.id}|${o.cardType}|`);
   });
 
   it('vehicle deltas carry combo, comboBest, fareTrips and speedyTrips', () => {

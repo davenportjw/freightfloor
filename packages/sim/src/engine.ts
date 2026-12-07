@@ -2734,7 +2734,7 @@ export function emitContractRequestIfNeeded(w: World, v: Vehicle): DecisionReque
       return { o, dist, slack, score };
     })
     .sort((a, b) => b.score - a.score)
-    .slice(0, 6);
+    .slice(0, 4);
 
   const bayById = new Map(w.bays.map((b) => [b.id, b] as const));
   const rivalOrderIds = new Set<number>();

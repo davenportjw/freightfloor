@@ -1714,22 +1714,26 @@ export const GEMINI_DECISION_1_PRICE_PER_M_TOKENS = { input: 0.1, output: 0 } as
  * minimal: the schema is billed as prompt tokens on every call (~130 tokens with verbose
  * descriptions vs ~60 lean), and the prompt already states each field's bounds.
  */
+/**
+ * Compact JSON response schemas for Gemini structured outputs.
+ * Free-text `reason`/`note` fields are intentionally omitted from the model schema
+ * (saving both schema input tokens and 8.3x costlier output tokens); `parseAndMapDecision`
+ * synthesizes factual UI/journal summaries from the chosen option metadata.
+ */
 export const GEMINI_RESPONSE_SCHEMAS: Record<DecisionKind, JsonSchemaObject> = {
   contract: {
     type: 'OBJECT',
     properties: {
-      orderIds: { type: 'ARRAY', items: { type: 'STRING' } },
-      reason: { type: 'STRING', description: 'Max 40 chars.' },
+      orderIds: { type: 'ARRAY', items: { type: 'STRING' }, minItems: 1, maxItems: 2 },
     },
-    required: ['orderIds', 'reason'],
+    required: ['orderIds'],
   },
   hazard: {
     type: 'OBJECT',
     properties: {
       choice: { type: 'STRING', enum: HAZARD_CHOICES },
-      reason: { type: 'STRING', description: 'Max 40 chars.' },
     },
-    required: ['choice', 'reason'],
+    required: ['choice'],
   },
   tactics: {
     type: 'OBJECT',
@@ -1739,15 +1743,13 @@ export const GEMINI_RESPONSE_SCHEMAS: Record<DecisionKind, JsonSchemaObject> = {
       respect: { type: 'NUMBER' },
       chargeAt: { type: 'NUMBER' },
       batch: { type: 'INTEGER' },
-      note: { type: 'STRING', description: 'Max 40 chars.' },
     },
-    required: ['speed', 'buffer', 'respect', 'chargeAt', 'batch', 'note'],
+    required: ['speed', 'buffer', 'respect', 'chargeAt', 'batch'],
   },
   cards: {
     type: 'OBJECT',
     properties: {
-      keep: { type: 'ARRAY', items: { type: 'STRING' } },
-      reason: { type: 'STRING', description: 'Max 40 chars.' },
+      keep: { type: 'ARRAY', items: { type: 'STRING' }, minItems: 1, maxItems: 2 },
     },
     required: ['keep'],
   },

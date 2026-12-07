@@ -230,8 +230,8 @@ export class VertexGeminiBrainClient implements BrainModelClient {
       config: {
         systemInstruction: params.systemInstruction,
         temperature: 0.2,
-        // Decisions are ~20-35 output tokens (ids/enums + a <=40-char reason); 80 leaves
-        // headroom for the tactics object without letting a runaway reply bill 120 tokens.
+        // Compact schema-only decisions are ~6-10 tokens (contract/hazard/cards) and ~25-35 tokens
+        // (tactics); 80 leaves safe headroom if the model emits formatted JSON whitespace.
         maxOutputTokens: 80,
         thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
@@ -264,40 +264,15 @@ export function numericAgentId(agentId: string | number): number {
 }
 
 /**
- * Static cached system instruction per archetype (never includes `agentId` or dynamic state,
- * maximizing implicit prefix cache hits across all 20 fleet vehicles on a shard).
+ * Compact static system instruction per archetype (never includes `agentId` or dynamic state).
+ * Kept short because prompts are well below Gemini Flash-Lite's 1,024-token implicit cache floor.
  */
 export const PERSONA_SYSTEM_INSTRUCTIONS: Readonly<Record<Archetype, string>> = {
-  Sprinter: [
-    'You are the onboard autonomous warehouse brain for a Sprinter archetype forklift.',
-    `Strategy: ${PERSONA_RUBRICS.Sprinter}`,
-    'Choose strictly from the provided options and return compact JSON matching the requested format.',
-    'Keep reason/note under 40 characters, plain ASCII, no URLs or markdown.',
-  ].join(' '),
-  Steady: [
-    'You are the onboard autonomous warehouse brain for a Steady archetype forklift.',
-    `Strategy: ${PERSONA_RUBRICS.Steady}`,
-    'Choose strictly from the provided options and return compact JSON matching the requested format.',
-    'Keep reason/note under 40 characters, plain ASCII, no URLs or markdown.',
-  ].join(' '),
-  Batcher: [
-    'You are the onboard autonomous warehouse brain for a Batcher archetype forklift.',
-    `Strategy: ${PERSONA_RUBRICS.Batcher}`,
-    'Choose strictly from the provided options and return compact JSON matching the requested format.',
-    'Keep reason/note under 40 characters, plain ASCII, no URLs or markdown.',
-  ].join(' '),
-  Opportunist: [
-    'You are the onboard autonomous warehouse brain for an Opportunist archetype forklift.',
-    `Strategy: ${PERSONA_RUBRICS.Opportunist}`,
-    'Choose strictly from the provided options and return compact JSON matching the requested format.',
-    'Keep reason/note under 40 characters, plain ASCII, no URLs or markdown.',
-  ].join(' '),
-  Strategist: [
-    'You are the onboard autonomous warehouse brain for a Strategist archetype forklift.',
-    `Strategy: ${PERSONA_RUBRICS.Strategist}`,
-    'Choose strictly from the provided options and return compact JSON matching the requested format.',
-    'Keep reason/note under 40 characters, plain ASCII, no URLs or markdown.',
-  ].join(' '),
+  Sprinter: `Forklift Sprinter. ${PERSONA_RUBRICS.Sprinter} Pick strictly from listed options. Return minified JSON.`,
+  Steady: `Forklift Steady. ${PERSONA_RUBRICS.Steady} Pick strictly from listed options. Return minified JSON.`,
+  Batcher: `Forklift Batcher. ${PERSONA_RUBRICS.Batcher} Pick strictly from listed options. Return minified JSON.`,
+  Opportunist: `Forklift Opportunist. ${PERSONA_RUBRICS.Opportunist} Pick strictly from listed options. Return minified JSON.`,
+  Strategist: `Forklift Strategist. ${PERSONA_RUBRICS.Strategist} Pick strictly from listed options. Return minified JSON.`,
 };
 
 export function personaSystemInstruction(persona: Archetype): string {
@@ -305,7 +280,7 @@ export function personaSystemInstruction(persona: Archetype): string {
 }
 
 /**
- * Renders a strictly numeric/enum prompt for an agent DecisionRequest.
+ * Renders a compact, strictly numeric/enum prompt for an agent DecisionRequest.
  * Never interpolates player display names or any untrusted user text.
  */
 export function renderDecisionPrompt(
@@ -324,25 +299,30 @@ export function renderDecisionPrompt(
   const stateSuffix = stateTags.length ? ` ${stateTags.join(' ')}` : '';
   const goalsLine =
     ctx.activeGoals && ctx.activeGoals.length > 0
-      ? `ActiveGoals: ${ctx.activeGoals.join(', ')}`
+      ? `Goals: ${ctx.activeGoals.join(',')}`
       : null;
 
   let body = '';
   if (req.kind === 'contract') {
     const opts = req.options as ContractOption[];
+    const maxPick = Math.min(2, Math.max(1, ctx.capacity));
     const lines = opts.map((o) => {
-      const bayFill =
-        o.bayLoad !== undefined && o.bayCap !== undefined ? ` bayFill=${o.bayLoad}/${o.bayCap}` : '';
-      const rival = o.isRivalTarget ? ' rivalTarget=1' : '';
-      return `- orderId="${o.orderId}" bay=${o.bay}${bayFill} zone=${o.zone ?? o.district} dist=${o.distance} slackMin=${o.slack} val=${o.value} p0=${o.p0 ? 1 : 0} xfer=${o.isTransfer ? 1 : 0} cong=${o.congestion} claimant=${o.claimant ?? 'none'}${rival}`;
+      const fill =
+        o.bayLoad !== undefined && o.bayCap !== undefined ? `${o.bayLoad}/${o.bayCap}` : '';
+      const cg = o.congestion > 0 ? String(o.congestion).replace(/^0\./, '.') : '0';
+      const flg: string[] = [];
+      if (o.p0) flg.push('P0');
+      if (o.isTransfer) flg.push('XFER');
+      if (o.isRivalTarget) flg.push('RIV');
+      if (o.claimant) flg.push(`clm=${o.claimant}`);
+      const tail = flg.length ? `|${flg.join(',')}` : '';
+      return `${o.orderId}|${o.bay}|${fill}|${o.zone ?? o.district}|${o.distance}|${o.slack}|${o.value}|${cg}${tail}`;
     });
     body = [
-      `Decision: contract`,
-      `Agent: ${ctx.agentId} (${ctx.persona}, ${ctx.vehicleType}) at (${ctx.tile.x},${ctx.tile.y}) battery=${Math.round(ctx.battery)}% cap=${ctx.capacity} cargo=${ctx.cargoCount}${stateSuffix}`,
+      `contract ${ctx.agentId} ${ctx.persona}/${ctx.vehicleType} bat=${Math.round(ctx.battery)}% cap=${ctx.capacity} cargo=${ctx.cargoCount}${stateSuffix}`,
       ...(goalsLine ? [goalsLine] : []),
-      `Candidate orders (MUST pick 1 to ${Math.min(2, Math.max(1, ctx.capacity))} orderId strings from this list):`,
+      `pick 1..${maxPick} id|bay|fill|z|d|slk|val|cg|flg`,
       ...lines,
-      `Output JSON format: {"orderIds":["${opts[0]?.orderId ?? 1000}"],"reason":"short reason"}`,
     ].join('\n');
   } else if (req.kind === 'hazard') {
     const rawOpts = req.options as HazardOption[];
@@ -351,43 +331,34 @@ export function renderDecisionPrompt(
     );
     const opts = validOpts.length > 0 ? validOpts : rawOpts;
     const lines = opts.map(
-      (o) =>
-        `- choice="${o.choice}" detourLen=${o.detourLen ?? 'none'} spillClearsInMin=${o.timeLeft} skidRisk=${o.skidRisk}`,
+      (o) => `${o.choice}|${o.detourLen ?? '-'}|${o.timeLeft ?? '-'}|${o.skidRisk ?? 0}`,
     );
-    const choiceUnion =
-      opts.map((o) => `"${o.choice}"`).join('|') || '"reroute"|"wait"|"push"';
     body = [
-      `Decision: hazard`,
-      `Agent: ${ctx.agentId} (${ctx.persona}, ${ctx.vehicleType}) at (${ctx.tile.x},${ctx.tile.y}) battery=${Math.round(ctx.battery)}% cargo=${ctx.cargoCount} slackMin=${ctx.slack ?? 'none'}${stateSuffix}`,
-      `Spill #${ctx.hazardId ?? 0} ahead at (${ctx.hazardTile?.x ?? 0},${ctx.hazardTile?.y ?? 0}). Allowed choices:`,
+      `hazard ${ctx.agentId} ${ctx.persona}/${ctx.vehicleType} bat=${Math.round(ctx.battery)}% cargo=${ctx.cargoCount} slk=${ctx.slack ?? '-'}${stateSuffix}`,
+      `pick choice|detour|clearMin|skid`,
       ...lines,
-      `Output JSON format: {"choice":${choiceUnion},"reason":"short reason"}`,
     ].join('\n');
   } else if (req.kind === 'tactics') {
     const opts = req.options as TacticsOption[];
     const bounds = opts.map((o) => `${o.param}[${o.min}..${o.max},cur=${o.current}]`).join(' ');
     body = [
-      `Decision: tactics`,
-      `Agent: ${ctx.agentId} (${ctx.persona}, ${ctx.vehicleType}) shiftShipped=${ctx.shiftShipped} shiftPts=${Math.round(ctx.shiftPts)} incidents=${ctx.incidents} nearMisses=${ctx.nearMisses} difficulty=${ctx.difficulty}${stateSuffix}`,
+      `tactics ${ctx.agentId} ${ctx.persona}/${ctx.vehicleType} ship=${ctx.shiftShipped} pts=${Math.round(ctx.shiftPts)} inc=${ctx.incidents} nm=${ctx.nearMisses} diff=${ctx.difficulty}${stateSuffix}`,
       ...(goalsLine ? [goalsLine] : []),
-      `Tune parameters within bounds: ${bounds}`,
-      `Output JSON format: {"speed":1.05,"buffer":2,"respect":0.7,"chargeAt":20,"batch":1,"note":"short note"}`,
+      `tune ${bounds}`,
     ].join('\n');
   } else {
     // humanOnly cards are never dealt to AI by the sim; filter again so the model can't see them.
     const opts = (req.options as CardOption[]).filter((o) => !HUMAN_ONLY_CARD_TYPES.has(o.cardType));
     const lines = opts.map((o) => {
       const perk = o.perk && Object.keys(o.perk).length
-        ? ` perk=${Object.entries(o.perk).map(([k, n]) => `${k}:${n}`).join(',')}`
+        ? `|${Object.entries(o.perk).map(([k, n]) => `${k}:${n}`).join(',')}`
         : '';
-      return `- id="${o.id}" type=${o.cardType} rarity=${o.rarity ?? 'common'} pts=${o.pts} goal=${o.goal}${perk} title="${o.title}"`;
+      return `${o.id}|${o.cardType}|${o.rarity ?? 'common'}|${o.pts}|${o.goal}|${o.title}${perk}`;
     });
     body = [
-      `Decision: cards`,
-      `Agent: ${ctx.agentId} (${ctx.persona}, ${ctx.vehicleType}) difficulty=${ctx.difficulty}`,
-      `Offered shift cards (keep 1 to 2 valid id strings from this list; at most one wild):`,
+      `cards ${ctx.agentId} ${ctx.persona}/${ctx.vehicleType} diff=${ctx.difficulty} (keep 1..2, max 1 wild)`,
+      `id|type|rar|pts|goal|title|perk`,
       ...lines,
-      `Output JSON format: {"keep":["${opts[0]?.id ?? 'C1'}"],"reason":"short reason"}`,
     ].join('\n');
   }
 
@@ -443,7 +414,7 @@ export function parseAndMapDecision(
   const parsed = JSON.parse(rawJsonText) as Record<string, unknown>;
 
   if (req.kind === 'contract') {
-    // Support both protocol schema ({ orderIds: string[], reason }) and legacy ({ orderId, secondOrderId?, note })
+    // Support both protocol schema ({ orderIds: string[], reason? }) and legacy ({ orderId, secondOrderId?, note })
     let rawIds: unknown[] = [];
     if (Array.isArray(parsed.orderIds)) {
       rawIds = parsed.orderIds;
@@ -453,16 +424,36 @@ export function parseAndMapDecision(
         ...(parsed.secondOrderId !== undefined ? [parsed.secondOrderId] : []),
       ];
     }
+    const cleanIds = rawIds.map((id) => String(id).replace(/^#/, ''));
+    const opts = req.options as ContractOption[];
+    const explicitReason = parsed.reason ?? parsed.note;
+    let fallbackReason = 'Claimed contract';
+    if (!explicitReason && cleanIds.length > 0) {
+      const chosen = cleanIds
+        .map((id) => opts.find((o) => String(o.orderId) === id))
+        .filter((o): o is ContractOption => Boolean(o));
+      if (chosen.length === 1) {
+        const o = chosen[0]!;
+        const tags = [o.p0 ? 'P0' : '', o.isTransfer ? 'XFER' : '', o.isRivalTarget ? 'RIV' : '']
+          .filter(Boolean)
+          .join(' ');
+        fallbackReason = `${o.bay} d=${o.distance} ${o.value}pt${tags ? ` ${tags}` : ''}`;
+      } else if (chosen.length > 1) {
+        const totalVal = chosen.reduce((sum, o) => sum + o.value, 0);
+        const bays = [...new Set(chosen.map((o) => o.bay))].join('+');
+        fallbackReason = `${bays} ${chosen.length}x ${totalVal}pt`;
+      }
+    }
     const normalized = {
-      orderIds: rawIds.map((id) => String(id).replace(/^#/, '')),
-      reason: String(parsed.reason ?? parsed.note ?? 'Claimed contract'),
+      orderIds: cleanIds,
+      reason: String(explicitReason ?? fallbackReason),
     };
     const valid = ContractDecisionSchema.parse(normalized);
     if (valid.orderIds.length === 0) {
       throw new Error('Contract decision must select at least 1 orderId');
     }
     const note = sanitiseOutputText(valid.reason, 120) || 'Claimed contract';
-    const offeredIds = new Set((req.options as ContractOption[]).map((o) => o.orderId));
+    const offeredIds = new Set(opts.map((o) => o.orderId));
     const firstId = Number.parseInt(valid.orderIds[0], 10);
     if (!Number.isFinite(firstId)) {
       throw new Error(`Invalid numeric orderId "${valid.orderIds[0]}"`);
@@ -491,9 +482,22 @@ export function parseAndMapDecision(
   }
 
   if (req.kind === 'hazard') {
+    const choiceVal = parsed.choice ?? parsed.action;
+    const explicitReason = parsed.reason ?? parsed.note;
+    let fallbackReason = `Hazard: ${String(choiceVal)}`;
+    if (!explicitReason) {
+      const opt = (req.options as HazardOption[]).find((o) => o.choice === choiceVal);
+      if (opt?.choice === 'reroute' && opt.detourLen != null) {
+        fallbackReason = `reroute (+${opt.detourLen})`;
+      } else if (opt?.choice === 'wait' && opt.timeLeft != null) {
+        fallbackReason = `wait (${opt.timeLeft}m)`;
+      } else if (opt?.choice === 'push' && opt.skidRisk != null) {
+        fallbackReason = `push (${Math.round(opt.skidRisk * 100)}% skid)`;
+      }
+    }
     const normalized = {
-      choice: parsed.choice ?? parsed.action,
-      reason: String(parsed.reason ?? parsed.note ?? `Hazard: ${String(parsed.choice ?? parsed.action)}`),
+      choice: choiceVal,
+      reason: String(explicitReason ?? fallbackReason),
     };
     const valid = HazardDecisionSchema.parse(normalized);
     const note = sanitiseOutputText(valid.reason, 120) || `Hazard: ${valid.choice}`;
@@ -507,9 +511,17 @@ export function parseAndMapDecision(
   }
 
   if (req.kind === 'tactics') {
+    const explicitNote = parsed.note ?? parsed.reason;
+    const spdNum = Number(parsed.speed);
+    const bufNum = Number(parsed.buffer);
+    const chgNum = Number(parsed.chargeAt);
+    const fallbackNote =
+      Number.isFinite(spdNum) && Number.isFinite(bufNum) && Number.isFinite(chgNum)
+        ? `spd ${spdNum.toFixed(2)} · buf ${bufNum} · bat ${chgNum}%`
+        : 'Retuned tactics';
     const normalized = {
       ...parsed,
-      note: String(parsed.note ?? parsed.reason ?? 'Retuned tactics'),
+      note: String(explicitNote ?? fallbackNote),
     };
     const valid = TacticsDecisionSchema.parse(normalized);
     const note = sanitiseOutputText(valid.note, 120) || 'Retuned tactics';
@@ -545,9 +557,15 @@ export function parseAndMapDecision(
     : Array.isArray(parsed.keepIds)
       ? parsed.keepIds
       : [];
+  const keepIds = rawKeep.slice(0, 2).map(String);
+  const explicitCardReason = parsed.reason ?? parsed.note;
+  const cardTitles = keepIds
+    .map((id) => (req.options as CardOption[]).find((o) => o.id === id)?.title)
+    .filter((t): t is string => Boolean(t));
+  const fallbackCardReason = cardTitles.length > 0 ? `keep ${cardTitles.join(', ')}` : 'Selected shift cards';
   const normalized = {
-    keep: rawKeep.slice(0, 2).map(String),
-    reason: String(parsed.reason ?? parsed.note ?? 'Selected shift cards'),
+    keep: keepIds,
+    reason: String(explicitCardReason ?? fallbackCardReason),
   };
   const valid = CardsDecisionSchema.parse(normalized);
   const note = sanitiseOutputText(valid.reason ?? 'Selected shift cards', 120) || 'Selected shift cards';
