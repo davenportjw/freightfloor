@@ -558,4 +558,174 @@ describe('@warehouse/agent-sdk: E2E BYO external agent', () => {
       }, 120);
     });
   });
+
+  it('supports guest join and Wave 2 methods (chassis, honk, coop, heat, commander, floorAction) with Wave 2 observe() parity', async () => {
+    const persistence = new InMemoryPersistenceStore();
+    const site = await createSiteServer({
+      siteId: 'den-1',
+      ticketSecret: TEST_SECRET,
+      persistence,
+      enableIntervals: false,
+      restoreFromPersistence: false,
+      subscribeTransfers: false,
+      requireProxyAuth: false,
+    });
+    sites.push(site);
+    const siteAddr = await site.app.listen({ port: 0, host: '127.0.0.1' });
+    const siteWsUrl = siteAddr.replace(/^http/, 'ws') + '/ws';
+
+    const now = Date.now();
+    const lobbyStore = new InMemoryLobbyStore([
+      {
+        id: 'den-1',
+        state: 'live',
+        phase: 'running',
+        drivers: 0,
+        spectators: 0,
+        tier: 0,
+        shipped: 0,
+        maxDrivers: 32,
+        wsUrl: siteWsUrl,
+        updatedAt: now,
+      },
+    ]);
+    const lobby = await buildLobbyServer({
+      store: lobbyStore,
+      ticketSecret: TEST_SECRET,
+      gaMeasurementId: null,
+    });
+    lobbies.push(lobby);
+    const lobbyAddress = await lobby.listen({ port: 0, host: '127.0.0.1' });
+
+    // 1. Verify extractOrdersFromWire exposes Wave 1/2 trait & freshness
+    const [traitOrder] = extractOrdersFromWire(
+      [
+        {
+          id: 501,
+          state: 'open',
+          slot: { ax: 10, ay: 12, zone: 'A' },
+          bay: 'E2',
+          value: 25,
+          p0: true,
+          trait: 'perishable',
+          freshness: 0.72,
+        },
+      ],
+      undefined,
+      'den-1',
+    );
+    expect(traitOrder).toMatchObject({ id: 501, trait: 'perishable', freshness: 0.72, p0: true });
+
+    // 2. Connect via standard lobby guest join (no apiKey)
+    const echoes: string[] = [];
+    const errors: Array<{ code: string; message: string }> = [];
+    const waiters = new Set<() => void>();
+    const notifyWaiters = () => {
+      for (const fn of waiters) fn();
+    };
+    const waitUntil = (pred: () => boolean, label: string, timeoutMs = 2_000) =>
+      new Promise<void>((resolve, reject) => {
+        if (pred()) {
+          resolve();
+          return;
+        }
+        const check = () => {
+          if (pred()) {
+            clearTimeout(timer);
+            waiters.delete(check);
+            resolve();
+          }
+        };
+        const timer = setTimeout(() => {
+          waiters.delete(check);
+          reject(new Error(`Timed out waiting for ${label}`));
+        }, timeoutMs);
+        waiters.add(check);
+      });
+
+    const client = new FreightFloorAgentClient({
+      lobbyUrl: lobbyAddress,
+      prefer: 'den-1',
+      mode: 'freerange',
+      wsUrlOverride: siteWsUrl,
+      onMessage: () => notifyWaiters(),
+      onCommandEcho: (m) => {
+        echoes.push(m.text);
+        notifyWaiters();
+      },
+      onErrorFrame: (e) => {
+        errors.push(e);
+        notifyWaiters();
+      },
+    });
+
+    const joined = await client.connect();
+    expect(joined.externalAgent).toBeFalsy();
+    expect(joined.siteId).toBe('den-1');
+
+    // Set chassis & honk
+    client.setChassis('reach');
+    client.honk();
+    await waitUntil(() => client.observe()?.self?.chassis === 'reach', 'chassis=reach');
+    expect(client.observe()?.self?.chassis).toBe('reach');
+
+    // Start Co-Op wave and observe coopWave state
+    client.startCoopWave();
+    await waitUntil(() => client.observe()?.coopWave?.active === true, 'coopWave.active');
+    const coopObs = client.observe();
+    expect(coopObs?.coopWave?.active).toBe(true);
+    expect(coopObs?.coopWave?.wave).toBe(1);
+
+    // Join, start, and leave a Blitz Heat room
+    client.joinHeatRoom('TEST42');
+    await waitUntil(() => client.observe()?.heatRoom?.roomCode === 'TEST42', 'heatRoom=TEST42');
+    expect(client.observe()?.heatRoom?.roomCode).toBe('TEST42');
+    client.startHeatRoom('TEST42');
+    await waitUntil(
+      () => client.observe()?.heatRoom?.phase !== 'lobby',
+      'heatRoom countdown/live',
+    );
+    client.leaveHeatRoom();
+    await waitUntil(() => client.observe()?.heatRoom === null, 'heatRoom=null');
+    expect(client.observe()?.heatRoom).toBeNull();
+
+    // Launch Shift Commander 3-truck squad & issue a commanderOrder + floorAction
+    client.startCommanderRun([
+      { chassis: 'speedster', strategy: 'Sprinter', focusZone: 'A' },
+      { chassis: 'reach', strategy: 'Batcher', focusZone: 'B' },
+      { chassis: 'counterbalance', strategy: 'Steady', focusBay: 'E2' },
+    ]);
+    await waitUntil(
+      () => client.observe()?.commanderSquad?.active === true,
+      'commanderSquad.active',
+    );
+    const cmdObs = client.observe();
+    expect(cmdObs?.commanderSquad?.active).toBe(true);
+    expect(cmdObs?.commanderSquad?.squadVids).toHaveLength(3);
+
+    const firstVid = cmdObs!.commanderSquad!.squadVids[0]!;
+    client.commanderOrder(firstVid, { priority: 'p0_first', focusZones: ['A'] });
+    client.floorAction('p0');
+    await waitUntil(() => echoes.length > 0, 'commanderOrder echo');
+    expect(echoes.length).toBeGreaterThan(0);
+    expect(errors).toEqual([]);
+
+    // Active crisis propagates into observe()
+    site.world.activeCrisis = {
+      kind: 'express_convoy',
+      label: 'Express Convoy',
+      startedAt: site.world.t,
+      endsAt: site.world.t + 120,
+      targetBays: ['E1', 'E2'],
+      multiplier: 2,
+    };
+    await site.stepTick(Date.now());
+    await waitUntil(
+      () => client.observe()?.activeCrisis?.kind === 'express_convoy',
+      'activeCrisis=express_convoy',
+    );
+    expect(client.observe()?.activeCrisis?.kind).toBe('express_convoy');
+
+    client.close();
+  });
 });

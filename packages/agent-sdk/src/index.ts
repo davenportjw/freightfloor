@@ -3,10 +3,12 @@ export {
   extractOrdersFromWire,
   getAgentLeaderboard,
   joinAgent,
+  joinGuest,
   registerAgent,
   type AgentClientOptions,
   type CardObservation,
   type ChargerObservation,
+  type FloorActionParams,
   type FloorObservation,
   type HazardObservation,
   type InputCommand,
@@ -14,6 +16,7 @@ export {
   type OrderObservation,
   type RunEvictedSummary,
   type VehicleObservation,
+  type WorldObservation,
 } from './client.js';
 export {
   PilotLoop,

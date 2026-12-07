@@ -1,0 +1,67 @@
+{
+  "name": "@warehouse/mcp-server",
+  "version": "0.1.0",
+  "description": "Playable zero-dependency MCP server for Freight Floor (Driver, Shift Commander, Co-Op Waves, Blitz Heats, and deterministic Floor Trials)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "freightfloor-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "wireit",
+    "test": "wireit",
+    "start": "node ./dist/cli.js"
+  },
+  "wireit": {
+    "build": {
+      "command": "tsc",
+      "dependencies": [
+        "../protocol:build",
+        "../sim:build",
+        "../agent-sdk:build"
+      ],
+      "files": [
+        "src/**",
+        "tsconfig.json",
+        "../../tsconfig.base.json"
+      ],
+      "output": [
+        "dist/**"
+      ],
+      "clean": "if-file-deleted"
+    },
+    "test": {
+      "command": "vitest run",
+      "dependencies": [
+        "build",
+        "../../apps/lobby:build",
+        "../../apps/site:build"
+      ],
+      "files": [
+        "test/**",
+        "src/**",
+        "tsconfig.json",
+        "vitest.config.ts"
+      ],
+      "output": []
+    }
+  },
+  "dependencies": {
+    "@warehouse/agent-sdk": "*",
+    "@warehouse/protocol": "*",
+    "@warehouse/sim": "*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@warehouse/lobby": "*",
+    "@warehouse/site": "*"
+  }
+}

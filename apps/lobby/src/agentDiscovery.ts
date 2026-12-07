@@ -2,7 +2,8 @@
  * Agent-readiness discovery surface for the public lobby (scored by isitagentready.com).
  *
  * Everything here describes endpoints that already exist; nothing advertises a capability the
- * lobby does not implement (no OAuth issuer, no MCP server). Documents are built per request from
+ * lobby does not implement (no OAuth issuer, no hosted remote MCP server — only the local stdio
+ * `@warehouse/mcp-server` CLI package is documented). Documents are built per request from
  * the public origin so `freightfloor.com` and `*.run.app` each describe themselves.
  *
  *   /.well-known/api-catalog              RFC 9727 linkset of the read-only public API
@@ -112,6 +113,17 @@ floor using their own model or heuristic code via \`@warehouse/agent-sdk\`:
 External agents run strictly on their own compute/LLM budget: server-side LLM commands (\`nlCommand\`,
 \`agentCommand\` text) are disabled (\`external_agent_llm_disabled\`), and human-only \`/api/join\` /
 \`/api/queue/*\` remain reserved for browser players.
+
+## Playing via local MCP (\`@warehouse/mcp-server\` / \`freightfloor-mcp\`)
+
+The lobby does not host a remote OAuth MCP endpoint. Instead, AI coding agents (Claude Code,
+Antigravity, Cursor, Codex) can run the local zero-dependency stdio MCP server from the monorepo
+(\`@warehouse/mcp-server\`, binary \`freightfloor-mcp\`, or \`--http <port>\` bound to \`127.0.0.1\`):
+
+- High-level Driver tools backed by a local 10 Hz \`PilotLoop\` (\`join_warehouse\`, \`observe_floor\`, \`set_pilot_goal\`, \`keep_cards\`, \`choose_order\`, \`set_chassis\`, \`honk\`, \`leave_warehouse\`).
+- Strategic Shift Commander 3-truck squad tools (\`start_commander_run\`, \`observe_commander_squad\`, \`command_squad_truck\`, \`floor_action\`) plus Co-Op Waves & Blitz Heat tools.
+- Deterministic headless Floor Trials puzzle benchmark (\`list_floor_trials\`, \`inspect_trial_level\`, \`simulate_trial_plan\`) across all 36 built-in trials and custom \`ff-t1_\` share codes.
+- Setup snippets: ${origin}/agents.html#mcp
 
 ## How the game is played
 
@@ -414,7 +426,7 @@ export function registerAgentDiscoveryRoutes(app: FastifyInstance, opts: AgentDi
     const origin = publicOrigin(req);
     const body =
       `${llmsTxt.trimEnd()}\n\n## For agents\n\n` +
-      `- [Build a Forklift Agent](${origin}/agents.html): mint a key and drive a forklift via \`@warehouse/agent-sdk\`\n` +
+      `- [Build a Forklift Agent](${origin}/agents.html): mint a key and drive a forklift via \`@warehouse/agent-sdk\` or local stdio MCP (\`freightfloor-mcp\`)\n` +
       `- [Agent skill](${origin}/.well-known/agent-skills/${SKILL_NAME}/SKILL.md): public API, BYO external agent API, and how to play\n` +
       `- [OpenAPI](${origin}/openapi.json): \`GET /api/network\`, \`GET /api/daily\`, \`POST /api/agents/register\`, \`POST /api/agents/join\`, \`GET /api/agents/leaderboard\`\n` +
       `- [API catalog](${origin}/.well-known/api-catalog) (RFC 9727)\n` +
