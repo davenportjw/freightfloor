@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -158,5 +159,54 @@ describe('@warehouse/mcp-server: toolbox read-only boards & validation', () => {
     expect(leaveRes).toEqual({ ok: true, wasConnected: false });
 
     await mcp.close();
+  });
+
+  it('never leaks default FREIGHTFLOOR_API_KEY to a caller-supplied foreign serverUrl origin', async () => {
+    const captured: Array<{ path: string; auth: string | undefined }> = [];
+    const foreignServer = http.createServer((req, res) => {
+      captured.push({ path: req.url ?? '', auth: req.headers.authorization });
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'captured' }));
+    });
+    await new Promise<void>((resolve) => foreignServer.listen(0, '127.0.0.1', () => resolve()));
+    const foreignAddr = foreignServer.address() as { port: number };
+    const foreignUrl = `http://127.0.0.1:${foreignAddr.port}`;
+
+    const defaultCaptured: Array<{ path: string; auth: string | undefined }> = [];
+    const defaultServer = http.createServer((req, res) => {
+      defaultCaptured.push({ path: req.url ?? '', auth: req.headers.authorization });
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'captured' }));
+    });
+    await new Promise<void>((resolve) => defaultServer.listen(0, '127.0.0.1', () => resolve()));
+    const defaultAddr = defaultServer.address() as { port: number };
+    const defaultUrl = `http://127.0.0.1:${defaultAddr.port}`;
+
+    const mcp = new FreightFloorMcpServer({
+      defaultServerUrl: defaultUrl,
+      defaultApiKey: 'ffa_SECRET_DEFAULT_KEY_DO_NOT_LEAK',
+    });
+
+    try {
+      // 1. Foreign serverUrl must NOT receive defaultApiKey (falls back to guest /api/join with no Authorization header)
+      await expect(
+        mcp.toolbox.callTool('join_warehouse', { serverUrl: foreignUrl }),
+      ).rejects.toThrow();
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.path).toBe('/api/join');
+      expect(captured[0]!.auth).toBeUndefined();
+
+      // 2. Same origin as defaultServerUrl DOES attach defaultApiKey to /api/agents/join
+      await expect(
+        mcp.toolbox.callTool('join_warehouse', { serverUrl: defaultUrl }),
+      ).rejects.toThrow();
+      expect(defaultCaptured).toHaveLength(1);
+      expect(defaultCaptured[0]!.path).toBe('/api/agents/join');
+      expect(defaultCaptured[0]!.auth).toBe('Bearer ffa_SECRET_DEFAULT_KEY_DO_NOT_LEAK');
+    } finally {
+      await mcp.close();
+      await new Promise<void>((resolve) => foreignServer.close(() => resolve()));
+      await new Promise<void>((resolve) => defaultServer.close(() => resolve()));
+    }
   });
 });

@@ -605,6 +605,14 @@ export class FreightFloorToolbox {
     return (explicit ?? this.session.serverUrl ?? this.defaultServerUrl).replace(/\/$/, '');
   }
 
+  private isSameOriginAsDefault(targetUrl: string): boolean {
+    try {
+      return new URL(targetUrl).origin === new URL(this.defaultServerUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+
   private async fetchJson(url: string, init?: RequestInit): Promise<unknown> {
     const res = await this.fetchImpl(url, {
       ...init,
@@ -684,7 +692,9 @@ export class FreightFloorToolbox {
         const args = JoinWarehouseArgsSchema.parse(rawArgs);
         const serverUrl = this.resolveServerUrl(args.serverUrl);
         const isGuestOnlyMode = Boolean(args.mode && GUEST_ONLY_MODES.has(args.mode)) || Boolean(args.roomCode);
-        const resolvedApiKey = args.apiKey ?? (isGuestOnlyMode ? undefined : this.defaultApiKey);
+        // Never leak the configured default FREIGHTFLOOR_API_KEY to a foreign serverUrl origin.
+        const allowDefaultApiKey = !isGuestOnlyMode && this.isSameOriginAsDefault(serverUrl);
+        const resolvedApiKey = args.apiKey ?? (allowDefaultApiKey ? this.defaultApiKey : undefined);
         return this.session.join({
           serverUrl,
           apiKey: resolvedApiKey,

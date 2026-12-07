@@ -434,6 +434,26 @@ export function createLiveWebMcpBridge(deps: LiveWebMcpBridgeDeps): WebMcpAction
       if (!FORKLIFT_CLASSES.includes(chassis)) {
         return { ok: false, error: `Invalid forklift chassis "${String(chassis)}".` };
       }
+      const me = store.isDriving() ? store.myVehicle() : null;
+      if (me) {
+        const mode = me.runMode ?? store.ui.runMode ?? 'blitz';
+        const lockedMidRun =
+          isTimedRun(mode) &&
+          (me.runStartedAt != null || me.runEndsAt != null || Boolean(me.runFinished));
+        if (lockedMidRun) {
+          return {
+            ok: false,
+            error:
+              'chassis_locked_mid_run: Forklift chassis can only be changed before a timed run clock starts or in Free Range.',
+          };
+        }
+        if (chassis === 'speedster' && me.cargo.length > 1) {
+          return {
+            ok: false,
+            error: 'Drop cargo before switching to Speedster (max 1 pallet).',
+          };
+        }
+      }
       if (!actions.setChassis) {
         return { ok: false, error: 'Chassis selection is unavailable in this session.' };
       }
@@ -455,7 +475,7 @@ export function createLiveWebMcpBridge(deps: LiveWebMcpBridgeDeps): WebMcpAction
       }
       actions.startCoopWave();
       const wave = store.coopWave ?? store.world.coopWave;
-      return { ok: true, wave: wave?.active ? wave.wave : 1 };
+      return wave?.active ? { ok: true, wave: wave.wave } : { ok: true };
     },
 
     voteCoopPerk(mutator: CoopMutatorId): WebMcpActionResult {

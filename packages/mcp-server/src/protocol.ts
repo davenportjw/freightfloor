@@ -336,36 +336,93 @@ export interface HttpMcpServerHandle {
   close: () => Promise<void>;
 }
 
+const LOOPBACK_HOST_REGEX = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+const LOOPBACK_ORIGIN_REGEX = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+const MAX_DRAIN_OVERFLOW_BYTES = MAX_HTTP_BODY_BYTES * 4;
+
+function isValidOptionalPort(portStr: string | undefined): boolean {
+  if (portStr === undefined) return true;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/** Validate that an HTTP Host header targets loopback only (blocks DNS rebinding). */
+export function isAllowedLoopbackHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const match = LOOPBACK_HOST_REGEX.exec(hostHeader.trim());
+  return Boolean(match && isValidOptionalPort(match[1]));
+}
+
+/** Validate that an optional Origin header, when present, is a loopback HTTP origin. */
+export function isAllowedLoopbackOrigin(originHeader: string | undefined): boolean {
+  if (originHeader === undefined) return true;
+  const match = LOOPBACK_ORIGIN_REGEX.exec(originHeader.trim());
+  return Boolean(match && isValidOptionalPort(match[1]));
+}
+
 function readRequestBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let tooLarge = false;
+    let settled = false;
+
+    const failTooLarge = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('PAYLOAD_TOO_LARGE'));
+    };
+
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > MAX_HTTP_BODY_BYTES) {
-        reject(new Error('PAYLOAD_TOO_LARGE'));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        if (total > MAX_DRAIN_OVERFLOW_BYTES) {
+          req.pause();
+          failTooLarge();
+        }
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (tooLarge) {
+        failTooLarge();
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
-function writeJson(res: ServerResponse, statusCode: number, body: unknown): void {
+function writeJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(payload);
 }
 
 /**
  * Start a zero-dependency Streamable HTTP MCP JSON-RPC endpoint (`POST /mcp`)
- * bound strictly to `127.0.0.1`.
+ * bound strictly to `127.0.0.1` with Origin, Host, and Content-Type validation.
  */
 export async function startHttpMcpServer(
   mcp: FreightFloorMcpServer,
@@ -376,6 +433,32 @@ export async function startHttpMcpServer(
   }
 
   const server = http.createServer(async (req, res) => {
+    if (!isAllowedLoopbackHost(req.headers.host)) {
+      writeJson(
+        res,
+        403,
+        {
+          error: 'forbidden_host',
+          message: 'Host header must be a loopback address (127.0.0.1, localhost, or [::1]).',
+        },
+        { Connection: 'close' },
+      );
+      return;
+    }
+
+    if (!isAllowedLoopbackOrigin(req.headers.origin)) {
+      writeJson(
+        res,
+        403,
+        {
+          error: 'forbidden_origin',
+          message: 'Cross-origin requests are rejected; Origin must be a loopback HTTP origin.',
+        },
+        { Connection: 'close' },
+      );
+      return;
+    }
+
     const pathname = (req.url ?? '/').split('?')[0];
 
     if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/healthz/')) {
@@ -394,12 +477,53 @@ export async function startHttpMcpServer(
       return;
     }
 
+    const contentType = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      writeJson(res, 415, {
+        error: 'unsupported_media_type',
+        message: 'Content-Type: application/json is required for POST /mcp.',
+      });
+      return;
+    }
+
+    const declaredLength = Number(req.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_DRAIN_OVERFLOW_BYTES) {
+      writeJson(
+        res,
+        413,
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Payload too large: request body exceeds 1 MiB limit.' },
+        },
+        { Connection: 'close' },
+      );
+      res.once('finish', () => {
+        req.destroy();
+      });
+      return;
+    }
+
     let bodyText: string;
     try {
       bodyText = await readRequestBody(req);
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
-        writeJson(res, 413, { error: 'payload_too_large', message: 'Request body exceeds 1 MiB limit.' });
+        writeJson(
+          res,
+          413,
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Payload too large: request body exceeds 1 MiB limit.' },
+          },
+          { Connection: 'close' },
+        );
+        if (!req.complete) {
+          res.once('finish', () => {
+            req.destroy();
+          });
+        }
         return;
       }
       writeJson(res, 400, { error: 'read_error', message: 'Could not read request body.' });

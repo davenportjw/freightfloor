@@ -139,5 +139,14 @@ describe('@warehouse/mcp-server: deterministic Floor Trials solver', () => {
     });
     expect(badRes.cleared).toBe(false);
     expect(badRes.failReason).toContain('no carried pallet is bound for bay E8');
+
+    // 4. Wait-only plan advances elapsed simulation time instead of staying at 0s
+    const waitRes = simulateTrialPlan({
+      levelIdOrCode: 'first-lift',
+      steps: [{ action: 'wait', seconds: 5 }],
+    });
+    expect(waitRes.cleared).toBe(false);
+    expect(waitRes.time).toBe(5);
+    expect(waitRes.stepLog[0]?.tEnd).toBe(5);
   });
 });

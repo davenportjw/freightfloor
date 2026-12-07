@@ -717,6 +717,9 @@ export function simulateTrialPlan(rawInput: SimulateTrialPlanInput): TrialSimula
 
     if (stepSpec.action === 'wait') {
       settle();
+      if (st.status === 'ready') {
+        st.status = 'running';
+      }
       const ticks = Math.max(1, Math.round(stepSpec.seconds * 10));
       for (let k = 0; k < ticks && isLive(); k++) {
         advance(IDLE);

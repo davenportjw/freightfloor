@@ -11,6 +11,8 @@
 
   .mode-picker--grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-rows: 1fr;
+    align-items: stretch;
     gap: 8px;
   }
 
@@ -53,6 +55,7 @@
   .mode-picker--grid .mode-card {
     padding: 8px 10px;
     gap: 3px;
+    height: 100%;
   }
 
   .mode-picker--compact .mode-card {

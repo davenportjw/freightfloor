@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -5,6 +6,8 @@ import {
   MCP_RESOURCES_MANIFEST,
   MCP_TOOLS_MANIFEST,
   StdioTransport,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
   parseCliArgs,
   startHttpMcpServer,
   type HttpMcpServerHandle,
@@ -236,6 +239,130 @@ describe('@warehouse/mcp-server: protocol & transports', () => {
     });
     expect(badJsonRes.status).toBe(400);
     expect(((await badJsonRes.json()) as JsonRpcResponse).error?.code).toBe(-32700);
+  });
+
+  it('enforces loopback Host/Origin (403), application/json Content-Type (415), and clean 413 on oversized bodies', async () => {
+    // Direct helper coverage
+    expect(isAllowedLoopbackHost('127.0.0.1:4321')).toBe(true);
+    expect(isAllowedLoopbackHost('localhost:4321')).toBe(true);
+    expect(isAllowedLoopbackHost('[::1]:4321')).toBe(true);
+    expect(isAllowedLoopbackHost('evil.example:4321')).toBe(false);
+    expect(isAllowedLoopbackHost('127.0.0.1.evil.example')).toBe(false);
+    expect(isAllowedLoopbackHost(undefined)).toBe(false);
+
+    expect(isAllowedLoopbackOrigin(undefined)).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://127.0.0.1:5173')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://localhost:3000')).toBe(true);
+    expect(isAllowedLoopbackOrigin('http://[::1]:8080')).toBe(true);
+    expect(isAllowedLoopbackOrigin('https://evil.example')).toBe(false);
+    expect(isAllowedLoopbackOrigin('http://evil.example')).toBe(false);
+    expect(isAllowedLoopbackOrigin('null')).toBe(false);
+
+    const mcp = new FreightFloorMcpServer();
+    servers.push(mcp);
+    const handle = await startHttpMcpServer(mcp, { port: 0 });
+    handles.push(handle);
+
+    const rawPost = (opts: {
+      headers: Record<string, string>;
+      body: string;
+    }): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: handle.port,
+            path: '/mcp',
+            method: 'POST',
+            headers: opts.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () =>
+              resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
+            );
+          },
+        );
+        req.on('error', reject);
+        req.end(opts.body);
+      });
+
+    const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+
+    // Foreign Origin -> 403
+    const badOrigin = await rawPost({
+      headers: {
+        Host: `127.0.0.1:${handle.port}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: pingBody,
+    });
+    expect(badOrigin.status).toBe(403);
+    expect(JSON.parse(badOrigin.body)).toMatchObject({ error: 'forbidden_origin' });
+
+    // Sandboxed iframe Origin: null -> 403
+    const nullOrigin = await rawPost({
+      headers: {
+        Host: `127.0.0.1:${handle.port}`,
+        Origin: 'null',
+        'Content-Type': 'application/json',
+      },
+      body: pingBody,
+    });
+    expect(nullOrigin.status).toBe(403);
+
+    // Foreign Host (DNS rebinding) -> 403
+    const badHost = await rawPost({
+      headers: {
+        Host: 'rebind.evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: pingBody,
+    });
+    expect(badHost.status).toBe(403);
+    expect(JSON.parse(badHost.body)).toMatchObject({ error: 'forbidden_host' });
+
+    // Loopback Origin + Host + application/json -> 200
+    const goodOrigin = await rawPost({
+      headers: {
+        Host: `localhost:${handle.port}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: pingBody,
+    });
+    expect(goodOrigin.status).toBe(200);
+    expect(JSON.parse(goodOrigin.body)).toEqual({ jsonrpc: '2.0', id: 1, result: {} });
+
+    // text/plain (simple CORS bypass) -> 415
+    const textPlain = await rawPost({
+      headers: {
+        Host: `127.0.0.1:${handle.port}`,
+        'Content-Type': 'text/plain',
+      },
+      body: pingBody,
+    });
+    expect(textPlain.status).toBe(415);
+    expect(JSON.parse(textPlain.body)).toMatchObject({ error: 'unsupported_media_type' });
+
+    // Oversized 2 MiB body -> clean 413 JSON-RPC error (not ECONNRESET)
+    const bigBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'ping',
+      params: { pad: 'x'.repeat(2 * 1024 * 1024) },
+    });
+    const tooBigRes = await fetch(handle.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bigBody,
+    });
+    expect(tooBigRes.status).toBe(413);
+    const tooBigJson = (await tooBigRes.json()) as JsonRpcResponse;
+    expect(tooBigJson.error?.code).toBe(-32600);
+    expect(tooBigJson.error?.message).toMatch(/1 MiB/i);
   });
 
   it('parses CLI flags cleanly and rejects invalid ports/arguments', () => {

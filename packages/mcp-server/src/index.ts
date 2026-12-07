@@ -5,6 +5,8 @@ export {
   SERVER_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   StdioTransport,
+  isAllowedLoopbackHost,
+  isAllowedLoopbackOrigin,
   startHttpMcpServer,
   type HttpMcpServerHandle,
   type JsonRpcError,

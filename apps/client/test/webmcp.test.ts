@@ -578,6 +578,7 @@ function createLiveBridgeHarness(opts: { connected?: boolean; driving?: boolean 
           autopilot: false,
           runMode: 'blitz',
           runFinished: false,
+          runStartedAt: null,
           runEndsAt: 170,
           tactics: {
             speed: 1,
@@ -759,10 +760,40 @@ describe('Live WebMCP action bridge (main.ts + ClientStore + sessionActions)', (
     expect(parseJson(cpToggleOff)).toEqual({ ok: true, enabled: false });
     expect(sent).toContainEqual({ type: 'agentCommand', vid: 'DRV-1', directive: { autopilot: false } });
 
-    // set_chassis
+    // set_chassis: refuses honestly mid-run on a started timed run (never fakes ok)
+    const lockedChassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'speedster' });
+    expect(lockedChassisRes.isError).toBe(true);
+    expect(String(parseJson(lockedChassisRes).error)).toMatch(/chassis_locked_mid_run/i);
+    expect(sent.some((m) => m.type === 'setChassis')).toBe(false);
+
+    // set_chassis: succeeds before timed clock starts (runStartedAt/runEndsAt null)
+    const me = store.myVehicle()!;
+    me.runStartedAt = null;
+    me.runEndsAt = null;
     const chassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'speedster' });
     expect(chassisRes.isError).toBeUndefined();
     expect(sent).toContainEqual({ type: 'setChassis', chassis: 'speedster' });
+
+    // set_chassis: refuses when switching to speedster while carrying > 1 pallet
+    me.cargo = [{ id: 1 } as never, { id: 2 } as never];
+    const heavyChassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'speedster' });
+    expect(heavyChassisRes.isError).toBe(true);
+    expect(String(parseJson(heavyChassisRes).error)).toMatch(/Drop cargo/i);
+    me.cargo = [{ id: 1 } as never];
+
+    // set_chassis: refuses when runFinished is true; succeeds in freerange when active
+    me.runFinished = true;
+    const finishedChassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'reach' });
+    expect(finishedChassisRes.isError).toBe(true);
+    expect(String(parseJson(finishedChassisRes).error)).toMatch(/chassis_locked_mid_run/i);
+    me.runFinished = false;
+    me.runMode = 'freerange';
+    me.runStartedAt = 10;
+    const freeRangeChassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'reach' });
+    expect(freeRangeChassisRes.isError).toBeUndefined();
+    expect(sent).toContainEqual({ type: 'setChassis', chassis: 'reach' });
+    me.runMode = 'blitz';
+    me.runStartedAt = null;
 
     // honk: succeeds, then rejects inside 2s cooldown, then succeeds after cooldown
     const honk1 = await findTool(tools, 'honk').execute({});

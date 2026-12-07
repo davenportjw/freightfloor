@@ -102,6 +102,21 @@ export class FreightFloorSessionManager {
   private recentEchoes: Array<{ at: number; text: string; executed?: boolean; summary?: string }> = [];
   private closedResolve: (() => void) | null = null;
   private messageListeners = new Set<(msg: ServerMessage) => void>();
+  private lastChosenOrderId: number | null = null;
+  private lastChosenOrderAtMs = 0;
+
+  private markOrderChosen(orderId: number): void {
+    this.lastChosenOrderId = orderId;
+    this.lastChosenOrderAtMs = Date.now();
+  }
+
+  private pilotOrderId(orderId: number | undefined): number | undefined {
+    if (orderId === undefined) return undefined;
+    if (this.lastChosenOrderId === orderId && Date.now() - this.lastChosenOrderAtMs < 2_000) {
+      return undefined;
+    }
+    return orderId;
+  }
 
   get isConnected(): boolean {
     return Boolean(this.client?.isConnected);
@@ -276,6 +291,8 @@ export class FreightFloorSessionManager {
     }
     this.activeServerUrl = null;
     this.goal = { action: 'idle' };
+    this.lastChosenOrderId = null;
+    this.lastChosenOrderAtMs = 0;
     this.messageListeners.clear();
     return { ok: true, wasConnected: hadClient || wasConnected };
   }
@@ -349,7 +366,7 @@ export class FreightFloorSessionManager {
       this.goal.cachedOrder = target;
       return {
         action: 'deliverOrder',
-        orderId: typeof target.id === 'number' ? target.id : undefined,
+        orderId: this.pilotOrderId(typeof target.id === 'number' ? target.id : undefined),
         pickupX: target.pickupX,
         pickupY: target.pickupY,
         dropX: target.dropX,
@@ -388,7 +405,7 @@ export class FreightFloorSessionManager {
     this.goal.cachedOrder = best;
     return {
       action: 'deliverOrder',
-      orderId: typeof best.id === 'number' ? best.id : undefined,
+      orderId: this.pilotOrderId(typeof best.id === 'number' ? best.id : undefined),
       pickupX: best.pickupX,
       pickupY: best.pickupY,
       dropX: best.dropX,
@@ -423,6 +440,7 @@ export class FreightFloorSessionManager {
         obs.self?.fareOfferOrderIds?.includes(resolvedOrder.id)
       ) {
         client.chooseOrder(resolvedOrder.id);
+        this.markOrderChosen(resolvedOrder.id);
       }
     }
 
@@ -682,6 +700,7 @@ export class FreightFloorSessionManager {
   chooseOrder(orderId: number): { ok: true; orderId: number } {
     const client = this.requireClient();
     client.chooseOrder(orderId);
+    this.markOrderChosen(orderId);
     return { ok: true, orderId };
   }
 
