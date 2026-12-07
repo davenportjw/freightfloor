@@ -1,6 +1,6 @@
 /*
- * Unified 6-Mode Picker — Workspace-tight neutral cards using core tokens from tokens.css.
- * Supports both 'grid' (intro modal, 3x2) and 'compact' (menu / mode drawer, single column).
+ * Unified 6-Mode Arcade Strip — icon-led cards using core tokens from tokens.css.
+ * Supports both 'grid' (title screen, 3x2) and 'compact' (menu / mode drawer, single column).
  */
 @layer components {
   .mode-picker {
@@ -11,7 +11,7 @@
 
   .mode-picker--grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 7px;
+    gap: 8px;
   }
 
   .mode-picker--compact {
@@ -20,24 +20,38 @@
   }
 
   .mode-card {
+    --mode-accent: var(--teal);
+    --mode-tint: var(--teal-l);
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
     width: 100%;
-    padding: 11px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--line-2);
-    background: #fff;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1.5px solid rgba(148, 163, 184, 0.35);
+    background: rgba(255, 255, 255, 0.88);
     color: var(--ink);
     font: inherit;
     text-align: left;
     text-decoration: none;
     cursor: pointer;
-    transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+    box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.1);
+    transition:
+      border-color 0.14s ease,
+      background-color 0.14s ease,
+      box-shadow 0.14s ease,
+      transform 0.14s ease;
   }
 
+  .mode-card--blitz { --mode-accent: var(--blue); --mode-tint: var(--blue-l); }
+  .mode-card--daily { --mode-accent: var(--violet); --mode-tint: #f5f3ff; }
+  .mode-card--coop { --mode-accent: var(--teal); --mode-tint: var(--teal-l); }
+  .mode-card--heat { --mode-accent: #d97706; --mode-tint: var(--amber-l); }
+  .mode-card--trials { --mode-accent: var(--violet); --mode-tint: #f5f3ff; }
+  .mode-card--commander { --mode-accent: var(--green); --mode-tint: var(--green-l); }
+
   .mode-picker--grid .mode-card {
-    padding: 7px 10px;
+    padding: 8px 10px;
     gap: 3px;
   }
 
@@ -47,26 +61,55 @@
   }
 
   .mode-card:hover {
-    border-color: var(--teal);
-    background: var(--soft-2);
+    border-color: var(--mode-accent);
+    background: #fff;
+    transform: translateY(-1px);
+    box-shadow: 0 6px 14px -6px rgba(15, 23, 42, 0.18);
   }
 
   .mode-card:focus-visible {
-    outline: 2px solid var(--teal);
+    outline: 2px solid var(--mode-accent);
     outline-offset: 2px;
   }
 
   .mode-card.is-active {
-    border-color: var(--teal);
-    background: var(--teal-l);
-    box-shadow: inset 3px 0 0 var(--teal);
+    border-color: var(--mode-accent);
+    background: var(--mode-tint);
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--mode-accent) 22%, transparent),
+      0 6px 14px -6px color-mix(in srgb, var(--mode-accent) 36%, transparent);
   }
 
   .mode-card__head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+  }
+
+  .mode-card__title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mode-card__icon {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    font-size: 13px;
+    line-height: 1;
+    flex: none;
+    background: var(--mode-tint);
+    color: var(--mode-accent);
+  }
+
+  .mode-card.is-active .mode-card__icon {
+    background: var(--mode-accent);
+    color: #fff;
   }
 
   .mode-card__title {
@@ -74,30 +117,33 @@
     font-weight: 800;
     color: var(--ink);
     line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .mode-card__meta {
     flex: none;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 700;
     font-family: var(--font-mono);
     color: var(--muted);
     padding: 1px 6px;
     border-radius: 999px;
-    background: var(--soft);
+    background: rgba(241, 245, 249, 0.9);
     border: 1px solid var(--line);
   }
 
   .mode-card.is-active .mode-card__meta {
     background: #fff;
-    border-color: var(--teal);
-    color: var(--teal-d);
+    border-color: var(--mode-accent);
+    color: var(--ink);
   }
 
   .mode-card__blurb {
     margin: 0;
     font-size: 11.5px;
-    line-height: 1.3;
+    line-height: 1.28;
     color: var(--muted);
   }
 
@@ -106,7 +152,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    margin-top: 1px;
+    margin-top: 2px;
   }
 
   .mode-card__stat {
@@ -114,7 +160,7 @@
     align-items: center;
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 700;
     font-family: var(--font-mono);
     background: var(--amber-l);
@@ -129,7 +175,7 @@
   }
 
   .mode-card__packs {
-    font-size: 10px;
+    font-size: 9.5px;
     font-family: var(--font-mono);
     color: var(--faint);
     letter-spacing: -0.02em;
@@ -139,9 +185,17 @@
   }
 
   .mode-card__weekly {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
-    color: var(--teal-d);
+    color: var(--violet);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Keep grid cards compact and airy on the title screen while preserving full stats in DOM. */
+  .mode-picker--grid .mode-card__packs {
+    display: none;
   }
 
   @media (max-width: 720px) {

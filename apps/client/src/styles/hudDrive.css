@@ -33,6 +33,37 @@
   #run .seg-crisis.crisis-xdock_surge { background: var(--blue-l); color: var(--blue-d); }
   #run .seg-crisis.crisis-hazmat_leak { background: var(--bad-bg); color: var(--red); }
   #run .crisis-pill__text { font-size: 12.5px; font-weight: 700; white-space: nowrap; }
+  #run .seg-coop {
+    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+    min-width: 118px; padding: 6px 12px; background: var(--teal-l); color: var(--teal-d);
+  }
+  #run .seg-coop.urgent { background: var(--amber-l); color: var(--red); }
+  #run .coop-capsule__text { font-size: 12px; font-weight: 800; white-space: nowrap; line-height: 1.1; }
+  #run .coop-capsule__bar {
+    display: block; width: 100%; height: 5px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.12); overflow: hidden;
+  }
+  #run .coop-capsule__bar > i {
+    display: block; height: 100%; border-radius: 999px; background: var(--teal);
+    transition: width 0.18s ease-out;
+  }
+  #run .seg-coop.urgent .coop-capsule__bar > i { background: var(--amber); }
+  #run .seg-combo.combo-hot {
+    background: linear-gradient(180deg, #fffbeb 0%, #fef3c7 100%);
+    box-shadow: inset 0 -2px 0 rgba(217, 119, 6, 0.45);
+  }
+  #run .seg-combo.combo-hot .combo-badge {
+    color: #b45309;
+    font-size: 26px;
+    text-shadow: 0 1px 0 rgba(255, 255, 255, 0.8);
+  }
+  #run .seg-combo.combo-hot.max {
+    background: linear-gradient(180deg, #fef3c7 0%, #fde68a 100%);
+    box-shadow: inset 0 -2px 0 #d97706;
+  }
+  #run .seg-combo.combo-hot.max .combo-badge {
+    color: #92400e;
+  }
   #run .streak.hot .big, #run .seg.max .big { color: var(--amber); }
   #run .pips { display: flex; gap: 3px; align-items: center; height: 16px; }
   #run .pip,
@@ -55,12 +86,31 @@
   .run-delta.down { color: var(--red); }
 
   /* ---- objective stack ---- */
+  /* Centered without transform so position:fixed Arcade #fare docks cleanly to the viewport bottom-left. */
   .top-stack {
-    position: fixed; top: 96px; left: 50%; transform: translateX(-50%); z-index: 20;
-    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    position: fixed; top: 88px; left: 0; right: 0; margin: 0 auto; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
     pointer-events: none; max-width: calc(100vw - 2 * var(--gap) - 520px); min-width: 320px;
   }
   .top-stack > * { pointer-events: auto; }
+  /* Arcade HUD (default): tighter top capsule + 1-line objective opens the 3D windshield. */
+  body[data-hud-style='arcade'] #run .seg {
+    grid-template-rows: 26px 14px; row-gap: 1px; min-width: 88px; padding: 6px 13px 5px;
+  }
+  body[data-hud-style='arcade'] #run .big { font-size: 23px; line-height: 26px; }
+  body[data-hud-style='arcade'] #run .seg-mode .big { font-size: 17px; }
+  body[data-hud-style='arcade'] #run .sub { font-size: 10.5px; line-height: 14px; }
+  body[data-hud-style='arcade'] .top-stack { top: 70px; gap: 5px; }
+  body[data-hud-style='arcade'] #objective {
+    padding: 6px 14px; font-size: 14px;
+  }
+  /* Active Co-Op wave progress merges inline into #run in Arcade mode (intermission/gameover still show #coopHud). */
+  body[data-mode='driving'][data-hud-style='arcade'][data-coop-phase='active'] #coopHud {
+    display: none !important;
+  }
+  body[data-mode='driving'][data-hud-style='arcade'][data-coop-phase='active'].coop-active .top-stack {
+    top: 70px;
+  }
   #objective {
     border-radius: 999px; padding: 8px 16px; font-size: 15px; font-weight: 600; color: var(--ink);
     display: flex; align-items: center; gap: 6px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
@@ -76,6 +126,74 @@
   #alert .go, #alert .x { flex: none; }
   #reloc { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 14px; border-radius: 999px; font-size: 13px; }
   #fare { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  /* Arcade HUD: dock #fare bottom-left & #dailyGhostSlot bottom-right above #dash — never across the 3D windshield! */
+  body[data-hud-style='arcade'] #fare {
+    position: fixed;
+    left: var(--gap);
+    bottom: calc(var(--gap) + 60px);
+    z-index: 21;
+    align-items: flex-start;
+    max-width: min(440px, calc(100vw - 2 * var(--gap)));
+  }
+  body[data-hud-style='arcade'] #dailyGhostSlot {
+    position: fixed;
+    right: var(--gap);
+    bottom: calc(var(--gap) + 60px);
+    z-index: 21;
+    justify-content: flex-end;
+  }
+  body[data-hud-style='arcade'] #fare .fare-row {
+    justify-content: flex-start;
+    background: var(--glass-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-color: var(--glass-border);
+    box-shadow: var(--glass-shadow);
+  }
+  .fare-toggle-chip {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: var(--glass-shadow);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    max-width: 100%;
+    transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.12s ease;
+  }
+  .fare-toggle-chip:hover {
+    border-color: var(--blue);
+    background: #fff;
+    transform: translateY(-1px);
+  }
+  .fare-toggle-chip:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 1px;
+  }
+  .fare-toggle-chip__text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fare-collapse-btn {
+    width: 24px;
+    height: 24px;
+    font-size: 12px;
+  }
+  .fare-row.rival--arcade {
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
   .fare-row {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
     background: rgba(255, 255, 255, 0.92); border: 1px solid var(--line-2); border-radius: 12px;
@@ -375,6 +493,11 @@
     #run .pip.on,
     #run .pips > i.on {
       animation: combo-pip-fill 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    #run .seg-combo.combo-hot .combo-badge {
+      display: inline-block;
+      animation: score-tick-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
     }
 
     #contracts .q.flash .ct-bar > i.on {

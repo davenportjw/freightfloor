@@ -78,6 +78,20 @@ export function countdownText(offer: Pick<FareOffer, 'since' | 'carpool'>, nowT:
   return offer.carpool ? `Carpool lapses in ${s}s` : `Co-Pilot picks in ${s}s`;
 }
 
+/** Compact 1-line label for the collapsed Arcade HUD order-choice chip (`Next Order · #7 → E2 · 42 pts · 4s`). */
+export function compactFareChipText(
+  offer: FareOffer | null | undefined,
+  highlightedIdx: number,
+  nowT: number,
+): string | null {
+  const pills = optionPills(offer, highlightedIdx);
+  if (!offer || !pills.length) return null;
+  const hi = pills.find((p) => p.highlighted) ?? pills[0]!;
+  const secs = secondsLeft(offer, nowT);
+  const prefix = offer.carpool ? 'Carpool' : 'Next Order';
+  return `${prefix} · ${hi.label} · ${hi.valueText} · ${secs}s`;
+}
+
 /** Identity of an offer: the highlight resets when this changes. */
 export function fareOfferKey(offer: FareOffer | null | undefined): string | null {
   if (!offer || !offer.options.length) return null;

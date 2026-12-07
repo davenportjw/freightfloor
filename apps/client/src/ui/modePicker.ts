@@ -24,6 +24,7 @@ export type ModePickerVariant = 'grid' | 'compact';
 
 export interface ModeCardSpec {
   id: GameModeId;
+  icon: string;
   title: string;
   meta: string;
   blurb: string;
@@ -33,44 +34,50 @@ export interface ModeCardSpec {
 export const GAME_MODE_CATALOG: readonly ModeCardSpec[] = [
   {
     id: 'blitz',
+    icon: '⚡',
     title: '3-Min Blitz',
-    meta: 'Solo · 3 min',
-    blurb: 'Three-minute solo sprint for top floor score.',
+    meta: '3 min',
+    blurb: '3-minute solo high-score sprint.',
     accent: 'blitz',
   },
   {
     id: 'daily',
+    icon: '📅',
     title: 'Daily Shift',
-    meta: 'Daily · Ghosts',
-    blurb: 'Same seeded shift and live ghost rivals for everyone today.',
+    meta: 'Daily',
+    blurb: 'Seeded shift with live ghosts.',
     accent: 'daily',
   },
   {
     id: 'coop',
+    icon: '🤝',
     title: 'Co-Op Waves',
-    meta: 'Co-Op · Quotas',
-    blurb: 'Team delivery quotas with between-wave perk votes.',
+    meta: 'Co-Op',
+    blurb: 'Team quotas and perk votes.',
     accent: 'coop',
   },
   {
     id: 'heat',
+    icon: '🏁',
     title: 'Blitz Heats',
-    meta: '2–8 Players',
-    blurb: 'Synced 3-minute multiplayer heats and friend rooms.',
+    meta: '2–8 P',
+    blurb: 'Synced 2–8 player friend races.',
     accent: 'heat',
   },
   {
     id: 'trials',
+    icon: '★',
     title: 'Floor Trials',
-    meta: '36 Levels · 4 Sites',
-    blurb: 'Precision forklift puzzles, Platinum medals, and share codes.',
+    meta: '36 Lvls',
+    blurb: 'Precision puzzles & Platinum medals.',
     accent: 'trials',
   },
   {
     id: 'commander',
+    icon: '🧠',
     title: 'Shift Commander',
-    meta: '3-Truck AI Squad',
-    blurb: 'Dispatch a 3-truck AI squad with live strategies and zones.',
+    meta: '3-Truck AI',
+    blurb: 'Command a 3-truck AI squad.',
     accent: 'commander',
   },
 ] as const;
@@ -187,7 +194,10 @@ export function mountModePicker(container: HTMLElement, opts: ModePickerOptions 
         GAME_MODE_CATALOG.map((mode) => {
           const active = state.activeMode === mode.id;
           const header = el('div', { class: 'mode-card__head' }, [
-            el('span', { class: 'mode-card__title', text: mode.title }),
+            el('span', { class: 'mode-card__title-wrap' }, [
+              el('span', { class: 'mode-card__icon', text: mode.icon, attrs: { 'aria-hidden': 'true' } }),
+              el('span', { class: 'mode-card__title', text: mode.title }),
+            ]),
             el('span', { class: 'mode-card__meta', text: mode.meta }),
           ]);
           const body = el('p', { class: 'mode-card__blurb', text: mode.blurb });

@@ -367,6 +367,7 @@ function boot(): void {
         store.changed();
       }
     },
+    () => store.isArcadeIsoSteerActive(),
   );
 
   // ---- shared presentation, soundscape, and renderers ----------------------
@@ -795,6 +796,7 @@ function boot(): void {
         );
         coopHud.update(visibleWave, store.world.t);
         document.body.classList.toggle('coop-active', !coopHudEl.hidden);
+        document.body.dataset.coopPhase = coopHudEl.getAttribute('data-coop-phase') ?? 'hidden';
       },
     });
   }
@@ -992,7 +994,9 @@ function boot(): void {
     presentation.setVisualSettings(visSettings);
     applyUnifiedVisualSettings(unified, visSettings);
     document.body.dataset.mode = mode;
+    document.body.dataset.hudStyle = store.hudStyle();
     document.body.classList.toggle('hud-minimal', store.ui.hudMinimal);
+    input.syncSteerMode(performance.now());
     scrim.hidden = !(ov === 'pick' || ov === 'standings' || ov === 'results');
     canvas.classList.toggle('cone-mode', store.coneMode);
     for (const m of modules) {

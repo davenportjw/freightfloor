@@ -4,6 +4,7 @@
  * changelog view (src/changelog.ts) with a NEW dot until the latest release has been opened. Shown on load (unless `warehouse.help.seen === 'skip'`)
  * and reopened anytime via `?` or the top-right `Intro & Rules ?` toolbar button.
  */
+import type { CameraViewMode } from './types.js';
 import type { UiCtx, UiModule } from './context.js';
 import { button, el, kbd, setText } from './dom.js';
 import type { ForkliftClass } from '@warehouse/protocol';
@@ -42,6 +43,22 @@ export interface HelpModule extends UiModule {
 /** Start button label: "Connecting…" while a drive is queued before the welcome arrived. */
 export function introStartLabel(pendingDrive: boolean): string {
   return pendingDrive ? 'Connecting…' : 'Start driving →';
+}
+
+/** Primary arcade title-screen CTA label ("▶ PLAY" / "Connecting…"). */
+export function introPlayLabel(pendingDrive: boolean): string {
+  return pendingDrive ? 'Connecting…' : '▶ PLAY';
+}
+
+/** Compact 1-line live shard indicator shown on the title screen hero stage. */
+export function introLiveShardText(
+  siteId: string | null | undefined,
+  vehicleCount: number,
+  welcomed: boolean,
+): string {
+  const site = (siteId || 'den-1').toUpperCase();
+  if (!welcomed) return `Waking ${site}…`;
+  return vehicleCount > 0 ? `${site} · ${vehicleCount} rolling` : `${site} · LIVE`;
 }
 
 /** How frequently the cold-start quip rotates while a sleeping warehouse shard spins up. */
@@ -213,15 +230,22 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
 
   const startBtn = el('button', {
     class: 'btn drive intro-start-btn',
-    attrs: { type: 'submit', 'data-action': 'close-intro' },
-    text: 'Start driving →',
+    attrs: { type: 'submit', 'data-action': 'close-intro', 'aria-label': 'Play — Start driving' },
+    text: introPlayLabel(false),
     onClick: (ev) => {
       ev.preventDefault();
       tryEnterFloor();
     },
   });
 
-  // ---- view switch: one secondary pill button to the AI explainer, one back ----
+  // ---- view switch: Controls & Rules drawer toggle + AI explainer + What's new + back ----
+  let controlsOpen = false;
+  const controlsToggleBtn = button('📖 Controls & Rules', 'btn intro-controls-link', () => {
+    setControlsOpen(!controlsOpen);
+  });
+  controlsToggleBtn.dataset.role = 'intro-controls-toggle';
+  controlsToggleBtn.setAttribute('aria-expanded', 'false');
+
   const aiLink = button('🧠 How the AI works', 'btn intro-ai-link', () => switchTab('ai'));
   aiLink.dataset.introTab = 'ai';
   aiLink.setAttribute('aria-expanded', 'false');
@@ -545,53 +569,53 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
   syncChaseViewHelp();
   syncCabViewHelp();
 
-  // ---- Pre-run Forklift Class selector (persisted; does not block Run 1) ----
+  // ---- Immediate Toy Controls Row: Pick Your Ride + View Pill + Sound Pill ----
+  const RIDE_VIBES: Record<ForkliftClass, { icon: string; vibe: string }> = {
+    counterbalance: { icon: FORKLIFT_ICON, vibe: 'All-Rounder' },
+    reach: { icon: '↺', vibe: 'Tight Drift' },
+    speedster: { icon: '⚡', vibe: 'Turbo Sniper' },
+  };
   const getChassis = (): ForkliftClass =>
     typeof ctx.store.chassis === 'function' ? ctx.store.chassis() : (ctx.store.ui?.chassis ?? 'counterbalance');
   const chassisBtns = new Map<ForkliftClass, HTMLElement>();
-  const chassisBox = el(
+  const chassisStrip = el(
     'div',
-    { class: 'intro-lift-mode intro-chassis', attrs: { 'data-role': 'intro-chassis' } },
-    [
-      el('div', { class: 'intro-lift-mode__bar' }, [
-        el('div', { class: 'intro-lift-mode__info' }, [
-          el('span', { class: 'intro-lift-mode__title' }, [FORKLIFT_ICON, ' ', b('Forklift')]),
-          el('span', {
-            class: 'intro-lift-mode__sub',
-            text: 'Choose your chassis before moving (Counterbalance, Reach, or Speedster).',
-          }),
-        ]),
-        el(
-          'div',
-          { class: 'chassis-chips', attrs: { role: 'group', 'aria-label': 'Forklift class' } },
-          CHASSIS_OPTIONS.map((opt) => {
-            const btn = el(
-              'button',
-              {
-                class: `chassis-chip${getChassis() === opt.id ? ' on' : ''}`,
-                title: opt.tip,
-                attrs: {
-                  type: 'button',
-                  'data-chassis': opt.id,
-                  'aria-pressed': String(getChassis() === opt.id),
-                },
-                onClick: () => {
-                  if (typeof ctx.actions.setChassis === 'function') ctx.actions.setChassis(opt.id);
-                  else ctx.store.setChassis?.(opt.id);
-                  syncChassisHelp();
-                },
-              },
-              [
-                el('span', { class: 'chassis-chip__name', text: opt.label }),
-                el('span', { class: 'chassis-chip__meta', text: opt.traits }),
-              ],
-            );
-            chassisBtns.set(opt.id, btn);
-            return btn;
-          }),
-        ),
-      ]),
-    ],
+    {
+      class: 'intro-ride-strip',
+      attrs: { role: 'group', 'aria-label': 'Pick your ride', 'data-role': 'intro-chassis' },
+    },
+    CHASSIS_OPTIONS.map((opt) => {
+      const meta = RIDE_VIBES[opt.id];
+      const iconWrap = el('span', { class: 'intro-ride-card__icon', attrs: { 'aria-hidden': 'true' } });
+      if (meta.icon === FORKLIFT_ICON) iconWrap.append(forkliftIcon());
+      else iconWrap.textContent = meta.icon;
+      const btn = el(
+        'button',
+        {
+          class: `chassis-chip intro-ride-card${getChassis() === opt.id ? ' on' : ''}`,
+          title: opt.tip,
+          attrs: {
+            type: 'button',
+            'data-chassis': opt.id,
+            'aria-pressed': String(getChassis() === opt.id),
+          },
+          onClick: () => {
+            if (typeof ctx.actions.setChassis === 'function') ctx.actions.setChassis(opt.id);
+            else ctx.store.setChassis?.(opt.id);
+            syncChassisHelp();
+          },
+        },
+        [
+          iconWrap,
+          el('span', { class: 'intro-ride-card__text' }, [
+            el('span', { class: 'chassis-chip__name', text: opt.label }),
+            el('span', { class: 'chassis-chip__meta', text: meta.vibe }),
+          ]),
+        ],
+      );
+      chassisBtns.set(opt.id, btn);
+      return btn;
+    }),
   );
   let lastChassis: ForkliftClass | null = null;
   const syncChassisHelp = (): void => {
@@ -605,6 +629,112 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     }
   };
   syncChassisHelp();
+
+  // Compact View Pill (Iso / Chase / Cab) right in the Toy Controls Row.
+  const getCameraViewMode = (): CameraViewMode =>
+    typeof ctx.store.cameraViewMode === 'function'
+      ? ctx.store.cameraViewMode()
+      : (ctx.store.ui?.cameraViewMode ?? (ctx.store.isCabViewPref?.() ? 'cab' : 'iso'));
+  const selectCameraView = (mode: CameraViewMode): void => {
+    if (typeof ctx.actions.setCameraViewMode === 'function') ctx.actions.setCameraViewMode(mode);
+    else if (typeof ctx.store.setCameraViewMode === 'function') ctx.store.setCameraViewMode(mode);
+    else if (mode === 'cab') ctx.store.setCabView?.(true);
+    else ctx.store.setCabView?.(false);
+    syncViewPill();
+    syncChaseViewHelp();
+    syncCabViewHelp();
+  };
+  const viewPillBtns = new Map<CameraViewMode, HTMLElement>();
+  const VIEW_PILL_OPTIONS: ReadonlyArray<{ id: CameraViewMode; label: string; title: string; role?: string }> = [
+    { id: 'iso', label: 'Iso', title: 'Isometric overview camera' },
+    { id: 'chase', label: 'Chase', title: '3rd-person Chase Cam behind your forklift (K)' },
+    {
+      id: 'cab',
+      label: 'Cab',
+      title: 'First-person Cab View from the forklift seat (P)',
+      role: 'intro-cab-view',
+    },
+  ];
+  const viewPill = el(
+    'div',
+    {
+      class: 'intro-view-pill',
+      attrs: { role: 'group', 'aria-label': 'Camera view', 'data-role': 'intro-drive-camera' },
+    },
+    VIEW_PILL_OPTIONS.map((v) => {
+      const active = getCameraViewMode() === v.id;
+      const btn = el('button', {
+        class: `seg-btn intro-view-pill__btn${active ? ' on' : ''}`,
+        text: v.label,
+        title: v.title,
+        attrs: {
+          type: 'button',
+          'data-view-mode': v.id,
+          ...(v.role ? { 'data-role': v.role } : {}),
+          'aria-pressed': String(active),
+        },
+        onClick: () => selectCameraView(v.id),
+      });
+      viewPillBtns.set(v.id, btn);
+      return btn;
+    }),
+  );
+  let lastViewPillMode: CameraViewMode | null = null;
+  const syncViewPill = (): void => {
+    const mode = getCameraViewMode();
+    if (lastViewPillMode === mode) return;
+    lastViewPillMode = mode;
+    for (const [id, btn] of viewPillBtns) {
+      const active = id === mode;
+      btn.classList.toggle('on', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  };
+  syncViewPill();
+
+  // 1-click Sound FX pill right next to the View Pill / PLAY (OFF until clicked — zero surprise autoplay).
+  const getSoundOn = (): boolean =>
+    typeof ctx.store.isSoundEnabled === 'function'
+      ? ctx.store.isSoundEnabled()
+      : Boolean(ctx.store.ui?.soundEnabled);
+  const soundBtn = el('button', {
+    class: `btn intro-sound-btn${getSoundOn() ? ' on' : ''}`,
+    text: getSoundOn() ? '🔊 Sound ON' : '🔇 Sound OFF',
+    title: 'Toggle forklift motor hum, combo chimes, and custom horns (off until clicked)',
+    attrs: {
+      type: 'button',
+      'data-role': 'intro-sound-toggle',
+      'data-act': 'toggle-sound',
+      'aria-pressed': String(getSoundOn()),
+    },
+    onClick: () => {
+      const next = !getSoundOn();
+      if (typeof ctx.actions.setSoundEnabled === 'function') ctx.actions.setSoundEnabled(next);
+      else if (typeof ctx.store.setSoundEnabled === 'function') ctx.store.setSoundEnabled(next);
+      syncSoundHelp();
+    },
+  });
+  let lastSoundOn: boolean | null = null;
+  const syncSoundHelp = (): void => {
+    const on = getSoundOn();
+    if (lastSoundOn === on) return;
+    lastSoundOn = on;
+    setText(soundBtn, on ? '🔊 Sound ON' : '🔇 Sound OFF');
+    soundBtn.classList.toggle('on', on);
+    soundBtn.setAttribute('aria-pressed', String(on));
+  };
+  syncSoundHelp();
+
+  const toyControlsRow = el('div', { class: 'intro-toy-row', attrs: { 'data-role': 'intro-toy-controls' } }, [
+    el('div', { class: 'intro-toy-group intro-toy-group--ride' }, [
+      el('span', { class: 'intro-toy-label', text: 'Pick Your Ride' }),
+      chassisStrip,
+    ]),
+    el('div', { class: 'intro-toy-group intro-toy-group--quick' }, [
+      el('span', { class: 'intro-toy-label', text: 'View & Sound' }),
+      el('div', { class: 'intro-quick-toggles' }, [viewPill, soundBtn]),
+    ]),
+  ]);
 
   let lastRackLift: boolean | null = null;
   let lastMobile: boolean | null = null;
@@ -794,9 +924,17 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     modePickerSlot,
   ]);
 
-  const playPane = el(
-    'section',
-    { class: 'intro-pane', attrs: { 'data-pane': 'rules', role: 'region', 'aria-label': 'How to Play' } },
+  const launchpad = el('div', { class: 'intro-launchpad', attrs: { 'data-role': 'intro-launchpad' } }, [
+    modePickerSection,
+    toyControlsRow,
+  ]);
+
+  const rulesPanel = el(
+    'div',
+    {
+      class: 'intro-rules-panel',
+      attrs: { id: 'introRulesPanel', 'data-role': 'intro-rules-panel' },
+    },
     [
       el('ol', { class: 'intro-steps' }, [
         step('1', FORKLIFT_ICON, 'Drive', step1Body),
@@ -812,7 +950,9 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
         chargeChip,
       ]),
       el('p', { class: 'intro-goal' }, ['Out-ship the AI forklifts and finish the shift ', b('#1'), '.']),
-      modePickerSection,
+      dailyBox,
+      // Lift Mode + Camera side by side; Lift Mode spans both columns while its explainer is open.
+      el('div', { class: 'intro-options' }, [liftModeBox, cameraBox]),
       el(
         'aside',
         { class: 'intro-agent-banner', attrs: { 'data-role': 'intro-agent-banner' } },
@@ -831,15 +971,18 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
           ),
         ],
       ),
-      dailyBox,
-      chassisBox,
-      // Lift Mode + Camera side by side; Lift Mode spans both columns while its explainer is open.
-      el('div', { class: 'intro-options' }, [liftModeBox, cameraBox]),
-      el('details', { class: 'intro-keys' }, [
+      el('details', { class: 'intro-keys', attrs: { open: '' } }, [
         el('summary', { text: 'All controls' }),
         controlsTable,
       ]),
     ],
+  );
+  rulesPanel.hidden = true;
+
+  const playPane = el(
+    'section',
+    { class: 'intro-pane', attrs: { 'data-pane': 'rules', role: 'region', 'aria-label': 'How to Play' } },
+    [launchpad, rulesPanel],
   );
 
   // ---- The AI Inside ----
@@ -1457,9 +1600,35 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
   );
   whatsNewPane.hidden = true;
 
+  function setControlsOpen(open: boolean): void {
+    controlsOpen = open;
+    if (open) {
+      playPane.hidden = false;
+      aiPane.hidden = true;
+      lifecyclePane.hidden = true;
+      whatsNewPane.hidden = true;
+      aiLink.hidden = false;
+      aiLink.setAttribute('aria-expanded', 'false');
+      whatsNewLink.hidden = false;
+      backLink.hidden = true;
+    }
+    launchpad.hidden = controlsOpen;
+    rulesPanel.hidden = !controlsOpen;
+    controlsToggleBtn.classList.toggle('on', controlsOpen);
+    controlsToggleBtn.setAttribute('aria-expanded', String(controlsOpen));
+    setText(controlsToggleBtn, controlsOpen ? '← Back to Title' : '📖 Controls & Rules');
+  }
+
   function switchTab(tab: IntroTab): void {
     const view = tab === 'play' ? 'play' : tab === 'whatsnew' ? 'whatsnew' : 'ai';
     const ai = view === 'ai';
+    controlsOpen = false;
+    launchpad.hidden = false;
+    rulesPanel.hidden = true;
+    controlsToggleBtn.classList.remove('on');
+    controlsToggleBtn.setAttribute('aria-expanded', 'false');
+    setText(controlsToggleBtn, '📖 Controls & Rules');
+    controlsToggleBtn.hidden = view !== 'play';
     playPane.hidden = view !== 'play';
     aiPane.hidden = !ai;
     lifecyclePane.hidden = !ai;
@@ -1474,8 +1643,16 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
     }
   }
 
-  // ---- cold-start / floor spin-up ticker ----
+  // ---- cold-start / live shard status pill ----
   const mountedAtMs = Date.now();
+  const liveShardTextEl = el('span', {
+    class: 'intro-live-pill__text num',
+    attrs: { 'data-role': 'intro-live-shard' },
+  });
+  const liveShardPill = el('div', { class: 'intro-live-pill' }, [
+    el('span', { class: 'intro-live-pill__dot', attrs: { 'aria-hidden': 'true' } }),
+    liveShardTextEl,
+  ]);
   const spinupBadge = el('span', {
     class: 'intro-spinup__badge num',
     attrs: { 'data-role': 'intro-spinup-badge' },
@@ -1500,20 +1677,30 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       },
     },
     [
+      liveShardPill,
       el('div', { class: 'intro-spinup__top' }, [spinupBadge, spinupHeadline]),
       spinupQuip,
     ],
   );
 
   const syncSpinup = (): void => {
+    const welcomed = Boolean(ctx.store.welcomed);
     const status = introSpinupStatus({
-      welcomed: Boolean(ctx.store.welcomed),
+      welcomed,
       pendingDrive: Boolean(ctx.store.ui.pendingDrive),
       elapsedMs: Math.max(0, Date.now() - mountedAtMs),
       siteId: ctx.store.siteId,
     });
+    const liveLabel = introLiveShardText(
+      ctx.store.siteId,
+      ctx.store.world?.vehicles?.length ?? 0,
+      welcomed,
+    );
     if (spinupBox.dataset.tone !== status.tone) {
       spinupBox.dataset.tone = status.tone;
+    }
+    if (liveShardTextEl.textContent !== liveLabel) {
+      liveShardTextEl.textContent = liveLabel;
     }
     if (spinupBadge.textContent !== status.badge) {
       spinupBadge.textContent = status.badge;
@@ -1558,21 +1745,27 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
   const card = el(
     'div',
     {
-      class: 'hud help-card intro-modal intro-main',
+      class: 'hud help-card intro-modal intro-main intro-title-stage',
       attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'helpTitle' },
     },
     [
-      el('header', { class: 'intro-head' }, [
+      el('header', { class: 'intro-head intro-hero' }, [
         el('img', {
           class: 'intro-logo-banner',
           attrs: {
             src: '/assets/freightfloor-logo.svg',
-            alt: 'Freight Floor — Grab pallets. Thread the aisles. Beat the 3-minute clock.',
+            alt: 'Freight Floor — Stack pallets. Drift aisles. Out-ship the bots.',
             width: '560',
             height: '136',
           },
         }),
         el('h2', { class: 'sr-only', text: 'Freight Floor', attrs: { id: 'helpTitle' } }),
+        el('p', {
+          class: 'intro-hero-tagline',
+          text: 'Stack pallets. Drift aisles. Out-ship the bots.',
+          attrs: { 'data-role': 'intro-hero-tagline' },
+        }),
+        spinupBox,
         el(
           'a',
           {
@@ -1595,11 +1788,14 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
           ],
         ),
       ]),
-      el('div', { class: 'intro-tabs', attrs: { 'aria-label': 'Intro sections' } }, [aiLink, whatsNewLink, backLink]),
-      // Only the body scrolls: the logo, tabs, spin-up status, and footer (Floor Trials / Start
-      // driving) stay pinned so neither way to play can scroll out of view.
+      el('div', { class: 'intro-tabs', attrs: { 'aria-label': 'Intro sections' } }, [
+        controlsToggleBtn,
+        aiLink,
+        whatsNewLink,
+        backLink,
+      ]),
+      // Only the body scrolls: the hero emblem, tabs, and PLAY footer stay pinned.
       el('div', { class: 'intro-body' }, [playPane, aiPane, lifecyclePane, whatsNewPane]),
-      spinupBox,
       footer,
     ],
   );
@@ -1619,6 +1815,8 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       syncDriveCameraHelp();
       syncChaseViewHelp();
       syncCabViewHelp();
+      syncViewPill();
+      syncSoundHelp();
       syncChassisHelp();
       syncDailyHelp();
       modePicker.update({
@@ -1627,7 +1825,7 @@ export function mountHelp(overlay: HTMLElement, ctx: UiCtx, opts: HelpMountOptio
       });
       syncSpinup();
       const pending = Boolean(ctx.store.ui.pendingDrive);
-      const label = introStartLabel(pending);
+      const label = introPlayLabel(pending);
       if (startBtn.textContent !== label) startBtn.textContent = label;
       startBtn.setAttribute('aria-busy', String(pending));
       const open = ctx.store.ui.helpOpen;

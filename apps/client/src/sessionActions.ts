@@ -22,7 +22,7 @@ import { dailyGhostModeLabel, type DailyGhostMode } from './render/ghost.js';
 import type { RenderLayers } from './renderer.js';
 import { resumeInputError, saveResumeCode } from './resumeCode.js';
 import type { ClientStore } from './state.js';
-import { nextRunDisplayName, saveHudMinimal } from './state.js';
+import { nextRunDisplayName } from './state.js';
 import { pickDriveTarget } from './ui/commandBar.js';
 import type { Actions } from './ui/context.js';
 import { todayDaily } from './ui/daily.js';
@@ -185,6 +185,9 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     cycleFare() {
       const off = store.myFareOffer();
       if (!off) return;
+      if (store.hudStyle() === 'arcade' && !store.ui.fareExpanded) {
+        store.ui.fareExpanded = true;
+      }
       store.ui.fareSel = cycleIndex(store.ui.fareSel, off.options.length);
       store.changed();
     },
@@ -282,9 +285,7 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
       store.changed();
     },
     toggleMinimal() {
-      store.ui.hudMinimal = !store.ui.hudMinimal;
-      saveHudMinimal(store.ui.hudMinimal);
-      store.changed();
+      store.cycleHudLayout();
     },
     toggleDriveCamera() {
       store.toggleDriveCameraMode();

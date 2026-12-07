@@ -21,6 +21,7 @@
 
   @media (max-width: 1100px) {
     .top-stack { max-width: calc(100dvw - 2 * var(--gap)); top: 140px; }
+    body[data-hud-style='arcade'] .top-stack { top: 72px; }
     #contracts { width: 220px; }
     .stats4 { grid-template-columns: repeat(2, 1fr); }
     .sheet .cols { grid-template-columns: 1fr; }
@@ -138,12 +139,22 @@
     }
 
     /* Top stack sits below #run without overlapping, and stays well above vertical center */
-    .top-stack {
+    .top-stack,
+    body[data-hud-style='arcade'] .top-stack {
       top: 48px;
       width: calc(100dvw - 16px);
       max-width: calc(100dvw - 16px);
       min-width: 0;
       gap: 4px;
+    }
+    body[data-hud-style='arcade'] #fare {
+      left: 8px;
+      bottom: 122px;
+      max-width: calc(100dvw - 16px);
+    }
+    body[data-hud-style='arcade'] #dailyGhostSlot {
+      right: 8px;
+      bottom: 82px;
     }
     #objective {
       padding: 4px 10px;
@@ -309,6 +320,7 @@
   @media (max-width: 720px) {
     .lifecycle-matrix-head { display: none; }
     .lifecycle-matrix-row { grid-template-columns: 1fr; gap: 4px; }
+    .intro-toy-row { grid-template-columns: 1fr; }
   }
 
   /* Small screens: keep the pinned intro chrome short so the scrolling body still has room. */
@@ -337,6 +349,7 @@
     .intro-main .intro-footer__ctas > * { flex: 1 1 0; justify-content: center; }
     .intro-options { grid-template-columns: 1fr; }
     .intro-steps { grid-template-columns: 1fr; }
+    .intro-ride-strip { grid-template-columns: 1fr; }
     .ai-concept-grid { grid-template-columns: 1fr; }
   }
 

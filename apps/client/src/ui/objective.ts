@@ -13,6 +13,7 @@ import type { UiCtx, UiModule } from './context.js';
 import { button, el, kbd, KeyedView } from './dom.js';
 import { activeAlert, ALERT_MS, type AlertState } from './notify.js';
 import {
+  compactFareChipText,
   countdownText,
   FARE_CONFIRM_KEY,
   FARE_CYCLE_KEY,
@@ -235,69 +236,134 @@ export function mountObjective(
       ]);
 
       // ---- order choice + rival ----
+      const hudStyle =
+        typeof store.hudStyle === 'function' ? store.hudStyle() : (store.ui?.hudStyle ?? 'arcade');
+      const arcadeHud = hudStyle === 'arcade';
       const off = store.myFareOffer();
       const offKey = fareOfferKey(off);
       const pills = off && offKey ? optionPills(off, store.ui.fareSel) : [];
       const rivalText = rivalPillText(me.rivalId, store.world.vehicles, me.sPts);
-      const draftText = me.rivalId ? rivalDraftText(store.myHand(), store.side.cardDecisions.get(me.rivalId)) : null;
-      // My rival's latest real Gemini decision (`brainDecision`): verbatim note + measured latency.
-      const reasonText = me.rivalId ? rivalReasonText(store.vehicle(me.rivalId), store.brainDecisions.get(me.rivalId)) : null;
-      fareEl.hidden = !pills.length && !rivalText && !draftText && !reasonText;
+      const draftText = !arcadeHud && me.rivalId ? rivalDraftText(store.myHand(), store.side.cardDecisions.get(me.rivalId)) : null;
+      // My rival's latest real Gemini decision (`brainDecision`) — Dispatch HUD only (never crowds Arcade windshield).
+      const reasonText = !arcadeHud && me.rivalId ? rivalReasonText(store.vehicle(me.rivalId), store.brainDecisions.get(me.rivalId)) : null;
+      const showRival = Boolean(rivalText) && (!arcadeHud || !store.ui.hudMinimal);
+      const fareExpanded = !arcadeHud || Boolean(store.ui.fareExpanded);
+      fareEl.dataset.hudStyle = hudStyle;
+      fareEl.hidden = !pills.length && !showRival && !draftText && !reasonText;
       if (!fareEl.hidden) {
-        fareView.render(JSON.stringify([offKey, store.ui.fareSel, off?.reason ?? '', Boolean(rivalText), draftText, reasonText]), () => {
-          const rows: HTMLElement[] = [];
-          if (off && pills.length) {
-            rows.push(
-              el('div', { class: 'fare-row' }, [
-                off.carpool ? el('span', { class: 'fare-tag', text: 'Carpool' }) : null,
-                ...pills.map((p) =>
+        fareView.render(
+          JSON.stringify([
+            hudStyle,
+            fareExpanded,
+            offKey,
+            store.ui.fareSel,
+            arcadeHud ? '' : (off?.reason ?? ''),
+            showRival,
+            draftText,
+            reasonText,
+          ]),
+          () => {
+            const rows: HTMLElement[] = [];
+            if (off && pills.length) {
+              if (arcadeHud && !fareExpanded) {
+                const chipLabel = compactFareChipText(off, store.ui.fareSel, store.world.t) ?? 'Next Order';
+                rows.push(
                   el(
                     'button',
                     {
-                      class: `fare-pill${p.highlighted ? ' highlighted' : ''}${p.isCopilot ? ' copilot' : ''}`,
-                      title: p.title,
+                      class: 'fare-toggle-chip',
+                      title: 'Tap Q or click to pick between order offers (F reserves)',
                       attrs: {
                         type: 'button',
-                        'data-role': 'fare-option',
-                        'data-order-id': String(p.orderId),
-                        'aria-pressed': p.highlighted ? 'true' : 'false',
+                        'data-role': 'fare-toggle',
+                        'aria-expanded': 'false',
                       },
-                      onClick: () => actions.chooseOrder(p.orderId),
+                      onClick: () => {
+                        store.ui.fareExpanded = true;
+                        store.changed();
+                      },
                     },
                     [
-                      el('i', { class: 'fare-dot', style: { background: p.classColor }, attrs: { 'aria-hidden': 'true' } }),
-                      el('b', { text: p.label }),
-                      el('span', { class: 'num', text: p.valueText }),
-                      el('span', { class: 'muted num', text: p.parText }),
-                      p.isCopilot ? el('span', { class: 'fare-star', text: '★', title: 'Co-Pilot pick' }) : null,
+                      kbd(FARE_CYCLE_KEY),
+                      el('span', { class: 'fare-toggle-chip__text num', text: chipLabel }),
                     ],
                   ),
-                ),
-                el('span', { class: 'fare-countdown num', text: countdownText(off, store.world.t) }),
-                el('span', { class: 'fare-keys' }, [kbd(FARE_CYCLE_KEY), ' cycle · ', kbd(FARE_CONFIRM_KEY), ' reserve']),
-              ]),
-            );
-            if (off.reason) rows.push(el('div', { class: 'fare-reason', text: `Co-Pilot: ${off.reason}`, title: off.reason }));
-          }
-          if (rivalText || draftText || reasonText) {
-            rows.push(
-              el('div', { class: 'fare-row rival' }, [
-                rivalText ? el('span', { class: 'rival-pill num', text: rivalText, attrs: { 'data-role': 'rival-pill' } }) : null,
-                draftText ? el('span', { class: 'rival-draft', text: draftText, title: draftText, attrs: { 'data-role': 'rival-draft' } }) : null,
-                reasonText
-                  ? el('span', { class: 'rival-reason', text: `🧠 ${reasonText}`, title: reasonText, attrs: { 'data-role': 'rival-reason' } })
-                  : null,
-              ]),
-            );
-          }
-          return rows;
-        });
-        const cdEl = fareEl.querySelector<HTMLElement>('.fare-countdown');
+                );
+              } else {
+                rows.push(
+                  el('div', { class: 'fare-row' }, [
+                    off.carpool ? el('span', { class: 'fare-tag', text: 'Carpool' }) : null,
+                    ...pills.map((p) =>
+                      el(
+                        'button',
+                        {
+                          class: `fare-pill${p.highlighted ? ' highlighted' : ''}${p.isCopilot ? ' copilot' : ''}`,
+                          title: p.title,
+                          attrs: {
+                            type: 'button',
+                            'data-role': 'fare-option',
+                            'data-order-id': String(p.orderId),
+                            'aria-pressed': p.highlighted ? 'true' : 'false',
+                          },
+                          onClick: () => actions.chooseOrder(p.orderId),
+                        },
+                        [
+                          el('i', { class: 'fare-dot', style: { background: p.classColor }, attrs: { 'aria-hidden': 'true' } }),
+                          el('b', { text: p.label }),
+                          el('span', { class: 'num', text: p.valueText }),
+                          el('span', { class: 'muted num', text: p.parText }),
+                          p.isCopilot ? el('span', { class: 'fare-star', text: '★', title: 'Co-Pilot pick' }) : null,
+                        ],
+                      ),
+                    ),
+                    el('span', { class: 'fare-countdown num', text: countdownText(off, store.world.t) }),
+                    el('span', { class: 'fare-keys' }, [kbd(FARE_CYCLE_KEY), ' cycle · ', kbd(FARE_CONFIRM_KEY), ' reserve']),
+                    arcadeHud
+                      ? el('button', {
+                          class: 'x fare-collapse-btn',
+                          text: '✕',
+                          title: 'Collapse order choices',
+                          attrs: { type: 'button', 'aria-label': 'Collapse order choices', 'data-role': 'fare-collapse' },
+                          onClick: () => {
+                            store.ui.fareExpanded = false;
+                            store.changed();
+                          },
+                        })
+                      : null,
+                  ]),
+                );
+                if (!arcadeHud && off.reason) {
+                  rows.push(el('div', { class: 'fare-reason', text: `Co-Pilot: ${off.reason}`, title: off.reason }));
+                }
+              }
+            }
+            if (showRival || draftText || reasonText) {
+              rows.push(
+                el('div', { class: `fare-row rival${arcadeHud ? ' rival--arcade' : ''}` }, [
+                  showRival && rivalText
+                    ? el('span', { class: 'rival-pill num', text: rivalText, attrs: { 'data-role': 'rival-pill' } })
+                    : null,
+                  draftText ? el('span', { class: 'rival-draft', text: draftText, title: draftText, attrs: { 'data-role': 'rival-draft' } }) : null,
+                  reasonText
+                    ? el('span', { class: 'rival-reason', text: `🧠 ${reasonText}`, title: reasonText, attrs: { 'data-role': 'rival-reason' } })
+                    : null,
+                ]),
+              );
+            }
+            return rows;
+          },
+        );
+        const cdEl = fareEl.querySelector?.<HTMLElement>('.fare-countdown');
         if (cdEl && off) {
           const cdText = countdownText(off, store.world.t);
           if (cdEl.textContent !== cdText) cdEl.textContent = cdText;
         }
-        const rpEl = fareEl.querySelector<HTMLElement>('[data-role="rival-pill"]');
+        const chipEl = fareEl.querySelector?.<HTMLElement>('.fare-toggle-chip__text');
+        if (chipEl && off) {
+          const chipText = compactFareChipText(off, store.ui.fareSel, store.world.t);
+          if (chipText && chipEl.textContent !== chipText) chipEl.textContent = chipText;
+        }
+        const rpEl = fareEl.querySelector?.<HTMLElement>('[data-role="rival-pill"]');
         if (rpEl && rivalText && rpEl.textContent !== rivalText) {
           rpEl.textContent = rivalText;
         }

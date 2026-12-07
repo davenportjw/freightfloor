@@ -332,6 +332,26 @@ export function vehicleParts(
       add(-0.12, 0, 0.5, wid + 0.01, 7.2, 0.9, liveryHex, 'trim');
       add(-0.36, 0, 0.24, wid, 2.4, 9.6, liveryHex, 'counterweight');
       add(-0.485, 0, 0.012, wid - 0.04, 3.4, 1.2, HAZARD, 'bumper');
+      // Chase-Cam rear personality: recessed cooling louvers, callsign plate trim, dual tail/brake light bars.
+      add(-0.484, 0, 0.008, 0.21, 7.5, 3.2, STEEL_DARK, 'trim');
+      for (const lz of [7.9, 8.9, 9.9]) {
+        add(-0.491, 0, 0.008, 0.18, lz, 0.45, STEEL_MID, 'trim');
+      }
+      add(-0.484, 0, 0.008, 0.16, 5.1, 1.6, STEEL_DARK, 'trim');
+      add(-0.490, 0, 0.006, 0.13, 5.35, 1.1, '#E2E8F0', 'trim');
+      for (const sy of [-1, 1]) {
+        add(-0.484, sy * 0.135, 0.010, 0.064, 5.8, 3.4, STEEL_DARK, 'trim');
+        add(
+          -0.493,
+          sy * 0.135,
+          v.braking ? 0.016 : 0.010,
+          0.044,
+          6.2,
+          2.6,
+          v.braking ? '#EF4444' : '#991B1B',
+          'brake',
+        );
+      }
       add(-0.1, 0, 0.3, 0.3, 10, 6, '#64748B', 'console');
       add(-0.1, 0, 0.2, 0.22, 10, 4.5, '#0F172A', 'seat');
       // 3-box stylized seated operator (hi-vis vest torso, head, cosmetic hard hat)
@@ -351,12 +371,40 @@ export function vehicleParts(
       add(-0.04, 0, 0.6, wid + 0.012, 8.2, 1.0, liveryHex, 'trim');
       add(-0.36, 0, 0.26, wid, 3, 13, liveryHex, 'counterweight'); // counterweight carries the livery/team colour
       add(-0.495, 0, 0.012, wid - 0.06, 4.2, 1.4, HAZARD, 'bumper');
+      // Chase-Cam rear personality: recessed cooling louvers, callsign plate trim, dual tail/brake light bars.
+      add(-0.494, 0, 0.008, 0.27, 9.6, 4.6, STEEL_DARK, 'trim');
+      for (const lz of [10.1, 11.5, 12.9]) {
+        add(-0.501, 0, 0.009, 0.23, lz, 0.65, STEEL_MID, 'trim');
+      }
+      add(-0.493, 0, 0.007, 0.36, 14.9, 0.7, STEEL_DARK, 'trim');
+      add(-0.494, 0, 0.008, 0.20, 6.4, 2.1, STEEL_DARK, 'trim');
+      add(-0.501, 0, 0.006, 0.165, 6.75, 1.4, '#E2E8F0', 'trim');
+      for (const sy of [-1, 1]) {
+        add(-0.495, sy * 0.175, 0.011, 0.078, 7.5, 4.6, STEEL_DARK, 'trim');
+        add(
+          -0.505,
+          sy * 0.175,
+          v.braking ? 0.018 : 0.011,
+          0.052,
+          8.0,
+          3.6,
+          v.braking ? '#EF4444' : '#991B1B',
+          'brake',
+        );
+      }
       if (speedster) {
-        // Sleek Speedster chassis: racing lower side stripes, front aero splitter, rear spoiler bar.
+        // Sleek Speedster chassis: racing lower side stripes, front aero splitter, rear spoiler bar,
+        // plus dual chrome exhaust ports & lower aero diffuser visible up-close in Chase Cam.
         for (const sy of [-1, 1]) add(-0.02, sy * (wid / 2 + 0.008), 0.56, 0.014, 5.2, 1.1, '#F8FAFC', 'trim');
         add(0.30, 0, 0.06, wid + 0.03, 3.0, 1.0, '#0F172A', 'trim');
         for (const sy of [-1, 1]) add(-0.44, sy * 0.16, 0.04, 0.03, 16.0, 4.2, STEEL_DARK, 'trim');
         add(-0.47, 0, 0.09, wid + 0.08, 20.2, 1.1, liveryHex, 'trim');
+        for (const sy of [-1, 1]) {
+          add(-0.504, sy * 0.15, 0.036, 0.068, 2.7, 1.3, '#CBD5E1', 'trim');
+          add(-0.524, sy * 0.15, 0.010, 0.044, 2.95, 0.8, '#0F172A', 'trim');
+          add(-0.498, sy * 0.175, 0.012, 0.06, 13.0, 1.4, '#F8FAFC', 'trim');
+        }
+        add(-0.498, 0, 0.018, 0.19, 2.8, 1.1, '#0F172A', 'trim');
       }
       // Operator seat (cushion + back) & steering console
       add(-0.12, 0, 0.18, 0.22, 10, 2.2, '#0F172A', 'seat');
@@ -384,7 +432,9 @@ export function vehicleParts(
     blink ? beaconOnHex : beaconOffHex,
     'beacon',
   );
-  if (v.braking) for (const sy of [-1, 1]) add(model === 'agv' ? -0.45 : -0.5, sy * 0.15, 0.04, 0.08, 6, 3, '#EF4444', 'brake');
+  if (model === 'agv' && v.braking) {
+    for (const sy of [-1, 1]) add(-0.45, sy * 0.15, 0.04, 0.08, 6, 3, '#EF4444', 'brake');
+  }
   // Braking / acceleration pitch: rotate everything sprung (not the tyres, which stay on the floor)
   // about the front axle line. Iso can't tilt boxes, so it gets the rotation's displacement: front
   // parts dip, and tall parts (mast, carriage, load) sway forward in proportion to their height.

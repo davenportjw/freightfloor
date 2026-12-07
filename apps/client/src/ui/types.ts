@@ -82,6 +82,9 @@ export interface FeedNote {
 /** 3-mode camera view (Iso orthographic, Chase 3rd-person follow, Cab first-person). */
 export type CameraViewMode = 'iso' | 'chase' | 'cab';
 
+/** Drive HUD layout style: uncluttered 'arcade' (default) vs full-telemetry 'dispatch'. */
+export type HudStyle = 'arcade' | 'dispatch';
+
 /** Optional URL query renderer override (`?gfx=2d` or `?gfx=3d`). */
 export type GfxOverride = '2d' | '3d' | null;
 
