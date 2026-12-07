@@ -472,7 +472,11 @@ describe('lobby WebSocket proxy', () => {
     await new Promise<void>((r) => upstream.once('listening', () => r()));
     const upstreamPort = (upstream.address() as AddressInfo).port;
     const seen: Array<Record<string, string | string[] | undefined>> = [];
-    upstream.on('connection', (_sock, req) => seen.push(req.headers));
+    const seenMessages: string[] = [];
+    upstream.on('connection', (sock, req) => {
+      seen.push(req.headers);
+      sock.on('message', (data) => seenMessages.push(data.toString()));
+    });
 
     const prevUrls = process.env.SITE_URLS_JSON;
     process.env.SITE_URLS_JSON = JSON.stringify({ 'den-1': `http://127.0.0.1:${upstreamPort}` });
@@ -488,7 +492,7 @@ describe('lobby WebSocket proxy', () => {
       if (prevUrls === undefined) delete process.env.SITE_URLS_JSON;
       else process.env.SITE_URLS_JSON = prevUrls;
     });
-    return { lobbyPort, seen };
+    return { lobbyPort, seen, seenMessages };
   }
 
   it('sends the lobby-resolved client IP (signed) upstream and never the raw X-Forwarded-For', async () => {
@@ -522,6 +526,43 @@ describe('lobby WebSocket proxy', () => {
     await new Promise<void>((r) => ws.once('open', () => r()));
     const closed = new Promise<number>((r) => ws.once('close', (code) => r(code)));
     ws.send('x'.repeat(MAX_WS_FRAME_BYTES + 1));
+    expect(await closed).toBe(1009);
+  });
+
+  it('relays >4KB submitDailyGhost JSON frames upstream while closing >26KB frames with 1009', async () => {
+    const { lobbyPort, seenMessages } = await startPair();
+    const ws = new WebSocket(`ws://127.0.0.1:${lobbyPort}/ws?site=den-1`);
+    cleanups.push(() => ws.terminate());
+    await new Promise<void>((r) => ws.once('open', () => r()));
+
+    const ghostFrame = JSON.stringify({
+      type: 'submitDailyGhost',
+      dayKey: '2026-12-07',
+      track: 'A'.repeat(6000),
+    });
+    expect(Buffer.byteLength(ghostFrame, 'utf8')).toBeGreaterThan(MAX_WS_FRAME_BYTES);
+    ws.send(ghostFrame);
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('ghost frame not relayed')), 3_000);
+      const poll = setInterval(() => {
+        if (seenMessages.includes(ghostFrame)) {
+          clearInterval(poll);
+          clearTimeout(deadline);
+          resolve();
+        }
+      }, 15);
+    });
+    expect(seenMessages).toContain(ghostFrame);
+
+    // Oversized >26KB frame is still rejected with 1009
+    const closed = new Promise<number>((r) => ws.once('close', (code) => r(code)));
+    ws.send(
+      JSON.stringify({
+        type: 'submitDailyGhost',
+        dayKey: '2026-12-07',
+        track: 'A'.repeat(30_000),
+      }),
+    );
     expect(await closed).toBe(1009);
   });
 });

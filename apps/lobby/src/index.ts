@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateDriverCallsign, type ModelArmorClient } from '@warehouse/armor';
+import { HeatRoomStateSchema, type HeatRoomState, type SiteId } from '@warehouse/protocol';
 import {
   DEFAULT_MAX_WAREHOUSES,
   DEFAULT_OVERFLOW_IDLE_COOLDOWN_MS,
@@ -31,10 +32,12 @@ import {
 import { HeatRoomRegistry } from './lobby/heatRooms.js';
 import type { CommanderBoardStore } from './lobby/commanderBoard.js';
 import {
+  buildInternalBackendHeaders,
   createSiteUrlResolver,
   publicLobbyWsUrl,
   registerSiteProxyRoutes,
   registerWsProxy,
+  wsUrlToInternalHttpUrl,
 } from './lobby/wsProxy.js';
 import {
   createQueueCoordinator,
@@ -185,6 +188,8 @@ export interface LobbyServerOptions {
   agentJoinRatePerMin?: number;
   /** Optional Synced Blitz Heat room registry (defaults to fresh in-memory `HeatRoomRegistry`). */
   heatRooms?: HeatRoomRegistry;
+  /** Optional live-shard heat room state fetcher override for `GET /api/heats/:roomCode`. */
+  fetchLiveHeatRoom?: (siteId: SiteId, roomCode: string) => Promise<Partial<HeatRoomState> | null>;
   /** Optional Daily Shift ghost store override (defaults to `store.dailyGhosts`). */
   dailyGhosts?: DailyGhostStore | null;
   /** Optional Shift Commander leaderboard store override (defaults to `store.commanderBoard`). */
@@ -204,7 +209,10 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     // proxy-addr hop index: 0 = socket peer, 1 = right-most XFF entry, ...
     trustProxy: (_address: string, hop: number) => hop < trustedProxyHops,
   });
-  const store = opts.store ?? new FirestoreLobbyStore();
+  const useInMemory =
+    !process.env.K_SERVICE &&
+    (process.env.USE_IN_MEMORY_STORE === '1' || process.env.LOBBY_IN_MEMORY === '1');
+  const store = opts.store ?? (useInMemory ? new InMemoryLobbyStore() : new FirestoreLobbyStore());
   const nowFn = opts.now ?? (() => Date.now());
   const gaMeasurementId =
     opts.gaMeasurementId !== undefined
@@ -365,6 +373,33 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
       : (storeWave2.coopHall ??
         (store instanceof InMemoryLobbyStore ? store.coopHall : null));
 
+  const fetchLiveHeatRoom =
+    opts.fetchLiveHeatRoom ??
+    (async (
+      targetSiteId: SiteId,
+      roomCode: string,
+    ): Promise<Partial<HeatRoomState> | null> => {
+      const wsUrl = await siteUrls.resolveInternalSiteWsUrl(targetSiteId);
+      if (!wsUrl) return null;
+      const baseHttp = wsUrlToInternalHttpUrl(wsUrl);
+      const url = `${baseHttp}/api/heats/${encodeURIComponent(roomCode)}?site=${encodeURIComponent(targetSiteId)}`;
+      const headers = await buildInternalBackendHeaders(targetSiteId, url, secret, nowFn());
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 800);
+      timer.unref?.();
+      try {
+        const resp = await fetch(url, { headers, signal: controller.signal });
+        if (!resp.ok) return null;
+        const body = (await resp.json()) as { room?: unknown } | null;
+        const parsed = HeatRoomStateSchema.safeParse(body?.room);
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
   // ---- Core lobby routes: join, FIFO seat queue, callsigns, network status, and Wave 2 APIs ----
   registerCoreLobbyRoutes(app, {
     store,
@@ -378,6 +413,7 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     recordInternalSiteUrls: siteUrls.recordInternalSiteUrls,
     getCachedTopPlayers,
     heatRooms,
+    fetchLiveHeatRoom,
     dailyGhosts,
     commanderBoard,
     coopHall,

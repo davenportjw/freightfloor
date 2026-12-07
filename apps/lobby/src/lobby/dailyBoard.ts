@@ -555,14 +555,15 @@ export function registerDailyGhostRoutes(app: FastifyInstance, deps: DailyGhostR
     if (!DayKeySchema.safeParse(rawKey).success) {
       return reply.code(400).send({ error: 'invalid_day_key', message: 'Invalid dayKey format.' });
     }
-    const clientId =
-      typeof q.clientId === 'string' && q.clientId.trim()
-        ? q.clientId.trim()
-        : typeof q.publicId === 'string' && PUBLIC_ID_PATTERN.test(q.publicId)
-          ? q.publicId
+    const rawPublicId = typeof q.publicId === 'string' ? q.publicId.trim() : '';
+    const lookupKey =
+      rawPublicId && PUBLIC_ID_PATTERN.test(rawPublicId)
+        ? rawPublicId
+        : typeof q.clientId === 'string' && q.clientId.trim()
+          ? q.clientId.trim()
           : null;
     try {
-      const body = await getDailyGhosts(deps.ghostStore, rawKey, clientId);
+      const body = await getDailyGhosts(deps.ghostStore, rawKey, lookupKey);
       reply.header('Cache-Control', 'no-store');
       return body;
     } catch (err) {

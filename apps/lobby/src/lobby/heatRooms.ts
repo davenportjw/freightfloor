@@ -393,6 +393,8 @@ export interface HeatRoomRouteDeps {
   defaultSiteId?: () => SiteId;
   publicIdFor?: (clientId: string) => string;
   baseUrlFor?: (reqHeaders: Record<string, string | string[] | undefined>) => string | undefined;
+  /** Optional live-shard state lookup merged into `GET /api/heats/:roomCode` when available. */
+  fetchLiveRoom?: (siteId: SiteId, roomCode: string) => Promise<Partial<HeatRoomState> | null>;
 }
 
 /**
@@ -426,9 +428,23 @@ export function registerHeatRoomRoutes(app: FastifyInstance, deps: HeatRoomRoute
 
   app.get<{ Params: { roomCode: string } }>('/api/heats/:roomCode', async (req, reply) => {
     const nowMs = deps.nowFn();
-    const res = deps.registry.getRoomResponse(req.params.roomCode, {
+    const rec = deps.registry.getRoom(req.params.roomCode, nowMs);
+    if (!rec) {
+      return reply.code(404).send({ error: 'room_not_found', message: 'Heat room not found or expired.' });
+    }
+    let liveState: Partial<HeatRoomState> | undefined;
+    if (deps.fetchLiveRoom) {
+      try {
+        const fetched = await deps.fetchLiveRoom(rec.siteId, rec.roomCode);
+        if (fetched) liveState = fetched;
+      } catch {
+        // Fall back to the lobby registry snapshot when the shard hasn't materialized the room yet.
+      }
+    }
+    const res = deps.registry.getRoomResponse(rec.roomCode, {
       baseUrl: deps.baseUrlFor?.(req.headers),
       nowMs,
+      liveState,
     });
     if (!res) {
       return reply.code(404).send({ error: 'room_not_found', message: 'Heat room not found or expired.' });

@@ -454,6 +454,12 @@ export function spawnPlayerVehicle(
         }
       : playerOrClientId;
 
+  // Never allow an active Shift Commander to double-dip a personal human driver seat.
+  const activeCommander = w.commanderRuns?.[player.clientId];
+  if (activeCommander && activeCommander.active && !activeCommander.finished) {
+    return null;
+  }
+
   const existing = w.players.get(player.clientId);
   const previousOpaqueId = existing?.opaqueId;
   const previousDedicatedVid = existing?.dedicatedVehicleId;
@@ -649,6 +655,13 @@ export function takeWheel(
 
   const v = w.vehicles.find((x) => x.id === vid);
   if (!v) return 'Unknown vehicle.';
+  if (v.isCommanderSquad) {
+    return `${v.id} belongs to an active Shift Commander squad and cannot be driven manually.`;
+  }
+  const activeCommander = w.commanderRuns?.[clientId];
+  if (activeCommander && activeCommander.active && !activeCommander.finished) {
+    return 'Cannot take the wheel while commanding an active Shift Commander squad.';
+  }
   if (v.human) {
     if (v.controlledByClientId === clientId || v.driver === name) return null;
     return `${v.id} is being driven by ${v.driver}.`;

@@ -233,6 +233,11 @@ export function createWsHandler(
     return /^PUB[A-Z0-9]{3}$/.test(code);
   }
 
+  function hasActiveCommanderRun(clientId: string): boolean {
+    const run = getCommanderRun(world, clientId);
+    return Boolean(run && run.active && !run.finished);
+  }
+
   async function hydrateDriverCosmetics(conn: ConnectedClient, vid: string): Promise<void> {
     try {
       const profile = await persistence.getPlayerStats(conn.clientId);
@@ -637,7 +642,9 @@ export function createWsHandler(
       }
     }
 
+    const commanderActive = hasActiveCommanderRun(conn.clientId);
     const canDrive =
+      !commanderActive &&
       ticketRole === 'driver' &&
       conn.evictedReason === null &&
       countActiveDrivers(clients) < MAX_DRIVERS &&
@@ -689,6 +696,9 @@ export function createWsHandler(
       conn.vid = null;
       conn.role = 'spectator';
       conn.playerId = `P${++world.nextPlayerSeq}`;
+      if (commanderActive) {
+        conn.runMode = 'commander';
+      }
     }
 
     if (spawnedHumanVid) {
@@ -899,6 +909,7 @@ export function createWsHandler(
             conn.evictedReason = null;
             conn.lastHumanActivityAt = nowMs;
             if (
+              !hasActiveCommanderRun(conn.clientId) &&
               conn.role !== 'driver' &&
               countActiveDrivers(clients) < MAX_DRIVERS &&
               countClientDrivers(clients, conn.clientId) < MAX_DRIVERS_PER_CLIENT
@@ -924,7 +935,7 @@ export function createWsHandler(
               }
             }
           }
-          if (verified.payload.runMode) {
+          if (verified.payload.runMode && !hasActiveCommanderRun(conn.clientId)) {
             setDriverRunMode(world, conn.clientId, verified.payload.runMode);
           }
         }
@@ -1075,6 +1086,24 @@ export function createWsHandler(
       }
 
       case 'takeWheel': {
+        if (hasActiveCommanderRun(conn.clientId)) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_active',
+            message:
+              'Cannot claim a driver seat while commanding an active Shift Commander squad.',
+          });
+          return;
+        }
+        const requestedTarget = world.vehicles.find((x) => x.id === msg.vid);
+        if (requestedTarget?.isCommanderSquad) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_squad_protected',
+            message: `${requestedTarget.id} belongs to an active Shift Commander squad and cannot be driven manually.`,
+          });
+          return;
+        }
         if (conn.ticketRole === 'spectator' || conn.evictedReason !== null) {
           sendTo(conn.socket, {
             type: 'error',
@@ -1199,6 +1228,15 @@ export function createWsHandler(
       }
 
       case 'setRunMode': {
+        if (hasActiveCommanderRun(conn.clientId) && msg.mode !== 'commander') {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_active',
+            message:
+              'Cannot switch to a driving mode while commanding an active Shift Commander squad.',
+          });
+          break;
+        }
         conn.lastHumanActivityAt = nowMs;
         const curV = conn.vid ? world.vehicles.find((x) => x.id === conn.vid && x.human) : null;
         if (curV) {
@@ -1899,6 +1937,15 @@ export function createWsHandler(
           break;
         }
         if (!checkWave2RateLimit(conn, 'startCoopWave', nowMs)) break;
+        if (hasActiveCommanderRun(conn.clientId)) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_active',
+            message:
+              'Cannot start Co-Op Waves while commanding an active Shift Commander squad.',
+          });
+          break;
+        }
         conn.lastHumanActivityAt = nowMs;
         if (world.phase === 'break' || world.phase === 'winding_down') {
           setPhase(world, 'running');
@@ -1964,6 +2011,15 @@ export function createWsHandler(
           break;
         }
         if (!checkWave2RateLimit(conn, 'joinHeatRoom', nowMs)) break;
+        if (hasActiveCommanderRun(conn.clientId)) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'commander_active',
+            message:
+              'Cannot join a Blitz Heat room while commanding an active Shift Commander squad.',
+          });
+          break;
+        }
         const normCode = normalizeHeatRoomCode(msg.roomCode);
         if (!HeatRoomCodeSchema.safeParse(normCode).success || !/^[A-Z0-9_-]{4,12}$/.test(normCode)) {
           sendTo(conn.socket, {

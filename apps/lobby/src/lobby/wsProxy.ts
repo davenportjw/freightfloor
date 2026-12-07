@@ -307,17 +307,44 @@ export interface WsProxyDeps {
   resolveInternalSiteWsUrl: (siteId: SiteId) => Promise<string | undefined>;
 }
 
+/** Hard WS frame cap allowing `submitDailyGhost` tracks (up to 24 KB + JSON envelope). */
+const DAILY_GHOST_MAX_FRAME_BYTES = 26 * 1024;
+
+function rawDataByteLength(data: RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (Array.isArray(data)) return data.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  return data.byteLength;
+}
+
+function isAllowedLargeGhostFrame(data: RawData, isBinary: boolean): boolean {
+  if (isBinary) return false;
+  const len = rawDataByteLength(data);
+  if (len <= MAX_WS_FRAME_BYTES || len > DAILY_GHOST_MAX_FRAME_BYTES) return false;
+  try {
+    const buf = Buffer.isBuffer(data)
+      ? data
+      : Array.isArray(data)
+        ? Buffer.concat(data)
+        : Buffer.from(data);
+    const parsed = JSON.parse(buf.toString('utf8')) as { type?: unknown } | null;
+    return Boolean(parsed && typeof parsed === 'object' && parsed.type === 'submitDailyGhost');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Authenticated WebSocket reverse proxy to isolated backend site engines.
- * Client -> lobby frames are capped at the site's `MAX_WS_FRAME_BYTES` (the site closes with 1009
- * on anything larger), so oversized frames are rejected here before being buffered or relayed.
+ * Client -> lobby frames are capped at `MAX_WS_FRAME_BYTES` (4 KB), except validated
+ * `submitDailyGhost` JSON envelopes which may carry up to 24 KB of compressed ghost track.
+ * Oversized frames are closed with 1009 here before being buffered or relayed.
  */
 export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
   const { secret, nowFn, trustedProxyHops, resolveInternalSiteWsUrl } = deps;
 
   const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: MAX_WS_FRAME_BYTES,
+    maxPayload: DAILY_GHOST_MAX_FRAME_BYTES,
     perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
   });
   const activeProxyPairs = new Set<{ client: WebSocket; upstream: WebSocket }>();
@@ -454,6 +481,13 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
           });
 
           clientWs.on('message', (data, isBinary) => {
+            if (
+              rawDataByteLength(data) > MAX_WS_FRAME_BYTES &&
+              !isAllowedLargeGhostFrame(data, isBinary)
+            ) {
+              clientWs.close(1009, 'Frame exceeds max size');
+              return;
+            }
             if (upstreamWs.readyState === WebSocket.OPEN) {
               upstreamWs.send(data, { binary: isBinary });
             } else if (

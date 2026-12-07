@@ -3,6 +3,7 @@ import type { CommanderTruckSpec } from '@warehouse/protocol';
 import {
   activeCoopModifiers,
   COMMANDER_DURATION_MIN,
+  COOP_FAILED_TTL_MIN,
   COOP_INTERMISSION_MIN,
   createOrJoinHeatRoom,
   createWorld,
@@ -24,6 +25,7 @@ import {
   startHeatRoom,
   stepHuman,
   stow,
+  takeWheel,
   tick,
   vehicleReach,
   voteCoopPerk,
@@ -166,6 +168,15 @@ describe('Wave 2 Sim Engine Integration (Co-Op Waves, Blitz Heats, Shift Command
     tick(w);
     expect(w.coopWave?.active).toBe(false);
     expect(w.events.some((e) => e.type === 'coop_wave_fail')).toBe(true);
+    const failedAt = w.coopWave!.failedAt!;
+
+    // Failed summary lingers briefly (<15 game-min), then auto-clears at COOP_FAILED_TTL_MIN (B3)
+    w.t = failedAt + COOP_FAILED_TTL_MIN - 1;
+    tick(w);
+    expect(w.coopWave).toBeDefined();
+    w.t = failedAt + COOP_FAILED_TTL_MIN;
+    tick(w);
+    expect(w.coopWave).toBeUndefined();
   });
 
   it('advances Blitz Heats cleanly inside tick() from countdown -> live -> podium without buzzer-beater desync', () => {
@@ -228,13 +239,28 @@ describe('Wave 2 Sim Engine Integration (Co-Op Waves, Blitz Heats, Shift Command
     const w = createWorld({ siteId: 'phx-3', seed: 7004, agents: 2 });
     const started = startCommanderRun(w, {
       commanderId: 'cmd-int-1',
-      commanderPublicId: 'p1_cmd_int_1',
+      commanderPublicId: 'p1_o2ab9x',
       commanderName: 'Chief',
       trucks: SQUAD_SPECS,
     });
     expect(started.ok).toBe(true);
     const squad = getCommanderSquadVehicles(w, 'cmd-int-1');
     expect(squad).toHaveLength(3);
+    // Strip p1_ prefix so squad tags never read like rank prefixes (CMD-P1*)
+    expect(squad.every((v) => v.id.startsWith('CMD-O2AB-'))).toBe(true);
+
+    // B2: Sim-level Commander isolation guards
+    // 1. Another player cannot take the wheel of a Commander squad truck
+    const hijackErr = takeWheel(w, 'other-client', 'Intruder', squad[0]!.id);
+    expect(hijackErr).toBeTruthy();
+    expect(squad[0]!.human).toBe(false);
+    // 2. Active commander cannot take the wheel of a regular floor truck (e.g. FL-01)
+    const floorTruck = w.vehicles.find((v) => !v.isCommanderSquad && !v.human)!;
+    const selfDriveErr = takeWheel(w, 'cmd-int-1', 'Chief', floorTruck.id);
+    expect(selfDriveErr).toBeTruthy();
+    expect(floorTruck.human).toBe(false);
+    // 3. Active commander cannot spawn a personal driver vehicle while squad is active
+    expect(spawnPlayerVehicle(w, { clientId: 'cmd-int-1', name: 'Chief' })).toBeNull();
 
     // Squad trucks must never appear on the regular floor leaderboard
     const lb = leaderboard(w);

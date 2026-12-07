@@ -5,8 +5,6 @@ import {
   BASE_SITE_IDS,
   CoopHallResponseSchema,
   COSMETIC_CATALOG,
-  dayKey,
-  DayKeySchema,
   evaluateUnlockedCosmetics,
   isValidSiteId,
   JoinRequestSchema,
@@ -23,6 +21,7 @@ import {
   type PlayerMasteryStats,
   type SiteId,
   type SiteStatus,
+  type HeatRoomState,
 } from '@warehouse/protocol';
 import {
   generateDriverCallsign,
@@ -56,8 +55,6 @@ import {
 import {
   recordHumanVisitAsync,
   registerDailyGhostRoutes,
-  saveDailyGhostTrack,
-  validateDailyGhostTrack,
   type DailyGhostStore,
 } from './dailyBoard.js';
 import {
@@ -140,20 +137,11 @@ export interface CoreLobbyRoutesDeps {
   recordInternalSiteUrls: (sites: StoredSiteDoc[]) => void;
   getCachedTopPlayers: (nowMs: number) => Promise<StoredPlayerDoc[]>;
   heatRooms?: HeatRoomRegistry;
+  fetchLiveHeatRoom?: (siteId: SiteId, roomCode: string) => Promise<Partial<HeatRoomState> | null>;
   dailyGhosts?: DailyGhostStore | null;
   commanderBoard?: CommanderBoardStore | null;
   coopHall?: CoopHallReadStore | null;
 }
-
-const DailyGhostSubmitBodySchema = z.object({
-  clientId: JoinRequestSchema.shape.clientId,
-  dayKey: DayKeySchema.optional(),
-  score: z.number().finite().nonnegative().optional(),
-  pts: z.number().finite().nonnegative().optional(),
-  deliveries: z.number().int().nonnegative().optional().default(0),
-  name: z.string().min(1).max(40).optional(),
-  track: z.string().min(1),
-});
 
 function requestBaseUrl(headers: Record<string, string | string[] | undefined>): string | undefined {
   const hostRaw = headers['x-forwarded-host'] ?? headers.host;
@@ -936,10 +924,13 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
       nowFn,
       publicIdFor: (cid) => publicIdFor(cid, secret),
       baseUrlFor: requestBaseUrl,
+      fetchLiveRoom: deps.fetchLiveHeatRoom,
     });
   }
 
-  // ---- Wave 2: Daily Shift Ghosts (`GET /api/daily/ghosts`, `POST /api/daily/ghosts`) ----
+  // ---- Wave 2: Daily Shift Ghosts (`GET /api/daily/ghosts`) ----
+  // Writes are server-authoritative ONLY via authenticated site WebSocket `submitDailyGhost`
+  // (using the server-verified Daily run score); unauthenticated HTTP POST is intentionally absent.
   if (dailyGhosts) {
     registerDailyGhostRoutes(app, { ghostStore: dailyGhosts, nowFn });
   } else {
@@ -951,92 +942,6 @@ export function registerCoreLobbyRoutes(app: FastifyInstance, deps: CoreLobbyRou
       });
     });
   }
-
-  app.post('/api/daily/ghosts', { bodyLimit: 64 * 1024 }, async (req, reply) => {
-    const nowMs = nowFn();
-    if (isCrawlerUserAgent(req.headers['user-agent'])) {
-      return reply.code(403).send({
-        error: 'crawler_not_allowed',
-        message: 'Automated crawlers cannot submit Daily ghosts.',
-      });
-    }
-    const ip = req.ip || '127.0.0.1';
-    if (!limiter.allow(ip, nowMs)) {
-      return reply.code(429).send({
-        error: 'rate_limited',
-        message: 'Too many requests from this IP. Please wait a moment.',
-      });
-    }
-    const parsed = DailyGhostSubmitBodySchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: 'invalid_request',
-        message: parsed.error.issues[0]?.message ?? 'Invalid daily ghost payload.',
-      });
-    }
-    const rawScore = parsed.data.score ?? parsed.data.pts;
-    if (rawScore === undefined || !Number.isFinite(rawScore)) {
-      return reply.code(400).send({
-        error: 'invalid_request',
-        message: 'Daily ghost submission requires a valid score.',
-      });
-    }
-    const trackVerdict = validateDailyGhostTrack(parsed.data.track);
-    if (!trackVerdict.ok) {
-      return reply.code(422).send({
-        error: 'invalid_ghost_track',
-        reason: trackVerdict.reason,
-        message: `Daily ghost track rejected (${trackVerdict.reason}).`,
-      });
-    }
-    if (!dailyGhosts) {
-      return reply.code(503).send({
-        error: 'daily_ghosts_unavailable',
-        message: 'Daily ghosts store is unavailable right now.',
-      });
-    }
-    const targetDayKey = parsed.data.dayKey ?? dayKey(nowMs);
-    const { clientId, deliveries, track } = parsed.data;
-    let driverName = parsed.data.name?.trim() || '';
-    if (!driverName) {
-      try {
-        driverName = (store.getPlayerName ? await store.getPlayerName(clientId) : null) ?? '';
-      } catch {
-        // Fall back to deterministic callsign below if profile lookup fails
-      }
-      if (!driverName) driverName = generateDriverCallsign(clientId);
-    }
-    try {
-      const outcome = await saveDailyGhostTrack(dailyGhosts, targetDayKey, clientId, {
-        publicId: publicIdFor(clientId, secret),
-        name: driverName.slice(0, 40),
-        score: Math.round(rawScore),
-        deliveries,
-        track,
-        updatedAt: nowMs,
-      });
-      if (!outcome.ok) {
-        return reply.code(422).send({
-          error: 'invalid_ghost_track',
-          reason: outcome.reason,
-          message: `Daily ghost track rejected (${outcome.reason}).`,
-        });
-      }
-      reply.header('Cache-Control', 'no-store');
-      return reply.code(200).send({
-        ok: true,
-        dayKey: targetDayKey,
-        saved: outcome.saved,
-        entry: outcome.entry,
-      });
-    } catch (err) {
-      req.log.error({ err }, 'daily ghost write failed');
-      return reply.code(503).send({
-        error: 'daily_ghosts_unavailable',
-        message: 'Could not persist Daily ghost track right now.',
-      });
-    }
-  });
 
   // ---- Wave 2: Shift Commander League (`GET /api/commander/leaderboard`) ----
   if (commanderBoard) {

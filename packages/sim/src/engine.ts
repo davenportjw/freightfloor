@@ -326,6 +326,7 @@ export {
   COOP_MIN_WAVE_DURATION_MIN,
   COOP_MAX_WAVE_DURATION_MIN,
   COOP_WAVE_DURATION_STEP_MIN,
+  COOP_FAILED_TTL_MIN,
   baseCoopQuota,
   activeCoopHumanCount,
   coopHumanScale,
