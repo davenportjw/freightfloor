@@ -117,19 +117,23 @@ export function mountFloorView(kpis: HTMLElement, banner: HTMLElement, feed: HTM
 
       const me = store.myVehicle();
       const runOver = Boolean(me?.runFinished);
+      const commanderActive = Boolean(store.commanderSquad?.active && !store.commanderSquad.finished);
       const pres = presenceView(store);
       const q = store.queue;
       const runPts = me ? Math.round(me.runPts ?? me.sPts) : 0;
-      const status = runOver
-        ? `your run is over · ${runPts} pts`
-        : store.isDriving()
-          ? 'you are driving'
-          : `shift ends in ${shiftLeft(store.world.t)}`;
+      const status = commanderActive
+        ? 'Shift Commander active'
+        : runOver
+          ? `your run is over · ${runPts} pts`
+          : store.isDriving()
+            ? 'you are driving'
+            : `shift ends in ${shiftLeft(store.world.t)}`;
 
       bannerKv.render(
         JSON.stringify([
           status,
           runOver,
+          commanderActive,
           pres.full,
           pres.capText,
           store.autoClaimSeat,
@@ -142,6 +146,24 @@ export function mountFloorView(kpis: HTMLElement, banner: HTMLElement, feed: HTM
           q?.claimSiteId ?? q?.assignedSiteId,
         ]),
         () => {
+          if (commanderActive) {
+            const lockedBtn = el(
+              'button',
+              {
+                class: 'ghost',
+                title: 'Finish your Shift Commander run before driving a forklift',
+                attrs: {
+                  type: 'button',
+                  disabled: '',
+                  'data-role': 'drive-floor',
+                  'data-commander-locked': 'true',
+                },
+              },
+              [forkliftIcon(), ' Drive ', kbd('F')],
+            );
+            return [el('span', { text: `Floor view · ${status}` }), lockedBtn];
+          }
+
           if (q?.state === 'queued') {
             const totalQueued = q.totalQueued ?? q.queueSize ?? q.position ?? 1;
             const waitSec = q.estimatedWaitSec ?? 0;

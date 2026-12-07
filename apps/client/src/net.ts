@@ -670,51 +670,21 @@ export async function createHeatRoom(req: Partial<CreateHeatRoomRequest> = {}): 
 
 export type DailyGhostsFetch = { ok: true; data: DailyGhostsResponse } | { ok: false; error: string };
 
-/** `GET /api/daily/ghosts?dayKey=...&clientId=...`: real leader + personal best ghost tracks (never fabricated). */
+/** `GET /api/daily/ghosts?dayKey=...&publicId=...`: real leader + personal best ghost tracks (never fabricated). */
 export async function fetchDailyGhosts(
   dayKey: string,
-  clientId?: string | null,
+  publicId?: string | null,
 ): Promise<DailyGhostsFetch> {
   try {
     const params = new URLSearchParams();
     if (dayKey) params.set('dayKey', dayKey);
-    if (clientId && clientId.trim()) params.set('clientId', clientId.trim());
+    if (publicId && publicId.trim()) params.set('publicId', publicId.trim());
     const qs = params.toString();
     const res = await fetch(`/api/daily/ghosts${qs ? `?${qs}` : ''}`);
     if (!res.ok) return { ok: false, error: `/api/daily/ghosts ${await readError(res)}` };
     const parsed = DailyGhostsResponseSchema.safeParse(await res.json());
     if (!parsed.success) return { ok: false, error: '/api/daily/ghosts returned an unexpected payload' };
     return { ok: true, data: parsed.data };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-export interface PostDailyGhostInput {
-  dayKey: string;
-  clientId: string;
-  publicId?: string;
-  name: string;
-  score: number;
-  deliveries: number;
-  track: string;
-}
-
-export type PostDailyGhostResult =
-  | { ok: true; saved: boolean }
-  | { ok: false; error: string };
-
-/** `POST /api/daily/ghosts`: upload a compressed Daily Shift ghost track (surfaces real HTTP errors). */
-export async function postDailyGhost(payload: PostDailyGhostInput): Promise<PostDailyGhostResult> {
-  try {
-    const res = await fetch('/api/daily/ghosts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) return { ok: false, error: `/api/daily/ghosts ${await readError(res)}` };
-    const body = (await res.json().catch(() => ({}))) as { saved?: boolean };
-    return { ok: true, saved: body.saved !== false };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

@@ -11,6 +11,7 @@
 
   .mode-picker--grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 7px;
   }
 
   .mode-picker--compact {
@@ -33,6 +34,11 @@
     text-decoration: none;
     cursor: pointer;
     transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .mode-picker--grid .mode-card {
+    padding: 7px 10px;
+    gap: 3px;
   }
 
   .mode-picker--compact .mode-card {
@@ -64,15 +70,15 @@
   }
 
   .mode-card__title {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 800;
     color: var(--ink);
-    line-height: 1.25;
+    line-height: 1.2;
   }
 
   .mode-card__meta {
     flex: none;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     font-family: var(--font-mono);
     color: var(--muted);
@@ -90,8 +96,8 @@
 
   .mode-card__blurb {
     margin: 0;
-    font-size: 12px;
-    line-height: 1.38;
+    font-size: 11.5px;
+    line-height: 1.3;
     color: var(--muted);
   }
 
@@ -99,8 +105,8 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
-    margin-top: 2px;
+    gap: 4px;
+    margin-top: 1px;
   }
 
   .mode-card__stat {
@@ -108,7 +114,7 @@
     align-items: center;
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     font-family: var(--font-mono);
     background: var(--amber-l);
@@ -123,14 +129,17 @@
   }
 
   .mode-card__packs {
-    font-size: 10.5px;
+    font-size: 10px;
     font-family: var(--font-mono);
     color: var(--faint);
-    letter-spacing: -0.01em;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .mode-card__weekly {
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
     color: var(--teal-d);
   }

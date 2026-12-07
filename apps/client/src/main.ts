@@ -32,7 +32,6 @@ import {
   fetchWeeklyTrial,
   isStaleJoin,
   NetClient,
-  postDailyGhost,
   type NetStatus,
 } from './net.js';
 import { guardedFrame } from './frameLoop.js';
@@ -57,7 +56,7 @@ import { createDailyGhostPill, dailyOf, recordDailyBest } from './ui/daily.js';
 import { mountA2ui } from './ui/a2ui.js';
 import { formatDirectiveSummary, mountAgentDesigner, type AgentDesignerModule } from './ui/agentDesigner.js';
 import { mountCommanderHud } from './ui/commanderHud.js';
-import { mountCoopHud } from './ui/coopHud.js';
+import { filterCoopWaveForPlayer, mountCoopHud } from './ui/coopHud.js';
 import { mountHeatLobbyModal, mountHeatTicker, parseRoomCodeInput } from './ui/heatLobby.js';
 import { offerKey } from './ui/cards.js';
 import { mountChat } from './ui/chat.js';
@@ -489,7 +488,7 @@ function boot(): void {
     dailyGhostsInFlight = true;
     dailyGhostsFetchedKey = key;
     dailyGhostsFetchedAt = now;
-    void fetchDailyGhosts(key, clientId)
+    void fetchDailyGhosts(key, store.selfPublicId())
       .then((res) => {
         if (res.ok) {
           store.dailyGhosts = res.data;
@@ -781,7 +780,20 @@ function boot(): void {
   if (coopHud && coopHudEl) {
     modules.push({
       update() {
-        coopHud.update(store.coopWave ?? store.world.coopWave, store.world.t);
+        const myRunMode = store.myVehicle()?.runMode ?? store.ui.runMode;
+        const inHeatRoom = Boolean(
+          store.heatRoom &&
+            (store.heatRoom.phase === 'lobby' ||
+              store.heatRoom.phase === 'countdown' ||
+              store.heatRoom.phase === 'live'),
+        );
+        const commanderActive = Boolean(store.commanderSquad?.active && !store.commanderSquad.finished);
+        const visibleWave = filterCoopWaveForPlayer(
+          store.coopWave ?? store.world.coopWave,
+          store.world.t,
+          { runMode: myRunMode, inHeatRoom, commanderActive },
+        );
+        coopHud.update(visibleWave, store.world.t);
         document.body.classList.toggle('coop-active', !coopHudEl.hidden);
       },
     });
@@ -1183,18 +1195,6 @@ function boot(): void {
         const prevBestScore = store.dailyGhosts?.myBest?.score ?? -1;
         if (dailyMeta?.isNewBest || prevBestScore < 0 || finalScore >= prevBestScore) {
           actions.submitDailyGhost?.(rec.dayKey, rec.track);
-          void postDailyGhost({
-            dayKey: rec.dayKey,
-            clientId,
-            ...(store.publicId ? { publicId: store.publicId } : {}),
-            name: currentName,
-            score: finalScore,
-            deliveries,
-            track: rec.track,
-          }).then((res) => {
-            if (res.ok) setTimeout(() => refreshDailyGhosts(true), 600);
-            else notify('error', 'Could not save Daily ghost', res.error);
-          });
         }
       }
       setTimeout(() => refreshDailyGhosts(true), DAILY_AFTER_RUN_MS);
@@ -1767,6 +1767,7 @@ function boot(): void {
       coneMode: store.coneMode,
       selectedVid: store.selectedVid,
       driving: store.hudMode() === 'driving',
+      commanderActive: Boolean(store.commanderSquad?.active && !store.commanderSquad.finished),
       autopilot: store.isMyVehicleAutopilot(),
       fareOpen: store.myFareOffer() !== null,
       overlay,

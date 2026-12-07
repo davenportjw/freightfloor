@@ -118,8 +118,16 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
   const actions: Actions = {
     select: (vid) => store.select(vid),
     takeWheel(vid) {
+      if (store.commanderSquad?.active && !store.commanderSquad.finished) {
+        notify('hint', 'Finish your Shift Commander run before driving a forklift.');
+        return;
+      }
       const id = vid ?? store.selectedVid;
       if (!id) return;
+      if (store.vehicle(id)?.isCommanderSquad) {
+        notify('hint', 'Squad trucks are directed via Quick Tune, not Take the Wheel.');
+        return;
+      }
       if (send({ type: 'takeWheel', vid: id })) store.select(id);
     },
     handBack() {
@@ -524,6 +532,10 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
       maybeAutoKeep(true);
     },
     driveFromFloor() {
+      if (store.commanderSquad?.active && !store.commanderSquad.finished) {
+        notify('hint', 'Finish your Shift Commander run before driving a forklift.');
+        return;
+      }
       const pres = presenceView(store);
       if (
         store.myVehicle()?.runFinished ||

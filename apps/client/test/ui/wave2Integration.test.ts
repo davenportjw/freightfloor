@@ -25,11 +25,14 @@ import {
   fetchHeats,
   fetchWeeklyTrial,
   NetClient,
-  postDailyGhost,
 } from '../../src/net.js';
 import { createSessionActions } from '../../src/sessionActions.js';
 import { applyCoopWaveDelta, applyQuantisedDelta, ClientStore } from '../../src/state.js';
+import { COOP_GAMEOVER_TTL_SEC, filterCoopWaveForPlayer } from '../../src/ui/coopHud.js';
+import { resolveHotkey } from '../../src/ui/hotkeys.js';
+import { GAME_MODE_CATALOG } from '../../src/ui/modePicker.js';
 import { RackLiftController } from '../../src/ui/rackLiftMinigame.js';
+import { runCapsuleView } from '../../src/ui/runCapsule.js';
 import { computeForkCamPipRect, effectiveNightFactor } from '../../src/webgl/unifiedRenderer.js';
 
 function dockedLiftGaugeTop(vw: number, vh: number): number {
@@ -316,15 +319,7 @@ describe('Wave 2 HTTP helpers & NetClient roomCode forwarding', () => {
     const results = await Promise.all([
       fetchHeats(),
       createHeatRoom({ isPublic: false }),
-      fetchDailyGhosts('2026-12-07', 'client-1'),
-      postDailyGhost({
-        dayKey: '2026-12-07',
-        clientId: 'client-1',
-        name: 'Ace',
-        score: 200,
-        deliveries: 8,
-        track: 'track',
-      }),
+      fetchDailyGhosts('2026-12-07', 'p1_aaaaaaaaaaaaaaaaaaaaaa'),
       fetchCommanderLeaderboard(),
       fetchWeeklyTrial(),
       fetchCoopHall(),
@@ -334,6 +329,21 @@ describe('Wave 2 HTTP helpers & NetClient roomCode forwarding', () => {
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.error).toContain('Store unavailable');
     }
+  });
+
+  it('fetchDailyGhosts passes opaque publicId (not raw clientId) in query string', async () => {
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ dayKey: '2026-12-07', leader: null, myBest: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    globalThis.fetch = fetchSpy;
+    const res = await fetchDailyGhosts('2026-12-07', 'p1_aaaaaaaaaaaaaaaaaaaaaa');
+    expect(res.ok).toBe(true);
+    const [url] = fetchSpy.mock.calls[0] as [string];
+    expect(url).toContain('publicId=p1_aaaaaaaaaaaaaaaaaaaaaa');
+    expect(url).not.toContain('clientId=');
   });
 
   it('forwards optional roomCode into POST /api/join for ?room=XXXX friend room links', async () => {
@@ -353,5 +363,160 @@ describe('Wave 2 HTTP helpers & NetClient roomCode forwarding', () => {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     expect(body.roomCode).toBe('HEAT42');
     expect(body.runMode).toBe('heat');
+  });
+});
+
+describe('Wave 2 verifier rework regressions (B2, B3, copy & runCapsule)', () => {
+  it('B3: filterCoopWaveForPlayer hides stale gameover cards outside coop and after TTL, and hides active waves in Heat/Daily/Commander', () => {
+    const failedWave: CoopWaveState = {
+      active: false,
+      wave: 1,
+      quota: 10,
+      delivered: 3,
+      waveStartedAt: 10,
+      waveEndsAt: 100,
+      intermissionEndsAt: null,
+      activeMutators: [],
+      voteOptions: [],
+      voteCounts: {},
+      score: 120,
+      bestWave: 1,
+      failedAt: 100,
+    };
+    const activeWave: CoopWaveState = { ...failedWave, active: true, failedAt: null };
+
+    // Non-coop modes never see a failed Co-Op card
+    expect(filterCoopWaveForPlayer(failedWave, 102, { runMode: 'heat' })).toBeNull();
+    expect(filterCoopWaveForPlayer(failedWave, 102, { runMode: 'daily' })).toBeNull();
+    expect(filterCoopWaveForPlayer(failedWave, 102, { runMode: 'blitz' })).toBeNull();
+    expect(filterCoopWaveForPlayer(failedWave, 102, { runMode: 'commander', commanderActive: true })).toBeNull();
+
+    // Co-Op player sees failed card for up to COOP_GAMEOVER_TTL_SEC (15s), then it hides
+    expect(filterCoopWaveForPlayer(failedWave, 100 + COOP_GAMEOVER_TTL_SEC, { runMode: 'coop' })).toBe(failedWave);
+    expect(filterCoopWaveForPlayer(failedWave, 100 + COOP_GAMEOVER_TTL_SEC + 0.5, { runMode: 'coop' })).toBeNull();
+
+    // Active Heat room / Shift Commander / Daily never have Co-Op HUD overlap
+    expect(filterCoopWaveForPlayer(activeWave, 50, { runMode: 'coop', inHeatRoom: true })).toBeNull();
+    expect(filterCoopWaveForPlayer(activeWave, 50, { runMode: 'coop', commanderActive: true })).toBeNull();
+    expect(filterCoopWaveForPlayer(activeWave, 50, { runMode: 'daily' })).toBeNull();
+    expect(filterCoopWaveForPlayer(activeWave, 50, { runMode: 'coop' })).toBe(activeWave);
+  });
+
+  it('B2: blocks F drive and T takeWheel hotkeys and sessionActions while Shift Commander is active or targeting squad trucks', () => {
+    const baseCtx = {
+      typing: false,
+      canHandBack: false,
+      helpOpen: false,
+      drawerOpen: false,
+      coneMode: false,
+      selectedVid: 'FL-01',
+      driving: false,
+    };
+    expect(resolveHotkey({ key: 'f', code: 'KeyF' }, { ...baseCtx, commanderActive: false })).toBe('drive');
+    expect(resolveHotkey({ key: 'f', code: 'KeyF' }, { ...baseCtx, commanderActive: true })).toBeNull();
+    expect(resolveHotkey({ key: 't', code: 'KeyT' }, { ...baseCtx, commanderActive: false })).toBe('takeWheel');
+    expect(resolveHotkey({ key: 't', code: 'KeyT' }, { ...baseCtx, commanderActive: true })).toBeNull();
+
+    const store = new ClientStore();
+    store.welcomed = true;
+    store.commanderSquad = {
+      active: true,
+      commanderPublicId: 'p1_aaaaaaaaaaaaaaaaaaaaaa',
+      commanderName: 'Ace',
+      runStartedAt: 10,
+      runEndsAt: 310,
+      squadVids: ['CMD-1', 'CMD-2', 'CMD-3'],
+      deliveries: 0,
+      onTime: 0,
+      incidents: 0,
+      score: 0,
+      ordersPerHr: 0,
+      onTimePct: 100,
+      finished: false,
+    };
+    store.world.vehicles = [
+      { id: 'CMD-1', isCommanderSquad: true } as never,
+      { id: 'FL-01', isCommanderSquad: false } as never,
+    ];
+    const sent: ClientMessage[] = [];
+    const actions = createSessionActions({
+      store,
+      net: {
+        join: vi.fn(),
+        connect: vi.fn(),
+        resumeIdentity: vi.fn(),
+        claimQueueSeat: vi.fn(),
+        leaveQueue: vi.fn(),
+        autoClaimSeat: true,
+      },
+      input: {
+        reset: vi.fn(),
+        flush: vi.fn(),
+        setBoost: vi.fn(),
+        setTouchDirs: vi.fn(),
+        releaseTouch: vi.fn(),
+      },
+      rackLift: new RackLiftController(),
+      send: (m) => {
+        sent.push(m);
+        return true;
+      },
+      notify: vi.fn(),
+      setSwitching: vi.fn(),
+      zoomBy: vi.fn(),
+      fit: vi.fn(),
+      follow: vi.fn(),
+      panTo: vi.fn(),
+      pollNetwork: vi.fn().mockResolvedValue(undefined),
+      refreshDaily: vi.fn(),
+      switchHelpTab: vi.fn(),
+      markIntroDismissedAutoKeep: vi.fn(),
+      maybeAutoKeep: vi.fn(),
+      checkRunEnd: vi.fn(),
+      updateUi: vi.fn(),
+      safeStorage: () => null,
+      adoptClientId: vi.fn(),
+      getDisplayName: () => 'Ace',
+      setDisplayName: vi.fn(),
+      validateDisplayName: (n) => ({ ok: true, name: n }),
+      setLastOrderAt: vi.fn(),
+      setDepletedRunVid: vi.fn(),
+      setRejoinFinishedVid: vi.fn(),
+    });
+    actions.driveFromFloor();
+    actions.takeWheel('FL-01');
+    expect(sent).toEqual([]);
+
+    // Even when not a commander, taking wheel of another player's squad truck is blocked client-side too
+    store.commanderSquad = null;
+    actions.takeWheel('CMD-1');
+    expect(sent).toEqual([]);
+  });
+
+  it('polish: Mode Picker says 3-Truck AI Squad and runCapsuleView labels Co-Op Waves & Blitz Heat accurately', () => {
+    const cmdCard = GAME_MODE_CATALOG.find((m) => m.id === 'commander')!;
+    expect(cmdCard.meta).toContain('3-Truck');
+    expect(cmdCard.blurb).toContain('3-truck');
+
+    const w = createWorld({ seed: 1, siteId: 'den-1' });
+    w.t = 120;
+    const baseVeh = {
+      ...w.vehicles[0]!,
+      id: 'DRV-1',
+      human: true,
+      runStartedAt: 100,
+      runEndsAt: 280,
+      runPts: 80,
+      runDeliveries: 3,
+      streak: 2,
+      combo: 1,
+    };
+    const heatVm = runCapsuleView({ ...baseVeh, runMode: 'heat' }, w, [{ id: 'DRV-1' }], 1);
+    expect(heatVm.mode).toBe('heat');
+    expect(heatVm.clockSub).toBe('Blitz Heat');
+
+    const coopVm = runCapsuleView({ ...baseVeh, runMode: 'coop', runEndsAt: null }, w, [{ id: 'DRV-1' }], 1);
+    expect(coopVm.mode).toBe('coop');
+    expect(coopVm.clockSub).toBe('PPM · Co-Op Waves');
   });
 });

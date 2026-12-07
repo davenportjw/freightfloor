@@ -112,6 +112,8 @@ export interface HotkeyContext {
   selectedVid: string | null;
   /** HUD mode is DRIVE (holding a wheel and the run is not dismissed). */
   driving: boolean;
+  /** Active Shift Commander run (blocks F Drive and T Take the Wheel while commanding a squad). */
+  commanderActive?: boolean;
   autopilot?: boolean;
   /** An order choice (`fareOffer`) is open on the driven vehicle. */
   fareOpen?: boolean;
@@ -248,7 +250,7 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
     case 'KeyG':
       return 'agentDesigner';
     case 'KeyT':
-      return ctx.selectedVid && !ctx.canHandBack ? 'takeWheel' : null;
+      return ctx.selectedVid && !ctx.canHandBack && !ctx.commanderActive ? 'takeWheel' : null;
     case 'KeyL':
       return 'leaderboardModal';
     case 'KeyU':
@@ -261,7 +263,7 @@ export function resolveHotkey(ev: HotkeyEvent, ctx: HotkeyContext): HotkeyAction
       return ctx.driving && ctx.fareOpen ? 'fare:cycle' : null;
     case 'KeyF':
       if (ctx.driving) return ctx.fareOpen ? 'fare:confirm' : null;
-      return 'drive';
+      return ctx.commanderActive ? null : 'drive';
     case 'Digit1':
     case 'Digit2':
     case 'Digit3':
