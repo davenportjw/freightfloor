@@ -355,7 +355,7 @@ export interface UiState {
   hudMinimal: boolean;
   /** Drive HUD layout style: uncluttered `'arcade'` (default) vs full-telemetry `'dispatch'`. Persisted. */
   hudStyle: HudStyle;
-  /** Arcade directional keyboard steering in Fixed-Floor Iso (default true). Persisted. */
+  /** Arcade directional keyboard steering in Fixed-Floor Iso (opt-in, default false). Persisted. */
   arcadeIsoSteer: boolean;
   /**
    * Driving camera orientation mode:
@@ -687,7 +687,7 @@ export class ClientStore {
     return { hudStyle: this.ui.hudStyle, hudMinimal: this.ui.hudMinimal };
   }
 
-  /** Arcade directional WASD/arrow steering preference in Fixed-Floor Iso (default true). */
+  /** Arcade directional WASD/arrow steering preference in Fixed-Floor Iso (opt-in, default false). */
   isArcadeIsoSteerEnabled(): boolean {
     return Boolean(this.ui.arcadeIsoSteer);
   }

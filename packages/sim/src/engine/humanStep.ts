@@ -399,9 +399,15 @@ export function applyClientInputSlice(
   let apply = Number.isFinite(dt) ? Math.max(0, dt) : 0;
   const debt = v.streamDebtDt ?? 0;
   if (debt > 0) {
-    const paid = Math.min(debt, apply);
-    v.streamDebtDt = debt - paid;
-    apply -= paid;
+    // A zero-dt idle→active boundary (fresh keypress after settling at rest) closes the idle gap;
+    // never carry leftover coasting debt forward into the next turn/drive slice.
+    if (!anyInputHeld(input) && apply <= 1e-6 && anyInputHeld(next)) {
+      v.streamDebtDt = 0;
+    } else {
+      const paid = Math.min(debt, apply);
+      v.streamDebtDt = debt - paid;
+      apply -= paid;
+    }
   }
   const frozen =
     w.phase === 'break' || w.phase === 'resuming' || v.runFinished || v.wheelPaused || !isManualHuman(v);
@@ -423,9 +429,16 @@ export function stepClientTimedTick(w: World, v: Vehicle, dt: number, occ?: Map<
   const idle = (v.streamIdleDt ?? 0) + dt;
   v.streamIdleDt = idle;
   if (idle < STREAM_STALE_DT + 1e-9) return;
-  const active = v.speedNow !== 0 || anyInputHeld(v.input);
+  const activeBefore = v.speedNow !== 0 || anyInputHeld(v.input);
   stepHumanTick(w, v, dt, occ);
-  if (active) v.streamDebtDt = Math.min(STREAM_MAX_DEBT_DT, (v.streamDebtDt ?? 0) + dt);
+  const activeAfter = v.speedNow !== 0 || anyInputHeld(v.input);
+  if (activeBefore && activeAfter) {
+    v.streamDebtDt = Math.min(STREAM_MAX_DEBT_DT, (v.streamDebtDt ?? 0) + dt);
+  } else {
+    // Once a coasting vehicle comes to rest with no keys held, clear stale debt so it cannot
+    // steal turning/driving time from the player's next keypress.
+    v.streamDebtDt = 0;
+  }
 }
 
 function anyInputHeld(i: DriverInput): boolean {
@@ -516,7 +529,10 @@ function stepHumanSingle(
     if (Math.abs(rawDiff) <= maxTurn) {
       v.angle = targetAngle;
     } else {
-      v.angle = ((((v.angle + Math.sign(rawDiff) * maxTurn + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+      // Deterministic tie-break near the ±π reversal seam so 3/4-decimal moveAngle/ack rounding
+      // never flips turn direction between client prediction and server slices.
+      const turnDir = Math.abs(Math.abs(rawDiff) - Math.PI) < 0.02 ? 1 : Math.sign(rawDiff);
+      v.angle = ((((v.angle + turnDir * maxTurn + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
     }
     const remDiff = ((((targetAngle - v.angle + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
     if (v.speedNow < 0) v.speedNow = 0;

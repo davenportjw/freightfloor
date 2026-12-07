@@ -365,11 +365,11 @@ describe('Wave 3A Pillar 2: Uncluttered Arcade HUD, Popping Combo, Docked #fare 
       const arcadeIsoBtn = flyoutRoot.queryAll(
         (e) => e.getAttribute('data-role') === 'settings-arcade-iso-steer-toggle',
       )[0]!;
-      expect(arcadeIsoBtn.textContent).toBe('Arcade Iso Steering: ON');
-      arcadeIsoBtn.click();
-      expect(store.isArcadeIsoSteerEnabled()).toBe(false);
-      flyouts.update();
       expect(arcadeIsoBtn.textContent).toBe('Arcade Iso Steering: OFF');
+      arcadeIsoBtn.click();
+      expect(store.isArcadeIsoSteerEnabled()).toBe(true);
+      flyouts.update();
+      expect(arcadeIsoBtn.textContent).toBe('Arcade Iso Steering: ON');
     });
   });
 
@@ -553,7 +553,7 @@ describe('Wave 3A Pillar 2: Uncluttered Arcade HUD, Popping Combo, Docked #fare 
 });
 
 describe('Wave 3A Pillar 3: Arcade Directional Steering in Fixed-Floor Iso', () => {
-  it('defaults arcadeIsoSteer ON, persists in localStorage, and is active ONLY in Fixed-Floor Iso', () => {
+  it('defaults arcadeIsoSteer OFF (classic steering), persists opt-in in localStorage, and activates ONLY in Fixed-Floor Iso', () => {
     const storage = createMemoryStorage();
     vi.stubGlobal('localStorage', storage);
 
@@ -565,8 +565,16 @@ describe('Wave 3A Pillar 3: Arcade Directional Steering in Fixed-Floor Iso', () 
     store.myVid = me.id;
     store.you = { clientId: 'c1', name: 'Ace', role: 'driver', vid: me.id };
 
+    expect(store.isArcadeIsoSteerEnabled()).toBe(false);
+    expect(store.isArcadeIsoSteerActive()).toBe(false);
+    expect(readArcadeIsoSteerPref(null)).toBe(false);
+
+    // Opting IN persists across store instances and activates ONLY in Fixed-Floor Iso
+    store.setArcadeIsoSteer(true);
     expect(store.isArcadeIsoSteerEnabled()).toBe(true);
     expect(store.isArcadeIsoSteerActive()).toBe(true);
+    expect(storage.getItem(ARCADE_ISO_STEER_KEY)).toBe('1');
+    expect(new ClientStore().isArcadeIsoSteerEnabled()).toBe(true);
 
     // Chase Cam, Cab View, and Forklift-Up ALWAYS force classic car steering
     store.setCameraViewMode('chase');
@@ -580,12 +588,11 @@ describe('Wave 3A Pillar 3: Arcade Directional Steering in Fixed-Floor Iso', () 
     store.setDriveCameraMode('fixed');
     expect(store.isArcadeIsoSteerActive()).toBe(true);
 
-    // Toggling preference OFF persists across store instances
+    // Toggling preference back OFF persists across store instances
     store.setArcadeIsoSteer(false);
     expect(store.isArcadeIsoSteerActive()).toBe(false);
     expect(storage.getItem(ARCADE_ISO_STEER_KEY)).toBe('0');
     expect(new ClientStore().isArcadeIsoSteerEnabled()).toBe(false);
-    expect(readArcadeIsoSteerPref(null)).toBe(true);
   });
 
   it('converts keyboard WASD/arrows via screenVectorToWorldAngle and drops moveAngle cleanly on release or camera switch', () => {

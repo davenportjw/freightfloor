@@ -66,6 +66,26 @@ describe('client-timed input stream (applyClientInputSlice)', () => {
     expect(v.streamDebtDt).toBe(0);
   });
 
+  it('clears stale coasting debt once the vehicle settles at rest so the next turn slice is never eaten', () => {
+    const { w, v } = setup();
+    const LEFT = { up: false, down: false, left: true, right: false, boost: false };
+    applyClientInputSlice(w, v, NONE, 0, W);
+    applyClientInputSlice(w, v, W, 0.2, NONE);
+    expect(v.speedNow).toBeGreaterThan(0);
+
+    // Let the stale server tick coast the vehicle all the way to rest.
+    for (let i = 0; i < 15; i++) tick(w);
+    expect(v.speedNow).toBe(0);
+    expect(v.streamDebtDt).toBe(0);
+
+    // Next fresh Left keypress must apply its full turn slice without losing time to old debt.
+    const a0 = v.angle;
+    applyClientInputSlice(w, v, NONE, 0, LEFT);
+    const applied = applyClientInputSlice(w, v, LEFT, 0.1, NONE);
+    expect(applied).toBeCloseTo(0.1, 9);
+    expect(v.angle).toBeLessThan(a0 - 0.15);
+  });
+
   it('does not move the vehicle during a factory break', () => {
     const { w, v } = setup();
     w.phase = 'break';

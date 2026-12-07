@@ -240,6 +240,7 @@ export class InputController {
   private readonly heldKeyCodes = new Set<string>();
   private readonly touchHeld: DriverInput = emptyInput();
   private lastSentMoveAngle: number | null = null;
+  private wasMoving = false;
   seq = 0;
   frames: PendingInputFrame[] = [];
   /** Open interval since the last send (input = last sent input). */
@@ -447,6 +448,7 @@ export class InputController {
     this.held.boost = false;
     this.held.moveAngle = null;
     this.lastSentMoveAngle = null;
+    this.wasMoving = false;
     this.frames = [];
     this.tail = { seq: this.seq, input: emptyInput(), dt: 0 };
     this.lastSendMs = null;
@@ -464,15 +466,26 @@ export class InputController {
   tick(nowMs: number, keepAlive = false, moving = false): boolean {
     if (!this.isDriving()) return false;
     const since = this.lastSendMs === null ? Infinity : nowMs - this.lastSendMs;
-    const streaming = anyHeld(this.held) || (moving && !this.isAutopilot());
+    const autopilot = this.isAutopilot();
+    const movingManual = moving && !autopilot;
+    const streaming = anyHeld(this.held) || movingManual;
     if (streaming) {
+      this.wasMoving = movingManual;
       if (since >= INPUT_SEND_INTERVAL_MS - 1) {
         this.sendNow(nowMs);
         return true;
       }
       return false;
     }
-    if (this.isAutopilot()) return false;
+    if (this.wasMoving && !autopilot && this.tail.dt > 0) {
+      // Flush the final partial coasting slice as soon as speed hits 0 so the server reaches rest
+      // in lockstep instead of going stale mid-coast and accruing streamDebtDt.
+      this.wasMoving = false;
+      this.sendNow(nowMs);
+      return true;
+    }
+    this.wasMoving = false;
+    if (autopilot) return false;
     if (keepAlive && since >= KEEPALIVE_INTERVAL_MS) {
       this.sendNow(nowMs);
       return true;
@@ -538,6 +551,7 @@ export class InputController {
   settle(worldT?: number, _nowMs?: number): void {
     this.frames = [];
     this.tail.dt = 0;
+    this.wasMoving = false;
     this.lastAckT = typeof worldT === 'number' ? Math.round(worldT * 100) / 100 : null;
     this.errorX = 0;
     this.errorY = 0;

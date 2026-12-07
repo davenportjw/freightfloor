@@ -48,7 +48,7 @@ export const CHANGELOG: readonly ChangelogRelease[] = [
       {
         kind: 'improved',
         title: 'Uncluttered Arcade Drive HUD & Directional Iso Steering',
-        body: 'Arcade HUD is now the default driving layout with a popping combo badge, inline crisis and Co-Op wave pills, a collapsible bottom-left Q · Next Order chip, and a bottom-right Daily Ghost pill (press V to cycle Arcade → Minimal → Dispatch). Directional Arcade Iso Steering moves your forklift toward your pressed WASD / Arrow direction in Fixed-Floor Iso while keeping classic car steering in Chase and Cab cameras.',
+        body: 'Arcade HUD is now the default driving layout with a popping combo badge, inline crisis and Co-Op wave pills, a collapsible bottom-left Q · Next Order chip, and a bottom-right Daily Ghost pill (press V to cycle Arcade → Minimal → Dispatch). Optional Directional Arcade Iso Steering (toggle in Settings) moves your forklift toward your pressed WASD / Arrow direction in Fixed-Floor Iso while classic car steering remains the default across all cameras.',
         commits: ['c1b3f09'],
       },
       {

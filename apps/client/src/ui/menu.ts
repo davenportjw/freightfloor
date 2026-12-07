@@ -396,7 +396,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
   const getArcadeIsoSteer = (): boolean =>
     typeof ctx.store.isArcadeIsoSteerEnabled === 'function'
       ? ctx.store.isArcadeIsoSteerEnabled()
-      : (ctx.store.ui?.arcadeIsoSteer ?? true);
+      : (ctx.store.ui?.arcadeIsoSteer ?? false);
   const arcadeIsoBtn = el('button', {
     class: `btn${getArcadeIsoSteer() ? ' active' : ''}`,
     text: `Arcade Iso Steering: ${getArcadeIsoSteer() ? 'ON' : 'OFF'}`,

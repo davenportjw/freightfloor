@@ -125,17 +125,17 @@ export function saveHudStyle(style: HudStyle): void {
   }
 }
 
-/** Arcade directional WASD/arrow steering in Fixed-Floor Iso (default true). */
+/** Arcade directional WASD/arrow steering in Fixed-Floor Iso (opt-in, default false = classic steering). */
 export function readArcadeIsoSteerPref(storage?: Pick<Storage, 'getItem'> | null): boolean {
   try {
     const s = storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
     const v = s?.getItem(ARCADE_ISO_STEER_KEY);
-    if (v === '0' || v === 'false') return false;
     if (v === '1' || v === 'true') return true;
+    if (v === '0' || v === 'false') return false;
   } catch {
     /* storage unavailable */
   }
-  return true;
+  return false;
 }
 
 export function saveArcadeIsoSteerPref(on: boolean): void {

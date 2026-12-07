@@ -574,6 +574,80 @@ describe('@warehouse/client (M4)', () => {
     expect(maxPosErr).toBeLessThan(0.01);
   });
 
+  it('default keyboard steering turns left (CCW) on ArrowLeft and right (CW) on ArrowRight from spawn angle 0', () => {
+    const w = createWorld({ seed: 29, agents: 0 });
+    const v = spawnPlayerVehicle(w, 'lr', 'SteerCheck')!;
+    v.angle = 0;
+    v.speedNow = 0;
+    const sent: Array<{ left: boolean; right: boolean; moveAngle?: number | null }> = [];
+    const ctrl = new InputController(
+      (msg) => sent.push(msg),
+      () => true,
+    );
+
+    ctrl.keyDown({ code: 'ArrowLeft' }, 0);
+    expect(sent.at(-1)?.moveAngle).toBeUndefined();
+    ctrl.predict(w, v, 100);
+    expect(v.angle).toBeLessThan(-0.1); // Left turns CCW (negative angle delta), never right
+
+    ctrl.keyUp({ code: 'ArrowLeft' }, 100);
+    const afterLeft = v.angle;
+    ctrl.keyDown({ code: 'ArrowRight' }, 110);
+    expect(sent.at(-1)?.moveAngle).toBeUndefined();
+    ctrl.predict(w, v, 100);
+    expect(v.angle).toBeGreaterThan(afterLeft + 0.1); // Right turns CW (positive angle delta)
+  });
+
+  it('opt-in moveAngle 180-degree reversal near ±π seam agrees across client prediction and 4-decimal acks', () => {
+    const sw = createWorld({ seed: 29, agents: 0 });
+    const cw = createWorld({ seed: 29, agents: 0 });
+    const sv = spawnPlayerVehicle(sw, 'seam', 'SeamCheck')!;
+    const cv = cw.vehicles.find((x) => x.id === sv.id) ?? spawnPlayerVehicle(cw, 'seam', 'SeamCheck')!;
+    const hy = sw.map.hwyY[1]!;
+    for (const v of [sv, cv]) {
+      v.px = 8.5;
+      v.py = hy + 1.5;
+      v.tile = { x: 8, y: hy + 1 };
+      v.angle = -Math.PI / 4 - 0.0002; // right across the ±π seam from screen-left (+3π/4)
+      v.speedNow = 0;
+    }
+    const ctrl = new InputController(
+      (msg) => {
+        const next = {
+          up: msg.up,
+          down: msg.down,
+          left: msg.left,
+          right: msg.right,
+          boost: Boolean(msg.boost),
+          moveAngle: typeof msg.moveAngle === 'number' ? msg.moveAngle : null,
+        };
+        applyClientInputSlice(sw, sv, { ...sv.input }, msg.dt ?? 0, next);
+        ctrl.applyAck(cw, cv, {
+          type: 'ack',
+          seq: msg.seq,
+          t: sw.t,
+          x: Math.round(sv.px * 10000) / 10000,
+          y: Math.round(sv.py * 10000) / 10000,
+          angle: Math.round(sv.angle * 10000) / 10000,
+          speedNow: Math.round(sv.speedNow * 10000) / 10000,
+        });
+      },
+      () => true,
+      () => false,
+      undefined,
+      () => true,
+    );
+
+    ctrl.keyDown({ code: 'ArrowLeft' }, 0);
+    let maxAngleErr = 0;
+    for (let now = 16; now <= 480; now += 16) {
+      ctrl.predict(cw, cv, 16);
+      ctrl.tick(now, false, Math.abs(cv.speedNow) > 0.001);
+      maxAngleErr = Math.max(maxAngleErr, Math.abs(ctrl.errorAngle));
+    }
+    expect(maxAngleErr).toBeLessThan(0.01);
+  });
+
   it('rewinds live stack sway & slip on 6-frame ack lag with zero phantom client topples or sway inflation', () => {
     const sw = createWorld({ seed: 31, agents: 0 });
     const cw = createWorld({ seed: 31, agents: 0 });
