@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DAILY_MODIFIERS, type CommanderTruckSpec } from '@warehouse/protocol';
+import {
+  DAILY_MODIFIERS,
+  type ClientMessage,
+  type CommanderTruckSpec,
+} from '@warehouse/protocol';
+import { createLiveWebMcpBridge } from '../src/main.js';
+import { createSessionActions } from '../src/sessionActions.js';
+import { ClientStore } from '../src/state.js';
+import { RackLiftController } from '../src/ui/rackLiftMinigame.js';
 import {
   getWebMcpActionBridge,
   registerWebMcpTools,
@@ -533,5 +541,326 @@ describe('WebMCP tools', () => {
     expect(parseJson(dailyRes)).toMatchObject({ dayKey: '2026-12-07', number: 26, total: 1 });
 
     await expect(findTool(tools, 'get_warehouse_network').execute({})).rejects.toThrow(/503/);
+  });
+});
+
+function createLiveBridgeHarness(opts: { connected?: boolean; driving?: boolean } = {}) {
+  const store = new ClientStore();
+  store.siteId = 'den-1';
+  store.world.siteId = 'den-1';
+  store.world.t = 50;
+  store.welcomed = opts.connected ?? true;
+  store.setConn(opts.connected === false ? 'reconnecting' : 'open');
+
+  if (opts.connected !== false) {
+    store.you = {
+      clientId: 'p1_aaaaaaaaaaaaaaaaaaaaaa',
+      name: 'Ace-Fork-1',
+      vid: opts.driving === false ? null : 'DRV-1',
+      role: opts.driving === false ? 'spectator' : 'driver',
+      siteId: 'den-1',
+    };
+    store.myVid = opts.driving === false ? null : 'DRV-1';
+    if (opts.driving !== false) {
+      store.world.vehicles = [
+        {
+          id: 'DRV-1',
+          human: true,
+          chassis: 'counterbalance',
+          px: 10.25,
+          py: 6.5,
+          battery: 88.4,
+          cargo: [{ id: 1 }],
+          sPts: 245,
+          runPts: 190,
+          combo: 1.5,
+          streak: 4,
+          autopilot: false,
+          runMode: 'blitz',
+          runFinished: false,
+          runEndsAt: 170,
+          tactics: {
+            speed: 1,
+            respect: 0.7,
+            buffer: 2,
+            chargeAt: 18,
+            batch: 1,
+            flatPath: false,
+            preemptForP0: true,
+            poach: false,
+            note: '',
+          },
+          fareOffer: {
+            since: 48,
+            copilotId: 42,
+            reason: 'Short hop',
+            carpool: false,
+            options: [
+              {
+                orderId: 42,
+                farClass: 'short',
+                carpool: false,
+                p0: true,
+                bay: 'E2',
+                value: 25,
+                tiles: 8,
+                parEmpty: 4.2,
+                parLoaded: 6.3,
+              },
+            ],
+          },
+        } as never,
+      ];
+    }
+  }
+
+  const sent: ClientMessage[] = [];
+  const actions = createSessionActions({
+    store,
+    net: {
+      join: vi.fn().mockResolvedValue({}),
+      connect: vi.fn().mockResolvedValue(undefined),
+      resumeIdentity: vi.fn(),
+      claimQueueSeat: vi.fn(),
+      leaveQueue: vi.fn(),
+      autoClaimSeat: true,
+    },
+    input: {
+      reset: vi.fn(),
+      flush: vi.fn(),
+      setBoost: vi.fn(),
+      setTouchDirs: vi.fn(),
+      releaseTouch: vi.fn(),
+    },
+    rackLift: new RackLiftController(),
+    send: (msg) => {
+      sent.push(msg);
+      return true;
+    },
+    notify: vi.fn(),
+    setSwitching: vi.fn(),
+    zoomBy: vi.fn(),
+    fit: vi.fn(),
+    follow: vi.fn(),
+    panTo: vi.fn(),
+    pollNetwork: vi.fn().mockResolvedValue(undefined),
+    refreshDaily: vi.fn(),
+    switchHelpTab: vi.fn(),
+    markIntroDismissedAutoKeep: vi.fn(),
+    maybeAutoKeep: vi.fn(),
+    checkRunEnd: vi.fn(),
+    updateUi: vi.fn(),
+    safeStorage: () => null,
+    adoptClientId: vi.fn(),
+    getDisplayName: () => 'Ace-Fork-1',
+    setDisplayName: vi.fn(),
+    validateDisplayName: (n) => ({ ok: true, name: n }),
+    setLastOrderAt: vi.fn(),
+    setDepletedRunVid: vi.fn(),
+    setRejoinFinishedVid: vi.fn(),
+  });
+
+  const bridge = createLiveWebMcpBridge({ store, actions });
+  setWebMcpActionBridge(bridge);
+  return { store, actions, bridge, sent, tools: webMcpTools() };
+}
+
+describe('Live WebMCP action bridge (main.ts + ClientStore + sessionActions)', () => {
+  afterEach(() => {
+    setWebMcpActionBridge(null);
+    vi.restoreAllMocks();
+  });
+
+  it('reports live ClientStore session state and rejects interactive tools when disconnected', async () => {
+    const disconnected = createLiveBridgeHarness({ connected: false });
+    const offState = await findTool(disconnected.tools, 'get_live_session_state').execute({});
+    expect(offState.isError).toBeUndefined();
+    expect(parseJson(offState)).toMatchObject({ connected: false, driving: false, vehicle: null });
+
+    const blocked = await findTool(disconnected.tools, 'set_chassis').execute({ chassis: 'reach' });
+    expect(blocked.isError).toBe(true);
+    expect(parseJson(blocked).ok).toBe(false);
+    expect(disconnected.sent).toHaveLength(0);
+
+    const live = createLiveBridgeHarness({ connected: true, driving: true });
+    live.store.world.activeCrisis = {
+      kind: 'brownout',
+      label: 'Brownout',
+      startedAt: 40,
+      endsAt: 80,
+      targetBays: ['E1'],
+      multiplier: 2,
+    };
+    const onState = await findTool(live.tools, 'get_live_session_state').execute({});
+    expect(onState.isError).toBeUndefined();
+    expect(parseJson(onState)).toMatchObject({
+      connected: true,
+      siteId: 'den-1',
+      callsign: 'Ace-Fork-1',
+      role: 'driver',
+      hudMode: 'driving',
+      runMode: 'blitz',
+      chassis: 'counterbalance',
+      driving: true,
+      vehicle: {
+        id: 'DRV-1',
+        x: 10.25,
+        y: 6.5,
+        battery: 88.4,
+        cargoCount: 1,
+        score: 245,
+        runScore: 190,
+        combo: 1.5,
+        streak: 4,
+        autopilot: false,
+        runMode: 'blitz',
+        runTimeLeftSec: 120,
+      },
+      fareOffer: [{ orderId: 42, value: 25, bay: 'E2', par: 10.5, priority: 0, farClass: 'short' }],
+      activeCrisis: { kind: 'brownout' },
+    });
+  });
+
+  it('wires all interactive bridge actions to real sessionActions and refuses invalid session states honestly', async () => {
+    let fakeNow = 10_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+    const { store, sent, tools } = createLiveBridgeHarness({ connected: true, driving: true });
+
+    // switch_game_mode across blitz, daily, freerange, coop, heat, commander
+    for (const mode of ['daily', 'freerange', 'blitz', 'coop', 'heat', 'commander'] as const) {
+      const res = await findTool(tools, 'switch_game_mode').execute({ mode });
+      expect(res.isError, `switch_game_mode(${mode})`).toBeUndefined();
+      expect(parseJson(res)).toEqual({ ok: true, mode });
+    }
+    expect(sent).toContainEqual({ type: 'setRunMode', mode: 'daily' });
+    expect(sent).toContainEqual({ type: 'setRunMode', mode: 'freerange' });
+    expect(sent).toContainEqual({ type: 'setRunMode', mode: 'blitz' });
+    expect(sent).toContainEqual({ type: 'startCoopWave' });
+    expect(store.ui.commanderSetupOpen).toBe(true);
+
+    // choose_order: valid offered order succeeds; unoffered order refuses without sending
+    const badOrder = await findTool(tools, 'choose_order').execute({ orderId: 999 });
+    expect(badOrder.isError).toBe(true);
+    expect(sent.some((m) => m.type === 'chooseOrder')).toBe(false);
+
+    const goodOrder = await findTool(tools, 'choose_order').execute({ orderId: 42 });
+    expect(goodOrder.isError).toBeUndefined();
+    expect(sent).toContainEqual({ type: 'chooseOrder', orderId: 42 });
+
+    // toggle_copilot: explicit on + implicit toggle off
+    const cpOn = await findTool(tools, 'toggle_copilot').execute({ enabled: true });
+    expect(cpOn.isError).toBeUndefined();
+    expect(parseJson(cpOn)).toEqual({ ok: true, enabled: true });
+    expect(sent).toContainEqual({ type: 'agentCommand', vid: 'DRV-1', directive: { autopilot: true } });
+
+    const cpToggleOff = await findTool(tools, 'toggle_copilot').execute({});
+    expect(cpToggleOff.isError).toBeUndefined();
+    expect(parseJson(cpToggleOff)).toEqual({ ok: true, enabled: false });
+    expect(sent).toContainEqual({ type: 'agentCommand', vid: 'DRV-1', directive: { autopilot: false } });
+
+    // set_chassis
+    const chassisRes = await findTool(tools, 'set_chassis').execute({ chassis: 'speedster' });
+    expect(chassisRes.isError).toBeUndefined();
+    expect(sent).toContainEqual({ type: 'setChassis', chassis: 'speedster' });
+
+    // honk: succeeds, then rejects inside 2s cooldown, then succeeds after cooldown
+    const honk1 = await findTool(tools, 'honk').execute({});
+    expect(honk1.isError).toBeUndefined();
+    const honkCooldown = await findTool(tools, 'honk').execute({});
+    expect(honkCooldown.isError).toBe(true);
+    expect(String(parseJson(honkCooldown).error)).toMatch(/cooldown/i);
+    fakeNow += 2_500;
+    const honk2 = await findTool(tools, 'honk').execute({});
+    expect(honk2.isError).toBeUndefined();
+    expect(sent.filter((m) => m.type === 'honk')).toHaveLength(2);
+
+    // vote_coop_perk: refuses when no intermission is active, succeeds for offered option
+    const voteBeforeWave = await findTool(tools, 'vote_coop_perk').execute({ mutator: 'turbo_chargers' });
+    expect(voteBeforeWave.isError).toBe(true);
+
+    store.coopWave = {
+      active: true,
+      wave: 2,
+      quota: 20,
+      delivered: 20,
+      waveStartedAt: 10,
+      waveEndsAt: 100,
+      intermissionEndsAt: 108,
+      activeMutators: [],
+      voteOptions: ['turbo_chargers', 'express_docks', 'blackout_2x'],
+      voteCounts: { turbo_chargers: 0, express_docks: 0, blackout_2x: 0 },
+      failedAt: null,
+      participants: 2,
+    };
+    const voteNotOffered = await findTool(tools, 'vote_coop_perk').execute({ mutator: 'double_p0' });
+    expect(voteNotOffered.isError).toBe(true);
+    const voteValid = await findTool(tools, 'vote_coop_perk').execute({ mutator: 'turbo_chargers' });
+    expect(voteValid.isError).toBeUndefined();
+    expect(sent).toContainEqual({ type: 'voteCoopPerk', mutator: 'turbo_chargers' });
+
+    // start_commander_run + command_squad_truck + active-commander mode guards
+    const cmdStart = await findTool(tools, 'start_commander_run').execute({ trucks: SAMPLE_TRUCKS });
+    expect(cmdStart.isError).toBeUndefined();
+    expect(sent).toContainEqual({ type: 'startCommanderRun', trucks: SAMPLE_TRUCKS });
+
+    const cmdBeforeSquad = await findTool(tools, 'command_squad_truck').execute({
+      vid: 'CMD-1',
+      directive: { strategy: 'Sprinter' },
+    });
+    expect(cmdBeforeSquad.isError).toBe(true);
+
+    store.commanderSquad = {
+      active: true,
+      commanderPublicId: 'p1_aaaaaaaaaaaaaaaaaaaaaa',
+      commanderName: 'Ace-Fork-1',
+      runStartedAt: 50,
+      runEndsAt: 350,
+      squadVids: ['CMD-1', 'CMD-2', 'CMD-3'],
+      deliveries: 0,
+      onTime: 0,
+      incidents: 0,
+      score: 0,
+      ordersPerHr: 0,
+      onTimePct: 100,
+      finished: false,
+    };
+    const cmdWrongTruck = await findTool(tools, 'command_squad_truck').execute({
+      vid: 'AI-99',
+      directive: { strategy: 'Sprinter' },
+    });
+    expect(cmdWrongTruck.isError).toBe(true);
+
+    const cmdValid = await findTool(tools, 'command_squad_truck').execute({
+      vid: 'CMD-2',
+      directive: { strategy: 'Batcher', focusZones: ['A'] },
+    });
+    expect(cmdValid.isError).toBeUndefined();
+    expect(sent).toContainEqual({
+      type: 'commanderOrder',
+      vid: 'CMD-2',
+      directive: { strategy: 'Batcher', focusZones: ['A'] },
+    });
+
+    // While Shift Commander is active, starting another run or Co-Op wave refuses honestly
+    const dupCmd = await findTool(tools, 'start_commander_run').execute({ trucks: SAMPLE_TRUCKS });
+    expect(dupCmd.isError).toBe(true);
+    const coopBlocked = await findTool(tools, 'start_coop_wave').execute({});
+    expect(coopBlocked.isError).toBe(true);
+  });
+
+  it('refuses driving-only tools when connected as a spectator without a forklift', async () => {
+    const { sent, tools } = createLiveBridgeHarness({ connected: true, driving: false });
+
+    for (const [name, args] of [
+      ['choose_order', { orderId: 42 }],
+      ['toggle_copilot', { enabled: true }],
+      ['honk', {}],
+    ] as const) {
+      const res = await findTool(tools, name).execute(args);
+      expect(res.isError, `${name} must refuse for spectators`).toBe(true);
+      expect(parseJson(res).ok).toBe(false);
+    }
+    expect(sent).toHaveLength(0);
   });
 });

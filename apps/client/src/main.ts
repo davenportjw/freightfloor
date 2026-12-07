@@ -6,10 +6,18 @@
  * (alert line / floor feed / connection pill); nothing is simulated locally.
  */
 import {
+  COOP_MUTATOR_IDS,
+  FORKLIFT_CLASSES,
   getCanonicalBaseSiteId,
   isTimedRun,
+  RUN_MODES,
+  type AgentDirective,
   type ClientMessage,
+  type CommanderTruckSpec,
+  type CoopMutatorId,
+  type ForkliftClass,
   type HeatPhase,
+  type RunMode,
   type ServerMessage,
   type SiteId,
 } from '@warehouse/protocol';
@@ -60,7 +68,7 @@ import { filterCoopWaveForPlayer, mountCoopHud } from './ui/coopHud.js';
 import { mountHeatLobbyModal, mountHeatTicker, parseRoomCodeInput } from './ui/heatLobby.js';
 import { offerKey } from './ui/cards.js';
 import { mountChat } from './ui/chat.js';
-import type { UiCtx, UiModule } from './ui/context.js';
+import type { Actions, UiCtx, UiModule } from './ui/context.js';
 import { mountContractPick, pickKeep, pickToggle } from './ui/contractPick.js';
 import { mountContracts } from './ui/contracts.js';
 import { mountDash } from './ui/dash.js';
@@ -105,7 +113,16 @@ import {
   runStartEvent,
 } from './analytics.js';
 import { recordLocalVisit } from './visits.js';
-import { registerWebMcpTools } from './webmcp.js';
+import {
+  getWebMcpActionBridge,
+  registerWebMcpTools,
+  setWebMcpActionBridge,
+  type WebMcpActionBridge,
+  type WebMcpActionResult,
+  type WebMcpFareOptionSummary,
+  type WebMcpSessionState,
+  type WebMcpVehicleSummary,
+} from './webmcp.js';
 
 // Re-exported for the existing test suite (test/client.test.ts).
 export { applyQuantisedDelta, formatRunDisplayName, nextRunDisplayName, parseRunDisplayName } from './state.js';
@@ -227,7 +244,306 @@ function loadClientId(): string {
   return id;
 }
 
-function boot(): void {
+export interface LiveWebMcpBridgeDeps {
+  store: ClientStore;
+  actions: Actions;
+  /** Optional connection-readiness probe (defaults to `store.conn.status === 'open' && store.welcomed`). */
+  isConnected?: () => boolean;
+  /** Optional monotonic clock in ms for horn cooldown tracking (defaults to `() => performance.now()`). */
+  now?: () => number;
+}
+
+const WEBMCP_HONK_COOLDOWN_MS = 2_000;
+const WEBMCP_NOT_CONNECTED_ERROR =
+  'Not connected to a Freight Floor warehouse shard; wait for the live session to connect.';
+
+/**
+ * Builds the live `WebMcpActionBridge` connecting WebMCP tools directly to the
+ * active `ClientStore` and `Actions` created in `boot()`. Strictly rejects
+ * disconnected or invalid actions with `{ ok: false, error }` and never fakes success.
+ */
+export function createLiveWebMcpBridge(deps: LiveWebMcpBridgeDeps): WebMcpActionBridge {
+  const { store, actions } = deps;
+  const checkConnected = deps.isConnected ?? (() => store.conn.status === 'open' && store.welcomed);
+  const now = deps.now ?? (() => performance.now());
+  let lastHonkAt = -Infinity;
+
+  const requireConnected = (): WebMcpActionResult | null =>
+    checkConnected() ? null : { ok: false, error: WEBMCP_NOT_CONNECTED_ERROR };
+
+  const hasActiveCommander = (): boolean =>
+    Boolean(store.commanderSquad?.active && !store.commanderSquad.finished);
+
+  return {
+    getSessionState(): WebMcpSessionState {
+      if (!checkConnected()) {
+        return {
+          connected: false,
+          siteId: store.siteId ?? null,
+          callsign: store.you?.name ?? null,
+          role: store.you?.role ?? null,
+          hudMode: store.hudMode(),
+          runMode: store.ui.runMode,
+          chassis: store.chassis(),
+          driving: false,
+          vehicle: null,
+          fareOffer: [],
+          activeCrisis: null,
+          coopWave: null,
+          heatRoom: null,
+          commanderSquad: null,
+        };
+      }
+
+      const me = store.myVehicle();
+      const driving = store.isDriving();
+      const offer = store.myFareOffer();
+      const activeCrisis =
+        store.world.activeCrisis &&
+        Number.isFinite(store.world.activeCrisis.endsAt) &&
+        store.world.activeCrisis.endsAt > store.world.t
+          ? store.world.activeCrisis
+          : null;
+
+      const vehicle: WebMcpVehicleSummary | null = me
+        ? {
+            id: me.id,
+            chassis: me.chassis ?? store.chassis(),
+            x: Math.round(me.px * 100) / 100,
+            y: Math.round(me.py * 100) / 100,
+            battery: Math.round(me.battery * 10) / 10,
+            cargoCount: me.cargo.length,
+            score: Math.round(me.sPts),
+            runScore: me.runPts,
+            combo: me.combo ?? 1,
+            streak: me.streak ?? 0,
+            autopilot: Boolean(me.autopilot),
+            runMode: me.runMode,
+            runTimeLeftSec:
+              me.runEndsAt != null
+                ? Math.max(0, Math.round((me.runEndsAt - store.world.t) * 10) / 10)
+                : null,
+          }
+        : null;
+
+      const fareOffer: WebMcpFareOptionSummary[] = (offer?.options ?? []).map((opt) => ({
+        orderId: opt.orderId,
+        value: opt.value,
+        bay: opt.bay,
+        ...(opt.parEmpty != null || opt.parLoaded != null
+          ? { par: Math.round(((opt.parEmpty ?? 0) + (opt.parLoaded ?? 0)) * 10) / 10 }
+          : {}),
+        priority: opt.p0 ? 0 : 1,
+        farClass: opt.farClass,
+      }));
+
+      return {
+        connected: true,
+        siteId: store.siteId ?? store.world.siteId ?? null,
+        callsign: store.you?.name ?? null,
+        role: store.you?.role ?? null,
+        hudMode: store.hudMode(),
+        runMode: me?.runMode ?? store.ui.runMode,
+        chassis: me?.chassis ?? store.chassis(),
+        driving,
+        vehicle,
+        fareOffer,
+        activeCrisis,
+        coopWave: store.coopWave ?? store.world.coopWave ?? null,
+        heatRoom: store.heatRoom ?? null,
+        commanderSquad: store.commanderSquad ?? null,
+      };
+    },
+
+    switchGameMode(mode: RunMode): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!RUN_MODES.includes(mode)) {
+        return { ok: false, error: `Unsupported game mode "${String(mode)}".` };
+      }
+      if (hasActiveCommander() && mode !== 'commander') {
+        return {
+          ok: false,
+          error: 'Finish the active Shift Commander run before switching game modes.',
+        };
+      }
+      if (mode === 'freerange') {
+        actions.setRunMode('freerange');
+        if (store.ui.helpOpen) {
+          actions.startDriving?.();
+        } else if (store.myVehicle()?.runFinished || store.evictedReason !== null) {
+          actions.retryNewRun('freerange');
+        } else if (!store.isDriving() && store.welcomed && store.you) {
+          actions.driveFromFloor();
+        }
+        return { ok: true, mode };
+      }
+      if (actions.selectGameMode) {
+        actions.selectGameMode(mode);
+        return { ok: true, mode };
+      }
+      if (mode === 'blitz' || mode === 'daily') {
+        actions.setRunMode(mode);
+        return { ok: true, mode };
+      }
+      return { ok: false, error: `Game mode "${mode}" is unavailable in this session.` };
+    },
+
+    chooseOrder(orderId: number): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!Number.isInteger(orderId) || orderId < 0) {
+        return { ok: false, error: 'orderId must be a non-negative integer.' };
+      }
+      if (!store.isDriving()) {
+        return { ok: false, error: 'You must be driving a forklift to choose an order.' };
+      }
+      const offer = store.myFareOffer();
+      if (!offer || offer.options.length === 0) {
+        return { ok: false, error: 'No order-choice fare offer is currently open.' };
+      }
+      if (!offer.options.some((opt) => opt.orderId === orderId)) {
+        const available = offer.options.map((opt) => opt.orderId).join(', ');
+        return {
+          ok: false,
+          error: `Order #${orderId} is not in the current fare offer (available: ${available}).`,
+        };
+      }
+      actions.chooseOrder(orderId);
+      return { ok: true, orderId };
+    },
+
+    toggleCopilot(enabled?: boolean): WebMcpActionResult<{ enabled?: boolean }> {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (enabled !== undefined && typeof enabled !== 'boolean') {
+        return { ok: false, error: 'enabled must be a boolean when provided.' };
+      }
+      const me = store.isDriving() ? store.myVehicle() : null;
+      if (!me) {
+        return { ok: false, error: 'You must be driving a forklift to toggle Co-Pilot.' };
+      }
+      const next = typeof enabled === 'boolean' ? enabled : !store.isMyVehicleAutopilot();
+      actions.setAutopilot(next, me.id);
+      return { ok: true, enabled: next };
+    },
+
+    setChassis(chassis: ForkliftClass): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!FORKLIFT_CLASSES.includes(chassis)) {
+        return { ok: false, error: `Invalid forklift chassis "${String(chassis)}".` };
+      }
+      if (!actions.setChassis) {
+        return { ok: false, error: 'Chassis selection is unavailable in this session.' };
+      }
+      actions.setChassis(chassis);
+      return { ok: true, chassis };
+    },
+
+    startCoopWave(): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (hasActiveCommander()) {
+        return {
+          ok: false,
+          error: 'Cannot start Co-Op Waves while commanding an active Shift Commander squad.',
+        };
+      }
+      if (!actions.startCoopWave) {
+        return { ok: false, error: 'Co-Op Waves action is unavailable in this session.' };
+      }
+      actions.startCoopWave();
+      const wave = store.coopWave ?? store.world.coopWave;
+      return { ok: true, wave: wave?.active ? wave.wave : 1 };
+    },
+
+    voteCoopPerk(mutator: CoopMutatorId): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!COOP_MUTATOR_IDS.includes(mutator)) {
+        return { ok: false, error: `Invalid Co-Op perk mutator "${String(mutator)}".` };
+      }
+      const wave = store.coopWave ?? store.world.coopWave;
+      if (!wave || !wave.active) {
+        return { ok: false, error: 'No active Co-Op wave on this shard.' };
+      }
+      if (wave.intermissionEndsAt === null) {
+        return { ok: false, error: 'Co-Op perk voting is only open during wave intermission.' };
+      }
+      if (!wave.voteOptions.includes(mutator)) {
+        return {
+          ok: false,
+          error: `Perk "${mutator}" is not in the current vote options (${wave.voteOptions.join(', ')}).`,
+        };
+      }
+      if (!actions.voteCoopPerk) {
+        return { ok: false, error: 'Co-Op perk voting action is unavailable in this session.' };
+      }
+      actions.voteCoopPerk(mutator);
+      return { ok: true, mutator };
+    },
+
+    startCommanderRun(trucks: CommanderTruckSpec[]): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!Array.isArray(trucks) || trucks.length !== 3) {
+        return { ok: false, error: 'Shift Commander requires exactly 3 truck specs.' };
+      }
+      if (hasActiveCommander()) {
+        return { ok: false, error: 'A Shift Commander run is already in progress.' };
+      }
+      if (!actions.startCommanderRun) {
+        return { ok: false, error: 'Shift Commander action is unavailable in this session.' };
+      }
+      actions.startCommanderRun(trucks);
+      return { ok: true, squadSize: trucks.length };
+    },
+
+    commandSquadTruck(vid: string, directive: AgentDirective): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      const squad = store.commanderSquad;
+      if (!squad || !squad.active || squad.finished) {
+        return { ok: false, error: 'No active Shift Commander squad to command.' };
+      }
+      if (!squad.squadVids.includes(vid)) {
+        return {
+          ok: false,
+          error: `Vehicle "${vid}" is not in your active Shift Commander squad (${squad.squadVids.join(', ')}).`,
+        };
+      }
+      if (!directive || typeof directive !== 'object' || Object.keys(directive).length === 0) {
+        return { ok: false, error: 'Directive must include at least one field.' };
+      }
+      if (!actions.commanderOrder) {
+        return { ok: false, error: 'Squad command action is unavailable in this session.' };
+      }
+      actions.commanderOrder(vid, directive);
+      return { ok: true, vid, directive };
+    },
+
+    honk(): WebMcpActionResult {
+      const disconnected = requireConnected();
+      if (disconnected) return disconnected;
+      if (!store.isDriving()) {
+        return { ok: false, error: 'You must be driving a forklift to honk.' };
+      }
+      if (!actions.honk) {
+        return { ok: false, error: 'Horn action is unavailable in this session.' };
+      }
+      const t = now();
+      if (t - lastHonkAt < WEBMCP_HONK_COOLDOWN_MS) {
+        return { ok: false, error: 'Horn is on cooldown; wait 2 seconds between honks.' };
+      }
+      actions.honk();
+      lastHonkAt = t;
+      return { ok: true };
+    },
+  };
+}
+
+function boot(webMcpController: AbortController | null = null): void {
   const store = new ClientStore();
   let clientId = loadClientId();
   let pendingRoomCode: string | null = parseBootRoomCode();
@@ -716,6 +1032,20 @@ function boot(): void {
     setRejoinFinishedVid: (vid) => {
       rejoinFinishedVid = vid;
     },
+  });
+
+  // Wire live browser session into WebMCP interactive tools and detach cleanly on page unload.
+  const webMcpBridge = createLiveWebMcpBridge({ store, actions });
+  setWebMcpActionBridge(webMcpBridge);
+  const detachWebMcp = (): void => {
+    if (getWebMcpActionBridge() === webMcpBridge) {
+      setWebMcpActionBridge(null);
+    }
+    webMcpController?.abort();
+  };
+  window.addEventListener('beforeunload', detachWebMcp);
+  window.addEventListener('pagehide', (ev) => {
+    if (!ev.persisted) detachWebMcp();
   });
 
   // ---- HUD ----------------------------------------------------------------
@@ -1839,6 +2169,6 @@ function boot(): void {
 }
 
 if (typeof document !== 'undefined' && typeof window !== 'undefined' && document.getElementById('world')) {
-  registerWebMcpTools();
-  boot();
+  const webMcpController = registerWebMcpTools();
+  boot(webMcpController);
 }

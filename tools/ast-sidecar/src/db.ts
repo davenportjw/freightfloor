@@ -214,10 +214,16 @@ export class AstGraphDatabase {
 
   public applyBatch(batch: CompilerGraphBatch, clearExistingForFiles = true): void {
     const nowIso = new Date().toISOString();
+    // FTS5 `id` is UNINDEXED, so per-node DELETE scans the full FTS table (O(N^2) on full sync).
+    // Rebuild FTS5 once from `nodes` for bulk batches; use a single batched DELETE for incremental updates.
+    const bulkRebuildFts = batch.nodes.length > 500 || batch.files.length > 25;
+    const clearedFiles = new Set<string>();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       if (clearExistingForFiles && batch.files.length > 0) {
-        const delFts = this.db.prepare('DELETE FROM nodes_fts WHERE file_path = ?');
+        const delFts = bulkRebuildFts
+          ? null
+          : this.db.prepare('DELETE FROM nodes_fts WHERE file_path = ?');
         const delLabels = this.db.prepare(
           'DELETE FROM node_labels WHERE node_id IN (SELECT id FROM nodes WHERE file_path = ?)',
         );
@@ -227,7 +233,8 @@ export class AstGraphDatabase {
         const delFile = this.db.prepare('DELETE FROM files WHERE file_path = ?');
 
         for (const f of batch.files) {
-          delFts.run(f.filePath);
+          clearedFiles.add(f.filePath);
+          if (delFts) delFts.run(f.filePath);
           delLabels.run(f.filePath);
           delNodes.run(f.filePath);
           delEdges.run(f.filePath);
@@ -265,11 +272,22 @@ export class AstGraphDatabase {
       const insLabel = this.db.prepare(`
         INSERT OR IGNORE INTO node_labels (node_id, label) VALUES (?, ?)
       `);
-      const delFtsById = this.db.prepare('DELETE FROM nodes_fts WHERE id = ?');
-      const insFts = this.db.prepare(`
-        INSERT INTO nodes_fts (id, name, qualified_name, signature, docstring, package_name, file_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
+      const insFts = bulkRebuildFts
+        ? null
+        : this.db.prepare(`
+            INSERT INTO nodes_fts (id, name, qualified_name, signature, docstring, package_name, file_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `);
+
+      if (!bulkRebuildFts && batch.nodes.length > 0) {
+        const extraIds = batch.nodes
+          .filter((n) => !clearedFiles.has(n.filePath))
+          .map((n) => n.id);
+        if (extraIds.length > 0) {
+          const placeholders = extraIds.map(() => '?').join(',');
+          this.db.prepare(`DELETE FROM nodes_fts WHERE id IN (${placeholders})`).run(...extraIds);
+        }
+      }
 
       for (const n of batch.nodes) {
         insNode.run(
@@ -294,16 +312,25 @@ export class AstGraphDatabase {
         for (const label of n.labels) {
           insLabel.run(n.id, label);
         }
-        delFtsById.run(n.id);
-        insFts.run(
-          n.id,
-          n.name,
-          n.qualifiedName,
-          n.signature,
-          n.docstring,
-          n.packageName,
-          n.filePath,
-        );
+        if (insFts) {
+          insFts.run(
+            n.id,
+            n.name,
+            n.qualifiedName,
+            n.signature,
+            n.docstring,
+            n.packageName,
+            n.filePath,
+          );
+        }
+      }
+
+      if (bulkRebuildFts) {
+        this.db.exec(`
+          DELETE FROM nodes_fts;
+          INSERT INTO nodes_fts (id, name, qualified_name, signature, docstring, package_name, file_path)
+          SELECT id, name, qualified_name, signature, docstring, package_name, file_path FROM nodes;
+        `);
       }
 
       const insEdge = this.db.prepare(`

@@ -35,8 +35,32 @@ export interface ChangelogRelease {
 export const CHANGELOG: readonly ChangelogRelease[] = [
   {
     date: '2026-12-07',
-    title: 'New Game Modes, Daily Ghosts, Forklift Classes & Wardrobe',
+    title: 'Arcade Title Screen, Uncluttered Drive HUD, Playable MCP & New Game Modes',
     items: [
+      {
+        kind: 'new',
+        title: 'Game-first Title Screen & Ride Picker',
+        body: 'Jump straight onto the live warehouse floor from a frosted arcade title stage with an icon-led 6-mode grid, quick Pick Your Ride class cards (All-Rounder, Tight Drift, Turbo Sniper), Iso / Chase / Cab camera selector, 1-click Sound toggle, and a collapsible Controls & Rules drawer.',
+        commits: ['c1b3f09'],
+      },
+      {
+        kind: 'improved',
+        title: 'Uncluttered Arcade Drive HUD & Directional Iso Steering',
+        body: 'Arcade HUD is now the default driving layout with a popping combo badge, inline crisis and Co-Op wave pills, a collapsible bottom-left Q · Next Order chip, and a bottom-right Daily Ghost pill (press V to cycle Arcade → Minimal → Dispatch). Directional Arcade Iso Steering moves your forklift toward your pressed WASD / Arrow direction in Fixed-Floor Iso while keeping classic car steering in Chase and Cab cameras.',
+        commits: ['c1b3f09'],
+      },
+      {
+        kind: 'improved',
+        title: 'Chase-Cam Forklift Detail',
+        body: 'Forklifts now show extra rear detail in Chase Cam: recessed cooling louvers, metallic rear callsign plates, glowing dual tail and brake lights when braking, plus dual chrome exhausts and a diffuser on the Speedster.',
+        commits: ['c1b3f09'],
+      },
+      {
+        kind: 'new',
+        title: 'Playable @warehouse/mcp-server & Interactive WebMCP',
+        body: 'Connect external MCP clients straight into live Driver, Co-Op, Blitz Heat, Shift Commander, and Floor Trials sessions via the zero-dependency @warehouse/mcp-server (npx freightfloor-mcp), or let in-browser agents inspect state and drive live via 13 interactive WebMCP tools.',
+        commits: ['c2c8da9', '9d59741'],
+      },
       {
         kind: 'new',
         title: 'Co-Op Shift Quota Waves',
