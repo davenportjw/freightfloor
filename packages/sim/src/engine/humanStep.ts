@@ -32,6 +32,7 @@ import {
 import { chassisSpecOf } from './chassis.js';
 import { bayWindowState, siteRulesOf } from './siteRules.js';
 import { crisisChargerMul, crisisXdockBonus } from './crises.js';
+import { activeCoopModifiers } from './coopWaves.js';
 import { DAILY_EFFECTS, dailyModOf } from './daily.js';
 import { drain, nextLeg } from './navigation.js';
 import {
@@ -598,7 +599,11 @@ function stepHumanSingle(
   }
   if (v.humanCharging) {
     if (onCharger && v.speedNow === 0) {
-      const chargeRate = (15 + (mods.chargeBonus ?? 0)) * chassis.chargeMul * crisisChargerMul(w);
+      const chargeRate =
+        (15 + (mods.chargeBonus ?? 0)) *
+        chassis.chargeMul *
+        crisisChargerMul(w) *
+        activeCoopModifiers(w).chargerMul;
       v.battery = Math.min(100, v.battery + chargeRate * dt);
       v.runCharged = true;
       if (v.battery >= 100) v.humanCharging = false;
@@ -1259,7 +1264,7 @@ export function humanInteract(
       v.forkTarget = 0.3;
     }
     consumePrecisionStop(w, v, [{ x: o.slot.ax, y: o.slot.ay }]);
-    const xBonus = crisisXdockBonus(w);
+    const xBonus = crisisXdockBonus(w) + activeCoopModifiers(w).xdockBonus;
     hint(
       `${liftCallout}${
         o.putaway
@@ -1329,7 +1334,7 @@ export function guide(w: World, v: Vehicle | null | undefined) {
       const left = open ? Math.max(0, Math.ceil((o.xdockDue ?? w.t) - w.t)) : 0;
       const atRack = !!nh && nh.kind === 'stow' && nh.orders.includes(o);
       const atXdock = !!nh && nh.kind === 'drop' && !!xbay && nh.bay.id === xbay.id;
-      const xBonus = crisisXdockBonus(w);
+      const xBonus = crisisXdockBonus(w) + activeCoopModifiers(w).xdockBonus;
       const xText = xbay ? ` Or cross-dock to bay ${xbay.id} for +${xBonus} (${left}s left).` : '';
       return {
         kind: 'drop' as const,

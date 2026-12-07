@@ -144,9 +144,10 @@ export async function selectSiteForJoin(
   onWakeSite?: (siteId: SiteId) => Promise<void>,
   mode?: RunMode,
   maxWarehouses?: number,
+  pinnedSiteId?: SiteId,
 ): Promise<PlacementResult | null> {
   if (sites.length === 0) {
-    const defaultSite: SiteId = preferredSite ?? 'den-1';
+    const defaultSite: SiteId = pinnedSiteId ?? preferredSite ?? 'den-1';
     return {
       siteId: defaultSite,
       wsUrl: defaultWsUrlForSite(defaultSite),
@@ -159,6 +160,45 @@ export async function selectSiteForJoin(
   const byId = new Map<SiteId, StoredSiteDoc>();
   for (const s of sites) {
     byId.set(s.id, s);
+  }
+
+  // Room-affinity pinning (`?room=XXXX`): always route friends to the exact shard hosting the Heat room.
+  if (pinnedSiteId) {
+    const pinned = byId.get(pinnedSiteId);
+    if (!pinned) {
+      return {
+        siteId: pinnedSiteId,
+        wsUrl: defaultWsUrlForSite(pinnedSiteId),
+        role: 'driver',
+        wokeBreakSite: false,
+      };
+    }
+    if (isFreshLiveSite(pinned, nowMs)) {
+      return {
+        siteId: pinned.id,
+        wsUrl: defaultWsUrlForSite(pinned.id, pinned),
+        role: pinned.drivers < MAX_DRIVERS_PER_SITE ? 'driver' : 'spectator',
+        wokeBreakSite: false,
+      };
+    }
+    if (isWakingCandidateBreakSite(pinned, nowMs)) {
+      if (onWakeSite) {
+        await onWakeSite(pinned.id);
+      }
+      return {
+        siteId: pinned.id,
+        wsUrl: defaultWsUrlForSite(pinned.id, pinned),
+        role: pinned.drivers < MAX_DRIVERS_PER_SITE ? 'driver' : 'spectator',
+        wokeBreakSite: true,
+      };
+    }
+    // Pinned shard is offline: still honor affinity if explicitly requested rather than splitting the room.
+    return {
+      siteId: pinned.id,
+      wsUrl: defaultWsUrlForSite(pinned.id, pinned),
+      role: 'spectator',
+      wokeBreakSite: false,
+    };
   }
 
   const isFreeRange = mode === 'freerange';

@@ -86,7 +86,7 @@ export function registerHttpRoutes(
         ok: true,
         siteId: annex.siteId,
         snapshot: publicizeSnapshot(
-          snapshotForRecipient(annex.world, null),
+          snapshotForRecipient(annex.world, null, { toPublicId }),
           toPublicId,
           (key) => !annex.world.vehicles.some((v) => v.id === key),
         ),
@@ -101,7 +101,11 @@ export function registerHttpRoutes(
     return {
       ok: true,
       siteId,
-      snapshot: publicizeSnapshot(snapshotForRecipient(world, null), toPublicId, mayBeClientId),
+      snapshot: publicizeSnapshot(
+        snapshotForRecipient(world, null, { toPublicId }),
+        toPublicId,
+        mayBeClientId,
+      ),
       presence: delta.buildPresenceMessage().players,
       brainHealth: brainScheduler.getBrainHealthMessage(
         nowMs,
@@ -139,7 +143,7 @@ export function registerHttpRoutes(
         drivers: annexDrivers,
         spectators: Math.max(0, annexTotal - annexDrivers),
         snapshot: publicizeSnapshot(
-          snapshotForRecipient(annex.world, null),
+          snapshotForRecipient(annex.world, null, { toPublicId }),
           toPublicId,
           (key) => !annex.world.vehicles.some((v) => v.id === key),
         ),
@@ -158,7 +162,11 @@ export function registerHttpRoutes(
       phase: world.phase,
       drivers,
       spectators: Math.max(0, totalAuth - drivers),
-      snapshot: publicizeSnapshot(snapshotForRecipient(world, null), toPublicId, mayBeClientId),
+      snapshot: publicizeSnapshot(
+        snapshotForRecipient(world, null, { toPublicId }),
+        toPublicId,
+        mayBeClientId,
+      ),
       brainHealth: brainScheduler.getBrainHealthMessage(
         nowMs,
         nlPipeline.getArmorBlocks1h(nowMs),

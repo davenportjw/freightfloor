@@ -23,6 +23,9 @@ import { stepAI, stepTask } from './aiStep.js';
 import { fareChoiceTick } from './fareChoice.js';
 import { stepClientTimedTick, stepHumanTick } from './humanStep.js';
 import { dispatchersCallTick, settleDispatchersCall } from './dispatchersCall.js';
+import { activeCoopModifiers, stepCoopWaves } from './coopWaves.js';
+import { stepHeatRooms } from './heats.js';
+import { stepCommanderRuns } from './commander.js';
 import { onDayEnd, onShiftEnd, setPhase } from './lifecycle.js';
 
 // ---------- Fixed Tick ----------
@@ -56,7 +59,9 @@ export function tick(w: World, dt = TICK_MIN): void {
     if (rng(w) < (rate / 60) * dt) postOrder(w);
     if (w.t >= (w.nextInboundAt ?? 0)) {
       postInbound(w);
-      w.nextInboundAt = w.t + inboundInterval(w) * crisisInboundIntervalMul(w);
+      const coopMods = activeCoopModifiers(w);
+      const conveyorInboundMul = coopMods.conveyorBayBonus > 0 ? 1 / (1 + coopMods.conveyorBayBonus) : 1;
+      w.nextInboundAt = w.t + inboundInterval(w) * crisisInboundIntervalMul(w) * conveyorInboundMul;
     }
   }
 
@@ -81,11 +86,12 @@ export function tick(w: World, dt = TICK_MIN): void {
           if (w.t - v.lastTacticsReqAt >= 60 && v.strategy === 'Strategist') {
             emitTacticsRequest(w, v);
           }
-          // For Co-Pilot human vehicles, if still idle after 1.0 sim min (e.g. headless mode or before brain reply),
-          // dispatch the highest-scored order using scoreOrder so Co-Pilot drives autonomously without stalling.
+          // For Co-Pilot human vehicles and Shift Commander squad trucks, if still idle after 1.0 sim min
+          // (e.g. headless mode or before brain reply), dispatch the highest-scored order using scoreOrder
+          // so they drive autonomously honoring their directives without stalling.
+          const autoDispatch = (v.human && v.autopilot) || v.isCommanderSquad === true;
           if (
-            v.human &&
-            v.autopilot &&
+            autoDispatch &&
             !v.runFinished &&
             v.state === 'idle' &&
             !v.cargo.length &&
@@ -137,7 +143,7 @@ export function tick(w: World, dt = TICK_MIN): void {
               }
             }
           }
-          if (v.human && v.autopilot && !v.runFinished && v.hold != null) {
+          if (autoDispatch && !v.runFinished && v.hold != null) {
             const hazReq = w.pendingDecisions.find(
               (r) => r.agentId === v.id && r.kind === 'hazard',
             );
@@ -226,7 +232,8 @@ export function tick(w: World, dt = TICK_MIN): void {
       w.t >= v.runEndsAt
     ) {
       // Act 3 Buzzer Beater: one-time 4.0 game-min grace window when carrying cargo within 3.0 tiles of target bay.
-      if (v.buzzerGraceUntil === undefined && canTriggerBuzzerBeater(w, v)) {
+      // Synced Blitz Heats finish together on the shared clock (`room.endsAt`), so they skip individual overtime.
+      if (v.runMode !== 'heat' && v.buzzerGraceUntil === undefined && canTriggerBuzzerBeater(w, v)) {
         v.buzzerGraceUntil = Math.round((w.t + BUZZER_BEATER_GRACE_MIN) * 10) / 10;
         emit(
           w,
@@ -269,7 +276,7 @@ export function tick(w: World, dt = TICK_MIN): void {
       emit(
         w,
         'shift',
-        `${v.driver || v.id} completed ${v.runMode === 'daily' ? 'the Daily Shift' : '3-Minute Blitz'} with ${Math.round(v.runPts ?? 0)} pts (${v.runDeliveries ?? 0} pallets, best streak ×${v.bestStreak ?? 0}).`,
+        `${v.driver || v.id} completed ${v.runMode === 'daily' ? 'the Daily Shift' : v.runMode === 'heat' ? 'a Blitz Heat' : '3-Minute Blitz'} with ${Math.round(v.runPts ?? 0)} pts (${v.runDeliveries ?? 0} pallets, best streak ×${v.bestStreak ?? 0}).`,
         { vid: v.id },
       );
     }
@@ -278,6 +285,9 @@ export function tick(w: World, dt = TICK_MIN): void {
   w.markers = w.markers.filter((m) => m.until > w.t);
 
   if (w.phase === 'running') {
+    stepCoopWaves(w);
+    stepHeatRooms(w);
+    stepCommanderRuns(w);
     fareChoiceTick(w);
     dispatchersCallTick(w);
     if (Math.round(w.t * 10) % 10 === 0) cardsTick(w);

@@ -81,6 +81,8 @@ import {
 } from './fare.js';
 import { emitHazardRequestIfNeeded } from './brainSeams.js';
 import { intrude } from './incidents.js';
+import { activeCoopModifiers, onCoopDelivery } from './coopWaves.js';
+import { onCommanderDelivery } from './commander.js';
 
 // ---------- AI movement ----------
 function backOff(
@@ -352,18 +354,24 @@ function scoreTrip(
     const siteMul = bayForBonus ? siteDeliveryBonusMul(w, bayForBonus) : 1.0;
     const airlockMul = bayForBonus ? (bayWindowState(w, bayForBonus)?.multiplier ?? 1.0) : 1.0;
     const crisisMul = bayForBonus ? crisisBayMultiplier(w, bayForBonus, o.p0) : 1.0;
+    const coopMods = activeCoopModifiers(w);
+    const coopP0Mul = o.p0 ? coopMods.p0Mul : 1.0;
+    const coopBayMul = bayForBonus ? 1 + coopMods.conveyorBayBonus : 1.0;
     const glassCannonMul = rating === 'speedy' && hasActiveGlassCannon(w, v) ? 2.0 : 1.0;
-    // Scoring: (value + bonuses) × rating × combo × payoutMul × daily × wave1 multipliers.
-    // Single standard calm den-1 pallets have all wave1 multipliers = 1.0 (zero regression).
+    // Scoring: (value + bonuses) × rating × combo × payoutMul × daily × wave1/wave2 multipliers.
+    // Single standard calm den-1 pallets have all wave1/wave2 multipliers = 1.0 (zero regression).
     const base = o.value + allBonus;
     const ratingMul =
       rating === 'speedy' && dailyModOf(v) === 'express'
         ? DAILY_EFFECTS.express.speedyMul
         : RATING_MUL[rating];
     const extraMul =
-      ctx.batchMul * freshnessMul * siteMul * airlockMul * crisisMul * glassCannonMul;
+      ctx.batchMul * freshnessMul * siteMul * airlockMul * crisisMul * coopP0Mul * coopBayMul * glassCannonMul;
     const pts = base * ratingMul * combo * payoutMul * dailyScoreMul(v, o) * extraMul;
     addPts(v, pts);
+    if (v.isCommanderSquad && v.commanderId) {
+      onCommanderDelivery(w, v, onTime, pts);
+    }
     v.sShipped++;
     v.runDeliveries = (v.runDeliveries ?? 0) + 1;
     appendRunTape(v, onTime ? 'O' : 'L');
@@ -439,11 +447,17 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
   const batchMul = carpoolStackMultiplier(here.length);
   const ctx = tripCtx(w, v, here.length, bay.id, batchMul);
   const { s, recs } = ctx;
-  const xBonus = crisisXdockBonus(w);
+  const coopMods = activeCoopModifiers(w);
+  const xBonus = crisisXdockBonus(w) + coopMods.xdockBonus;
   const retBonus = crisisRetBonus(w);
-  const closerPts = inAct3Climax(w, v)
+  const baseCloserPts = inAct3Climax(w, v)
     ? Math.round(TRAILER_CLOSER_PTS * ACT3_CLOSER_BONUS_MUL * 10) / 10
     : TRAILER_CLOSER_PTS;
+  const closerPts =
+    coopMods.conveyorBayBonus > 0
+      ? Math.round(baseCloserPts * (1 + coopMods.conveyorBayBonus) * 10) / 10
+      : baseCloserPts;
+  const ptsBefore = v.sPts ?? 0;
 
   here.forEach((o) => {
     const xdock = !!o.putaway;
@@ -527,6 +541,10 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
     }
   }
   finishTrips(w, v, ctx);
+  if (w.coopWave?.active && v.human && !v.isBot) {
+    const gainedPts = Math.max(0, (v.sPts ?? 0) - ptsBefore);
+    onCoopDelivery(w, v, here.length, gainedPts);
+  }
   if (
     v.human &&
     v.runEndsAt != null &&
@@ -554,6 +572,7 @@ export function stow(w: World, v: Vehicle, orders?: Order[]): number {
   );
   if (!here.length) return 0;
   const ctx = tripCtx(w, v, here.length);
+  const ptsBefore = v.sPts ?? 0;
   here.forEach((o) => {
     scoreTrip(w, v, o, ctx, 0);
     w.totals.putaways = (w.totals.putaways ?? 0) + 1;
@@ -564,6 +583,10 @@ export function stow(w: World, v: Vehicle, orders?: Order[]): number {
     });
   });
   finishTrips(w, v, ctx);
+  if (w.coopWave?.active && v.human && !v.isBot) {
+    const gainedPts = Math.max(0, (v.sPts ?? 0) - ptsBefore);
+    onCoopDelivery(w, v, here.length, gainedPts);
+  }
   return here.length;
 }
 
@@ -675,7 +698,11 @@ export function stepTask(w: World, v: Vehicle, dt: number): void {
       }
       break;
     case 'charging':
-      v.battery = Math.min(100, v.battery + 5 * chassisSpecOf(v).chargeMul * crisisChargerMul(w) * dt);
+      v.battery = Math.min(
+        100,
+        v.battery +
+          5 * chassisSpecOf(v).chargeMul * crisisChargerMul(w) * activeCoopModifiers(w).chargerMul * dt,
+      );
       if (v.battery >= 95 && w.phase === 'running') {
         v.chargerIdx = -1;
         v.state = 'idle';

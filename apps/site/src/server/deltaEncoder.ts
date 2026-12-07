@@ -11,11 +11,14 @@ import {
   quantiseCoord,
   type ActiveCrisis,
   type BayWindow,
+  type CommanderSquadState,
+  type CoopWaveState,
   type DailyScoreDoc,
   type DeltaMessage,
   type DeltaStats,
   type FloorOrdersStatus,
   type HeatLayer,
+  type HeatRoomState,
   type OrderDelta,
   type PresenceMessage,
   type QuantisedVehicleDelta,
@@ -24,7 +27,9 @@ import {
 } from '@warehouse/protocol';
 import {
   board,
+  getCommanderRun,
   guide,
+  heatRoomForPlayer,
   interactAt,
   serialize,
   type BoardRow,
@@ -58,8 +63,18 @@ import {
 export function snapshotForRecipient(
   world: World,
   recipientClientId: string | null,
-  opts?: { leanBot?: boolean },
-): WorldSnapshotV5 {
+  opts?: { leanBot?: boolean; toPublicId?: (id: string) => string },
+): WorldSnapshotV5 & {
+  heatRoom?: HeatRoomState | null;
+  commanderSquad?: CommanderSquadState | null;
+} {
+  const pub = opts?.toPublicId;
+  const recipientPublicId = recipientClientId && pub ? pub(recipientClientId) : null;
+  const ownCoopWave = encodeCoopWave(world, recipientPublicId);
+  const ownHeatRoom = recipientPublicId ? encodeHeatRoom(heatRoomForPlayer(world, recipientPublicId)) : null;
+  const ownCommanderSquad = recipientClientId
+    ? encodeCommanderSquad(getCommanderRun(world, recipientClientId))
+    : null;
   if (opts?.leanBot) {
     const botCards: Record<string, CardHand> = {};
     if (recipientClientId !== null && world.cards[recipientClientId]) {
@@ -99,6 +114,7 @@ export function snapshotForRecipient(
       spills: world.spills.map((s) => ({ ...s })),
       vehicles: world.vehicles.map((v) => ({
         ...v,
+        commanderId: v.commanderId && pub ? pub(v.commanderId) : null,
         tile: { ...v.tile },
         moveTo: v.moveTo ? { ...v.moveTo } : null,
         path: [],
@@ -132,6 +148,9 @@ export function snapshotForRecipient(
       ...(encodeBayWindows(world.bayWindows)
         ? { bayWindows: encodeBayWindows(world.bayWindows) }
         : {}),
+      coopWave: ownCoopWave,
+      heatRoom: ownHeatRoom,
+      commanderSquad: ownCommanderSquad,
     };
   }
 
@@ -144,7 +163,10 @@ export function snapshotForRecipient(
 
   const origCards = world.cards;
   world.cards = {};
-  let snap: WorldSnapshotV5;
+  let snap: WorldSnapshotV5 & {
+    heatRoom?: HeatRoomState | null;
+    commanderSquad?: CommanderSquadState | null;
+  };
   try {
     snap = serialize(world);
   } finally {
@@ -154,6 +176,17 @@ export function snapshotForRecipient(
   snap.activeCrisis = encodeActiveCrisis(world.activeCrisis);
   const bayWindows = encodeBayWindows(world.bayWindows);
   if (bayWindows) snap.bayWindows = bayWindows;
+  // Strip raw-clientId-keyed Wave 2 maps from wire snapshots and replace with recipient-scoped projections.
+  delete snap.coopVotes;
+  delete snap.heatRooms;
+  delete snap.commanderRuns;
+  snap.coopWave = ownCoopWave;
+  snap.heatRoom = ownHeatRoom;
+  snap.commanderSquad = ownCommanderSquad;
+  snap.vehicles = snap.vehicles.map((v) =>
+    v.commanderId ? { ...v, commanderId: pub ? pub(v.commanderId) : null } : v,
+  );
+  snap.events = sanitizeWave2Events(snap.events, pub);
   return snap;
 }
 
@@ -201,6 +234,110 @@ export function encodeBayWindows(
     out[bayId] = { ...win };
   }
   return out;
+}
+
+/** Compact wire encoder for `world.coopWave` with optional per-recipient `myVote`. */
+export function encodeCoopWave(
+  world: World,
+  recipientPublicId: string | null = null,
+): CoopWaveState | null {
+  const cw = world.coopWave;
+  if (!cw) return null;
+  const myVote = recipientPublicId ? (world.coopVotes?.[recipientPublicId] ?? null) : null;
+  return {
+    active: cw.active,
+    wave: cw.wave,
+    quota: cw.quota,
+    delivered: cw.delivered,
+    waveStartedAt: round2(cw.waveStartedAt),
+    waveEndsAt: round2(cw.waveEndsAt),
+    intermissionEndsAt: cw.intermissionEndsAt === null ? null : round2(cw.intermissionEndsAt),
+    activeMutators: [...cw.activeMutators],
+    voteOptions: [...cw.voteOptions],
+    voteCounts: { ...cw.voteCounts },
+    myVote,
+    score: round2(cw.score),
+    bestWave: cw.bestWave,
+    ...(cw.failedAt !== undefined
+      ? { failedAt: cw.failedAt === null ? null : round2(cw.failedAt) }
+      : {}),
+  };
+}
+
+/** Compact wire encoder for a recipient's Blitz Heat room (`null` when not seated in a room). */
+export function encodeHeatRoom(room: HeatRoomState | null | undefined): HeatRoomState | null {
+  if (!room) return null;
+  return {
+    roomCode: room.roomCode,
+    siteId: room.siteId,
+    isPublic: room.isPublic,
+    phase: room.phase,
+    seed: room.seed,
+    startsAt: round2(room.startsAt),
+    endsAt: round2(room.endsAt),
+    players: room.players.map((p) => ({
+      publicId: p.publicId,
+      name: p.name,
+      pts: Math.round(p.pts),
+      deliveries: p.deliveries,
+      rank: p.rank,
+      ...(p.finished !== undefined ? { finished: p.finished } : {}),
+    })),
+    hostPublicId: room.hostPublicId ?? null,
+    maxPlayers: room.maxPlayers,
+  };
+}
+
+/** Compact wire encoder for a recipient's Shift Commander squad state (`null` when inactive). */
+export function encodeCommanderSquad(
+  run: CommanderSquadState | null | undefined,
+): CommanderSquadState | null {
+  if (!run) return null;
+  return {
+    active: run.active,
+    commanderPublicId: run.commanderPublicId,
+    commanderName: run.commanderName,
+    runStartedAt: round2(run.runStartedAt),
+    runEndsAt: round2(run.runEndsAt),
+    squadVids: [...run.squadVids],
+    deliveries: run.deliveries,
+    onTime: run.onTime,
+    incidents: run.incidents,
+    score: Math.max(0, Math.round(run.score)),
+    ordersPerHr: round2(run.ordersPerHr),
+    onTimePct: round2(run.onTimePct),
+    finished: run.finished,
+  };
+}
+
+/** Compact Wave 2 vehicle delta fields (omits inactive/unset values; hashes commanderId to publicId). */
+export function wave2VehicleFields(
+  v: Vehicle,
+  toPublicId: (id: string) => string,
+): Pick<QuantisedVehicleDelta, 'heatRoomCode' | 'commanderId' | 'isCommanderSquad'> {
+  return {
+    ...(v.heatRoomCode ? { heatRoomCode: v.heatRoomCode } : {}),
+    ...(v.commanderId ? { commanderId: toPublicId(v.commanderId) } : {}),
+    ...(v.isCommanderSquad ? { isCommanderSquad: true } : {}),
+  };
+}
+
+/** Ensures `commanderId` fields on Wave 2 sim events never carry raw clientIds on the wire. */
+function sanitizeWave2Events(
+  events: SimEvent[],
+  pub?: (id: string) => string,
+): SimEvent[] {
+  let changed = false;
+  const out = events.map((ev) => {
+    const rawCommander = (ev as Record<string, unknown>).commanderId;
+    if (typeof rawCommander !== 'string' || rawCommander.length === 0) return ev;
+    changed = true;
+    return {
+      ...ev,
+      commanderId: pub ? pub(rawCommander) : undefined,
+    };
+  });
+  return changed ? out : events;
 }
 
 /**
@@ -513,6 +650,10 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
   let lastPresenceScoreSig = '';
   let pendingPresenceTimer: ReturnType<typeof setTimeout> | null = null;
   let lastBroadcastCrisisActive = Boolean(world.activeCrisis);
+  const wave2Sent = new WeakMap<
+    ConnectedClient,
+    { coopJson: string; heatJson: string; cmdJson: string }
+  >();
 
   function computeDriverScoreSig(): string {
     let sig = '';
@@ -662,7 +803,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
     includeFullState: boolean = true,
     nowMs: number = Date.now(),
   ): DeltaMessage {
-    events = publicizeEvents(events, toPublicId, mayBeClientId);
+    events = sanitizeWave2Events(publicizeEvents(events, toPublicId, mayBeClientId), toPublicId);
     const pendingByAgent = new Set(
       world.pendingDecisions.map((r) => r.agentId),
     );
@@ -689,6 +830,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
             sPts: Math.round(v.sPts),
             inRange: v.human ? Boolean(interactAt(world, v).hit) : false,
             ...drivingDepthVehicleFields(v, world.t, false),
+            ...wave2VehicleFields(v, toPublicId),
           };
         }
         const g = guide(world, v);
@@ -727,6 +869,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           ...dailyStats(v),
           ...(v.runFinished !== undefined ? { runFinished: Boolean(v.runFinished) } : {}),
           ...drivingDepthVehicleFields(v, world.t, true),
+          ...wave2VehicleFields(v, toPublicId),
           inRange: Boolean(g?.inRange),
           guide: g
             ? {
@@ -807,6 +950,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
           : null,
         ...vehicleDetail(v, isExternalAgentVehicle),
         ...drivingDepthVehicleFields(v, world.t, true),
+        ...wave2VehicleFields(v, toPublicId),
       };
     });
 
@@ -821,6 +965,8 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
     const crisisChanged = Boolean(crisisPayload) !== lastBroadcastCrisisActive;
     lastBroadcastCrisisActive = Boolean(crisisPayload);
 
+    const coopWavePayload = encodeCoopWave(world, null);
+
     if (!includeFullState) {
       return {
         type: 'delta',
@@ -830,6 +976,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
         ...(crisisPayload !== null || crisisChanged || hasCrisisEvent
           ? { activeCrisis: crisisPayload }
           : {}),
+        ...(coopWavePayload ? { coopWave: coopWavePayload } : {}),
       };
     }
 
@@ -850,6 +997,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       tier: world.tier,
       activeCrisis: crisisPayload,
       ...(bayWindowsPayload ? { bayWindows: bayWindowsPayload } : {}),
+      ...(coopWavePayload ? { coopWave: coopWavePayload } : {}),
       stats: {
         totals: world.totals,
         day: world.day,
@@ -867,6 +1015,12 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
     const leanBot = conn.isBot && !conn.externalAgent;
     const floorOrders = floorOrdersFor(conn, nowMs);
     markFloorOrdersSent(conn, floorOrders, JSON.stringify(floorOrders), nowMs);
+    const snap = snapshotForRecipient(world, conn.clientId, { leanBot, toPublicId });
+    wave2Sent.set(conn, {
+      coopJson: snap.coopWave ? JSON.stringify(snap.coopWave) : 'null',
+      heatJson: snap.heatRoom ? JSON.stringify(snap.heatRoom) : 'null',
+      cmdJson: snap.commanderSquad ? JSON.stringify(snap.commanderSquad) : 'null',
+    });
     return {
       type: 'welcome',
       you: {
@@ -879,7 +1033,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
         isBot: conn.isBot,
       },
       snapshot: publicizeSnapshot(
-        snapshotForRecipient(world, conn.clientId, { leanBot }),
+        snap,
         toPublicId,
         mayBeClientId,
       ),
@@ -893,9 +1047,35 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
     };
   }
 
+  function wave2PartFor(conn: ConnectedClient, includeFullState: boolean): string {
+    const pubId = conn.clientId ? toPublicId(conn.clientId) : null;
+    const prev = wave2Sent.get(conn) ?? { coopJson: 'null', heatJson: 'null', cmdJson: 'null' };
+    const coopObj = encodeCoopWave(world, pubId);
+    const heatObj = pubId ? encodeHeatRoom(heatRoomForPlayer(world, pubId)) : null;
+    const cmdObj = conn.clientId ? encodeCommanderSquad(getCommanderRun(world, conn.clientId)) : null;
+
+    const coopJson = coopObj ? JSON.stringify(coopObj) : 'null';
+    const heatJson = heatObj ? JSON.stringify(heatObj) : 'null';
+    const cmdJson = cmdObj ? JSON.stringify(cmdObj) : 'null';
+
+    let part = '';
+    if (coopJson !== prev.coopJson || (includeFullState && coopObj !== null)) {
+      part += `,"coopWave":${coopJson}`;
+    }
+    if (heatJson !== prev.heatJson || (includeFullState && heatObj !== null)) {
+      part += `,"heatRoom":${heatJson}`;
+    }
+    if (cmdJson !== prev.cmdJson || (includeFullState && cmdObj !== null)) {
+      part += `,"commanderSquad":${cmdJson}`;
+    }
+    wave2Sent.set(conn, { coopJson, heatJson, cmdJson });
+    return part;
+  }
+
   /**
-   * Light deltas: one shared payload. Full deltas: shared JSON head + shared stats,
-   * with per-connection fields appended inside `stats` and a recipient-only `hands`.
+   * Light deltas: one shared payload (plus minimal changed per-recipient Wave 2 mode fields).
+   * Full deltas: shared JSON head + shared stats, with per-connection fields appended inside
+   * `stats`, a recipient-only `hands`, and recipient-scoped Wave 2 mode state.
    */
   function broadcastDelta(
     events: SimEvent[],
@@ -904,7 +1084,34 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
   ): void {
     const msg = buildDeltaMessage(events, includeFullState, nowMs);
     if (!includeFullState) {
-      broadcastToClients(clients, msg);
+      const hasWorldWave2 =
+        Boolean(world.coopWave) ||
+        Boolean(world.heatRooms && Object.keys(world.heatRooms).length > 0) ||
+        Boolean(world.commanderRuns && Object.keys(world.commanderRuns).length > 0);
+      let anyClientHadWave2 = hasWorldWave2;
+      if (!anyClientHadWave2) {
+        for (const c of clients) {
+          const prev = wave2Sent.get(c);
+          if (
+            prev &&
+            (prev.coopJson !== 'null' || prev.heatJson !== 'null' || prev.cmdJson !== 'null')
+          ) {
+            anyClientHadWave2 = true;
+            break;
+          }
+        }
+      }
+      if (!anyClientHadWave2) {
+        broadcastToClients(clients, msg);
+        return;
+      }
+      const { coopWave: _dropCoop, ...lightBase } = msg;
+      const lightHead = JSON.stringify(lightBase).slice(0, -1);
+      for (const c of clients) {
+        if (!c.authenticated || c.socket.readyState !== WebSocket.OPEN) continue;
+        const w2 = wave2PartFor(c, false);
+        c.socket.send(`${lightHead}${w2}}`);
+      }
       return;
     }
 
@@ -957,7 +1164,7 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       }
 
       if (head === null || statsCore === null) {
-        const { stats, ...rest } = msg;
+        const { stats, coopWave: _dropCoop, ...rest } = msg;
         head = JSON.stringify(rest).slice(0, -1); // drop trailing '}'
         statsCore = JSON.stringify(stats as DeltaStats).slice(1, -1); // inner of {...}
       }
@@ -1001,9 +1208,10 @@ export function createDeltaEncoder(ctx: SiteServerContext): DeltaEncoder {
       // Recipient-only Floor-order state, when it changed (countdowns refreshed <= 1/s).
       const floorJson = c.clientId ? floorOrdersDeltaJson(c, nowMs) : null;
       const floorPart = floorJson ? `,"floorOrders":${floorJson}` : '';
+      const w2Part = wave2PartFor(c, true);
 
       c.socket.send(
-        `${head},"stats":{${statsCore}${extras}},"hands":${handsJson}${floorPart}}`,
+        `${head},"stats":{${statsCore}${extras}},"hands":${handsJson}${floorPart}${w2Part}}`,
       );
     }
   }
