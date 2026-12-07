@@ -1,0 +1,149 @@
+/*
+ * Unified 6-Mode Picker — Workspace-tight neutral cards using core tokens from tokens.css.
+ * Supports both 'grid' (intro modal, 3x2) and 'compact' (menu / mode drawer, single column).
+ */
+@layer components {
+  .mode-picker {
+    display: grid;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .mode-picker--grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .mode-picker--compact {
+    grid-template-columns: 1fr;
+    gap: 7px;
+  }
+
+  .mode-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+    padding: 11px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line-2);
+    background: #fff;
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  .mode-picker--compact .mode-card {
+    padding: 9px 11px;
+    gap: 4px;
+  }
+
+  .mode-card:hover {
+    border-color: var(--teal);
+    background: var(--soft-2);
+  }
+
+  .mode-card:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 2px;
+  }
+
+  .mode-card.is-active {
+    border-color: var(--teal);
+    background: var(--teal-l);
+    box-shadow: inset 3px 0 0 var(--teal);
+  }
+
+  .mode-card__head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mode-card__title {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: var(--ink);
+    line-height: 1.25;
+  }
+
+  .mode-card__meta {
+    flex: none;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    color: var(--muted);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+  }
+
+  .mode-card.is-active .mode-card__meta {
+    background: #fff;
+    border-color: var(--teal);
+    color: var(--teal-d);
+  }
+
+  .mode-card__blurb {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.38;
+    color: var(--muted);
+  }
+
+  .mode-card__stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-top: 2px;
+  }
+
+  .mode-card__stat {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    background: var(--amber-l);
+    border: 1px solid rgba(180, 83, 9, 0.25);
+    color: var(--amber);
+  }
+
+  .mode-card__stat--platinum {
+    background: #eef2ff;
+    border-color: #a5b4fc;
+    color: #4338ca;
+  }
+
+  .mode-card__packs {
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    color: var(--faint);
+    letter-spacing: -0.01em;
+  }
+
+  .mode-card__weekly {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--teal-d);
+  }
+
+  @media (max-width: 720px) {
+    .mode-picker--grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 480px) {
+    .mode-picker--grid {
+      grid-template-columns: 1fr;
+    }
+  }
+}
