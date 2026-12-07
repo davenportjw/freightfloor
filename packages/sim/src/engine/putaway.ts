@@ -1,3 +1,4 @@
+import type { ForkliftClass } from '@warehouse/protocol';
 import {
   BASE_AI,
   type DistrictKind,
@@ -12,6 +13,7 @@ import {
 } from '../types.js';
 import { diffOf } from './constants.js';
 import { emit, rng, sideRng } from './rng.js';
+import { CHASSIS_SPECS } from './chassis.js';
 
 // ---------- Inbound receiving / putaway ----------
 /** Base game-min between inbound trailer arrivals at the west docks (scaled by fleet size). */
@@ -72,19 +74,23 @@ export function requiresRackLift(order: Order | null | undefined, action: 'pick'
  */
 export function rackLiftWindows(
   targetLevel: 0 | 1 | 2,
-  opts?: { forkLiftMul?: number; district?: DistrictKind },
+  opts?: { forkLiftMul?: number; district?: DistrictKind; chassis?: ForkliftClass; liftWinMul?: number },
 ): { targetFork: number; perfectWindow: number; cleanWindow: number } {
   const level = Math.max(0, Math.min(2, Math.floor(targetLevel))) as 0 | 1 | 2;
+  const chassisMul =
+    opts?.liftWinMul ??
+    (opts?.chassis && opts.chassis in CHASSIS_SPECS ? CHASSIS_SPECS[opts.chassis].liftWinMul : 1);
   const mul =
     Math.max(0.5, Math.min(2, opts?.forkLiftMul ?? 1)) *
-    (opts?.district === 'fast' ? 1.2 : opts?.district === 'haz' ? 0.9 : 1);
+    (opts?.district === 'fast' ? 1.2 : opts?.district === 'haz' ? 0.9 : 1) *
+    Math.max(0.5, Math.min(2, chassisMul));
   return { targetFork: RACK_LEVEL_FORK_TARGETS[level], perfectWindow: 0.085 * mul, cleanWindow: 0.185 * mul };
 }
 
 export function evaluateRackLift(
   forkHeight: number,
   targetLevel: 0 | 1 | 2,
-  opts?: { forkLiftMul?: number; district?: DistrictKind },
+  opts?: { forkLiftMul?: number; district?: DistrictKind; chassis?: ForkliftClass; liftWinMul?: number },
 ): RackLiftEvaluation {
   const clampedFork = Math.max(0, Math.min(1, Number.isFinite(forkHeight) ? forkHeight : 0));
   const level = Math.max(0, Math.min(2, Math.floor(targetLevel))) as 0 | 1 | 2;

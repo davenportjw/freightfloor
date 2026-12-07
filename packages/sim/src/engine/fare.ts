@@ -25,7 +25,68 @@ import {
 import { emit } from './rng.js';
 import { assignRival, getCardModifiers } from './helpers.js';
 import { comboStepsOf, stampDaily, worldDayKey } from './daily.js';
+import { xdockOpen } from './putaway.js';
 import { cardsOnComboMax, redealRunHand } from './cards.js';
+
+/** Carpool Mega-Stack payout multipliers for multi-pallet single-bay drops. */
+export const CARPOOL_MULTIPLIER_2 = 1.35;
+export const CARPOOL_MULTIPLIER_3 = 1.75;
+
+/** Act 3 "Last Truck" Climax window (final 45 game-min of a timed Blitz/Daily run). */
+export const ACT3_CLIMAX_MIN = 45;
+export const ACT3_CLOSER_BONUS_MUL = 1.5;
+
+/** Buzzer Beater grace window when a timed run expires close to the target bay with cargo. */
+export const BUZZER_BEATER_DIST = 3.0;
+export const BUZZER_BEATER_GRACE_MIN = 4.0;
+
+/**
+ * Carpool Mega-Stack multiplier: delivering 1 pallet pays 1.0× (unchanged),
+ * 2 pallets in one batch pays 1.35×, and 3+ pallets in one batch pays 1.75×.
+ */
+export function carpoolStackMultiplier(batchSize: number): number {
+  if (batchSize >= 3) return CARPOOL_MULTIPLIER_3;
+  if (batchSize === 2) return CARPOOL_MULTIPLIER_2;
+  return 1.0;
+}
+
+/** True during the final 45 game-min ("Last Truck" Act 3 Climax) of a timed Blitz/Daily run. */
+export function inAct3Climax(w: Pick<World, 't'>, v: Vehicle): boolean {
+  if (!isTimedRun(v.runMode) || v.runEndsAt == null || v.runFinished) return false;
+  return w.t >= v.runEndsAt - ACT3_CLIMAX_MIN;
+}
+
+/** Minimum Euclidean distance (tiles) from `v` to any target bay tile of its carried cargo. */
+export function distToCargoTargetBay(w: World, v: Vehicle): number {
+  if (!v.cargo.length) return Infinity;
+  let best = Infinity;
+  for (const o of v.cargo) {
+    if (o.putaway) {
+      if (o.xdockBay && xdockOpen(w, o)) {
+        const xbay = w.map.bays.find((b) => b.id === o.xdockBay);
+        if (xbay) {
+          for (const t of xbay.tiles) {
+            const d = Math.hypot(v.px - (t.x + 0.5), v.py - (t.y + 0.5));
+            if (d < best) best = d;
+          }
+        }
+      }
+      continue;
+    }
+    const bay = w.map.bays.find((b) => b.id === o.bay);
+    if (!bay) continue;
+    for (const t of bay.tiles) {
+      const d = Math.hypot(v.px - (t.x + 0.5), v.py - (t.y + 0.5));
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+/** True when a driver with cargo is close enough to their target bay to trigger Buzzer Beater grace. */
+export function canTriggerBuzzerBeater(w: World, v: Vehicle): boolean {
+  return v.cargo.length > 0 && distToCargoTargetBay(w, v) <= BUZZER_BEATER_DIST;
+}
 
 /** Bay tile nearest (Manhattan, ties by tile order) to a point; ignores live traffic so par is stable. */
 function parDropTile(w: World, bayId: string, fx: number, fy: number): Point | null {
@@ -156,6 +217,12 @@ function resetFareStats(v: Vehicle): void {
   v.fareLog = [];
   v.brakeFrom = null;
   v.precisionArmed = null;
+  v.sway = 0;
+  v.swayVel = 0;
+  v.swayWarn = 0;
+  v.nearMissStreak = 0;
+  v.nearMissCooldowns = {};
+  v.buzzerGraceUntil = undefined;
 }
 
 export function startDriverRun(w: World, v: Vehicle, mode: RunMode = 'blitz'): void {

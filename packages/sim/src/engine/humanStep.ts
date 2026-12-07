@@ -21,11 +21,17 @@ import {
   addPts,
   capacity,
   getCardModifiers,
+  hasActiveGlassCannon,
+  hasRuleCard,
   isManualHuman,
   manhattan,
   reservedAgainst,
+  RULE_CARD_TITLES,
   vehicleReach,
 } from './helpers.js';
+import { chassisSpecOf } from './chassis.js';
+import { bayWindowState, siteRulesOf } from './siteRules.js';
+import { crisisChargerMul, crisisXdockBonus } from './crises.js';
 import { DAILY_EFFECTS, dailyModOf } from './daily.js';
 import { drain, nextLeg } from './navigation.js';
 import {
@@ -35,7 +41,6 @@ import {
   RACK_LEVEL_FORK_TARGETS,
   requiresRackLift,
   stowable,
-  XDOCK_BONUS,
   xdockOpen,
 } from './putaway.js';
 import { cardsOnPrecisionStop } from './cards.js';
@@ -46,9 +51,194 @@ import {
   COLLISION_SPEED,
   dropPalletOnCollision,
   incident,
+  toppleTopPallet,
 } from './incidents.js';
 import { deliver, stow } from './aiStep.js';
 import { chosenOrderOf, scoreOrdersFor } from './fareChoice.js';
+
+/** Transient per-vehicle driving feel state (never serialized; keeps types.ts frozen). */
+interface DrivingFeelState {
+  slipVel: number;
+  lastScrapeAt: number;
+}
+
+const drivingFeelByVehicle = new WeakMap<Vehicle, DrivingFeelState>();
+
+function feelStateOf(v: Vehicle): DrivingFeelState {
+  let st = drivingFeelByVehicle.get(v);
+  if (!st) {
+    st = { slipVel: 0, lastScrapeAt: -Infinity };
+    drivingFeelByVehicle.set(v, st);
+  }
+  return st;
+}
+
+/** Floor Trials run their own sway & wall physics in `trials.ts`; preserve bit-for-bit replay. */
+function isTrialVehicle(v: Vehicle): boolean {
+  return v.ownerClientId === 'trial';
+}
+
+function wrapAngleRad(a: number): number {
+  const twoPi = Math.PI * 2;
+  return ((((a + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+}
+
+/** Near-miss "Thread the Needle" tuning constants. */
+export const NEAR_MISS_DIST = 1.15;
+export const NEAR_MISS_MIN_SPEED = 3.2;
+export const NEAR_MISS_COOLDOWN_MIN = 2.5;
+export const NEAR_MISS_BATTERY_BONUS = 4;
+export const NEAR_MISS_SURGE_MIN = 0.5;
+
+/** Live multi-pallet stack sway constants (arcade-forgiving: cruise never topples). */
+export const LIVE_SWAY_CAP = 1.0;
+export const FRAGILE_LIVE_SWAY_CAP = 0.65;
+export const SLIPSTREAM_DIST = 2.5;
+export const SLIPSTREAM_SPEED_MUL = 1.18;
+
+/**
+ * Stack sway weight factor (bottom → top):
+ * - Heavy pallet on bottom steadies stack (`×0.8`)
+ * - Heavy pallet stacked above a lighter pallet destabilizes stack (`×1.5`)
+ */
+export function cargoWeightSwayFactor(cargo: readonly Order[]): number {
+  if (!cargo.length) return 1.0;
+  let factor = cargo[0]?.trait === 'heavy' ? 0.8 : 1.0;
+  let hasLightBelow = cargo[0]?.trait !== 'heavy';
+  for (let i = 1; i < cargo.length; i++) {
+    const isHeavy = cargo[i]?.trait === 'heavy';
+    if (isHeavy && hasLightBelow) factor *= 1.5;
+    if (!isHeavy) hasLightBelow = true;
+  }
+  return factor;
+}
+
+/** Acceleration multiplier for carrying heavy cargo (mild sluggishness). */
+export function cargoHeavyAccelMul(cargo: readonly Order[]): number {
+  let heavyCount = 0;
+  for (const o of cargo) if (o.trait === 'heavy') heavyCount++;
+  if (heavyCount >= 2) return 0.82;
+  if (heavyCount === 1) return 0.9;
+  return 1.0;
+}
+
+/** True when `v` is drafting within `SLIPSTREAM_DIST` (2.5 tiles) behind another moving truck. */
+export function isDraftingBehindTruck(w: World, v: Vehicle): boolean {
+  const fx = Math.cos(v.angle);
+  const fy = Math.sin(v.angle);
+  for (const u of w.vehicles) {
+    if (u === v || u.id === v.id) continue;
+    const moving = Math.abs(u.speedNow ?? 0) > 0.25 || Boolean(u.moveTo);
+    if (!moving) continue;
+    const dx = u.px - v.px;
+    const dy = u.py - v.py;
+    const d = Math.hypot(dx, dy);
+    if (d <= 0.5 || d > SLIPSTREAM_DIST) continue;
+    // Target truck must lie ahead in our forward cone and travel in roughly the same direction.
+    const aheadDot = (dx * fx + dy * fy) / d;
+    if (aheadDot < 0.55) continue;
+    if (Math.cos(u.angle - v.angle) < 0.5) continue;
+    return true;
+  }
+  return false;
+}
+
+function stepLiveStackSway(
+  w: World,
+  v: Vehicle,
+  dt: number,
+  yawRate: number,
+  diffSpeed: number,
+  scrapeJolt = 0,
+): void {
+  const glassCannon = hasActiveGlassCannon(w, v);
+  const hasFragile = v.cargo.some((o) => o.trait === 'fragile') || glassCannon;
+  const active = v.cargo.length >= 2 || (v.cargo.length >= 1 && hasFragile);
+  if (!active) {
+    v.sway = 0;
+    v.swayVel = 0;
+    v.swayWarn = 0;
+    return;
+  }
+
+  const limit = hasFragile ? FRAGILE_LIVE_SWAY_CAP : LIVE_SWAY_CAP;
+  const baseGain = v.cargo.length >= 3 ? 0.095 : v.cargo.length === 2 ? 0.07 : 0.055;
+  const weightMul = cargoWeightSwayFactor(v.cargo);
+  const absSpeed = Math.abs(v.speedNow);
+  const cruiseSpeed = 3.15 * diffSpeed * 1.15;
+  const effSpeed =
+    absSpeed <= cruiseSpeed
+      ? absSpeed * 0.45
+      : cruiseSpeed * 0.45 + (absSpeed - cruiseSpeed) * 2.1;
+
+  const targetLean = -baseGain * weightMul * effSpeed * yawRate;
+  const K = 38.44; // omega^2 (omega = 6.2)
+  const DAMP = 7.6;
+  let sway = v.sway ?? 0;
+  let swayVel = (v.swayVel ?? 0) + scrapeJolt;
+  const acc = K * (targetLean - sway) - DAMP * swayVel;
+  swayVel += acc * dt;
+  sway += swayVel * dt;
+
+  if (Math.abs(sway) >= limit) {
+    const leanSign = Math.sign(sway) || 1;
+    toppleTopPallet(w, v, leanSign);
+    sway *= 0.25;
+    swayVel = 0;
+  }
+
+  if (Math.abs(sway) < 1e-4 && Math.abs(swayVel) < 1e-4 && Math.abs(targetLean) < 1e-4) {
+    sway = 0;
+    swayVel = 0;
+  }
+  const postHasFragile = v.cargo.some((o) => o.trait === 'fragile') || hasActiveGlassCannon(w, v);
+  const postActive = v.cargo.length >= 2 || (v.cargo.length >= 1 && postHasFragile);
+  const postLimit = postHasFragile ? FRAGILE_LIVE_SWAY_CAP : LIVE_SWAY_CAP;
+  v.sway = postActive ? Math.round(sway * 10000) / 10000 : 0;
+  v.swayVel = postActive ? Math.round(swayVel * 10000) / 10000 : 0;
+  v.swayWarn = postActive ? Math.max(0, Math.min(1, Math.abs(sway) / postLimit)) : 0;
+}
+
+function checkNearMissBoost(w: World, v: Vehicle): void {
+  if (Math.abs(v.speedNow) <= NEAR_MISS_MIN_SPEED) return;
+  const cooldowns = (v.nearMissCooldowns ??= {});
+  let triggered = false;
+  for (const u of w.vehicles) {
+    if (u === v || u.id === v.id) continue;
+    const otherMoving = Math.abs(u.speedNow ?? 0) > 0.25 || Boolean(u.moveTo);
+    if (!otherMoving) continue;
+    const d = Math.hypot(v.px - u.px, v.py - u.py);
+    if (d > NEAR_MISS_DIST) continue;
+    if ((cooldowns[u.id] ?? -Infinity) > w.t) continue;
+    cooldowns[u.id] = Math.round((w.t + NEAR_MISS_COOLDOWN_MIN) * 100) / 100;
+    v.battery = Math.min(100, v.battery + NEAR_MISS_BATTERY_BONUS);
+    v.liftBoostUntil = Math.max(
+      v.liftBoostUntil ?? 0,
+      Math.round((w.t + NEAR_MISS_SURGE_MIN) * 100) / 100,
+    );
+    v.nearMissStreak = (v.nearMissStreak ?? 0) + 1;
+    emit(
+      w,
+      'near_miss_boost',
+      `${v.driver || v.id} threaded the needle past ${u.id}! +${NEAR_MISS_BATTERY_BONUS}% battery & speed surge (×${v.nearMissStreak}).`,
+      {
+        kind: 'near_miss_boost',
+        vid: v.id,
+        otherId: u.id,
+        streak: v.nearMissStreak,
+        x: v.tile.x,
+        y: v.tile.y,
+      },
+    );
+    triggered = true;
+    break;
+  }
+  if (triggered && Object.keys(cooldowns).length > 16) {
+    for (const [k, until] of Object.entries(cooldowns)) {
+      if (until <= w.t) delete cooldowns[k];
+    }
+  }
+}
 
 // ---------- Human driving (shared between server tick and client prediction) ----------
 /**
@@ -216,12 +406,16 @@ function stepHumanSingle(
   occ?: Map<string, Vehicle>,
 ): void {
   v.fork += (v.forkTarget - v.fork) * Math.min(1, dt * 7);
+  const trialMode = isTrialVehicle(v);
+  const feel = trialMode ? null : feelStateOf(v);
   if (v.runFinished) {
     v.speedNow = 0;
+    if (feel) feel.slipVel = 0;
     return;
   }
   if (w.t < v.stunnedUntil) {
     v.speedNow = 0;
+    if (feel) feel.slipVel = 0;
     return;
   }
   const hasMoveAngle = typeof inp.moveAngle === 'number' && Number.isFinite(inp.moveAngle);
@@ -231,7 +425,14 @@ function stepHumanSingle(
 
   const diffSpeed = diffOf(w).speed ?? 1;
   const mods = getCardModifiers(w, v);
+  const chassis = trialMode ? chassisSpecOf('counterbalance') : chassisSpecOf(v);
+  const siteRules = trialMode ? siteRulesOf('den-1') : siteRulesOf(w);
   const isBoosting = Boolean(inp.boost) && v.battery > 0;
+  const slipstreamActive =
+    !trialMode &&
+    v.speedNow > 0.5 &&
+    hasRuleCard(w, v, RULE_CARD_TITLES.slipstream, 'activeOrDone') &&
+    isDraftingBehindTruck(w, v);
   const liftSpeedMul =
     v.liftBoostUntil && w.t < v.liftBoostUntil
       ? 1.2
@@ -240,8 +441,16 @@ function stepHumanSingle(
         : 1;
   const liftAccMul = v.liftBoostUntil && w.t < v.liftBoostUntil ? 1.35 : 1;
   const dailySpeedMul = dailyModOf(v) === 'heavy_load' ? DAILY_EFFECTS.heavy_load.speedMul : 1;
+  const heavyAccMul = trialMode ? 1 : cargoHeavyAccelMul(v.cargo);
   const speedMul =
-    mods.speedMul * diffSpeed * (isBoosting ? BOOST_SPEED_MUL : 1) * liftSpeedMul * dailySpeedMul;
+    mods.speedMul *
+    chassis.speedMul *
+    siteRules.speedMul *
+    (slipstreamActive ? SLIPSTREAM_SPEED_MUL : 1) *
+    diffSpeed *
+    (isBoosting ? BOOST_SPEED_MUL * chassis.boostMul : 1) *
+    liftSpeedMul *
+    dailySpeedMul;
   const batFactor = v.battery <= 0 ? 0.55 : v.battery < 10 ? 0.72 : 1;
   const maxF =
     3.15 *
@@ -249,15 +458,23 @@ function stepHumanSingle(
     batFactor *
     K_SPEED[kindAtTile(w.map, v.tile.x, v.tile.y)];
   const maxR = 1.35 * speedMul * batFactor;
-  const accF = (isBoosting ? 13 : 7.5) * diffSpeed * liftAccMul;
+  const accF =
+    (isBoosting ? 13 : 7.5) *
+    diffSpeed *
+    liftAccMul *
+    heavyAccMul *
+    (slipstreamActive ? SLIPSTREAM_SPEED_MUL : 1);
+  const brakeDecel = (isBoosting ? 14 : 9.5) * diffSpeed * siteRules.brakeDecelMul;
+  const coastRate = 4 * siteRules.coastDragMul;
 
+  const prevAngle = v.angle;
   const speedBefore = v.speedNow;
   const steer = (inp.right ? 1 : 0) - (inp.left ? 1 : 0);
   if (hasMoveAngle) {
     const targetAngle = inp.moveAngle as number;
     const twoPi = Math.PI * 2;
     const rawDiff = ((((targetAngle - v.angle + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
-    const maxTurn = 9.0 * dt;
+    const maxTurn = 9.0 * chassis.turnMul * dt;
     if (Math.abs(rawDiff) <= maxTurn) {
       v.angle = targetAngle;
     } else {
@@ -267,7 +484,7 @@ function stepHumanSingle(
     if (v.speedNow < 0) v.speedNow = 0;
     if (Math.abs(remDiff) > Math.PI / 2 && v.speedNow > 0) {
       if (speedBefore > 0) v.brakeFrom = Math.max(v.brakeFrom ?? 0, speedBefore);
-      v.speedNow = Math.max(0, v.speedNow - (isBoosting ? 14 : 9.5) * diffSpeed * dt);
+      v.speedNow = Math.max(0, v.speedNow - brakeDecel * dt);
       v.braking = v.speedNow > 0;
     } else {
       v.brakeFrom = null;
@@ -277,10 +494,9 @@ function stepHumanSingle(
     }
   } else {
     if (inp.up) v.speedNow = Math.min(maxF, v.speedNow + accF * dt);
-    else if (inp.down)
-      v.speedNow = Math.max(-maxR, v.speedNow - (isBoosting ? 14 : 9.5) * diffSpeed * dt);
+    else if (inp.down) v.speedNow = Math.max(-maxR, v.speedNow - brakeDecel * dt);
     else {
-      v.speedNow *= Math.max(0, 1 - 4 * dt);
+      v.speedNow *= Math.max(0, 1 - coastRate * dt);
       if (Math.abs(v.speedNow) < 0.03) v.speedNow = 0;
     }
     if (v.speedNow > maxF) v.speedNow = Math.max(maxF, v.speedNow - 11 * diffSpeed * dt);
@@ -289,7 +505,8 @@ function stepHumanSingle(
     v.braking = inp.down && v.speedNow > 0;
     if (steer) {
       const revSign = v.speedNow < -1e-4 || (inp.down && !inp.up && v.speedNow <= 0) ? -1 : 1;
-      const turnRate = Math.abs(v.speedNow) > 0.05 ? 3.2 : 2.0;
+      const driftTurnMul = feel && v.braking && Math.abs(feel.slipVel) > 0.2 ? 1.12 : 1;
+      const turnRate = (Math.abs(v.speedNow) > 0.05 ? 3.2 : 2.0) * chassis.turnMul * driftTurnMul;
       v.angle += steer * dt * turnRate * revSign;
     } else if (Math.abs(v.speedNow) > 0.1) {
       // Gentle cardinal lane-assist only when inside a narrow 1-tile walled rack corridor,
@@ -305,11 +522,28 @@ function stepHumanSingle(
           (inVerticalAisle && Math.abs(Math.sin(nearestCardinal)) > 0.5) ||
           (inHorizontalAisle && Math.abs(Math.cos(nearestCardinal)) > 0.5);
         const angDiff = nearestCardinal - v.angle;
-        if (alignsWithCorridor && Math.abs(angDiff) > 1e-4 && Math.abs(angDiff) <= 0.18) {
-          const pull = Math.min(Math.abs(angDiff), 2.2 * dt);
+        const assistTol = chassis.narrowAisleAssist ? 0.28 : 0.18;
+        const assistRate = chassis.narrowAisleAssist ? 3.2 : 2.2;
+        if (alignsWithCorridor && Math.abs(angDiff) > 1e-4 && Math.abs(angDiff) <= assistTol) {
+          const pull = Math.min(Math.abs(angDiff), assistRate * dt);
           v.angle += Math.sign(angDiff) * pull;
         }
       }
+    }
+  }
+  const yawRate = Math.max(-4.5, Math.min(4.5, wrapAngleRad(v.angle - prevAngle) / dt));
+  // Rear-steer lateral slip (tail-swing on hard cornering or drift-braking into corners).
+  if (feel) {
+    if (Math.abs(v.speedNow) > 1.8 && Math.abs(yawRate) > 0.5) {
+      const slipDrive =
+        -Math.sign(yawRate) *
+        Math.min(1.6, (Math.abs(v.speedNow) - 1.5) * Math.abs(yawRate) * 0.14) *
+        (v.braking ? 1.45 : 1.0) *
+        siteRules.slipMul;
+      feel.slipVel += (slipDrive - feel.slipVel) * Math.min(1, dt * 8);
+    } else {
+      feel.slipVel *= Math.max(0, 1 - 10 * dt);
+      if (Math.abs(feel.slipVel) < 0.015) feel.slipVel = 0;
     }
   }
   // Precision stop (Crazy Stop card): brake hard from top speed to a near-stop.
@@ -326,7 +560,7 @@ function stepHumanSingle(
   }
   if (v.humanCharging) {
     if (onCharger && v.speedNow === 0) {
-      const chargeRate = 15 + (mods.chargeBonus ?? 0);
+      const chargeRate = (15 + (mods.chargeBonus ?? 0)) * chassis.chargeMul * crisisChargerMul(w);
       v.battery = Math.min(100, v.battery + chargeRate * dt);
       v.runCharged = true;
       if (v.battery >= 100) v.humanCharging = false;
@@ -334,14 +568,29 @@ function stepHumanSingle(
       v.humanCharging = false;
     }
   }
-  if (v.speedNow === 0) return;
+  if (v.speedNow === 0) {
+    if (feel) feel.slipVel = 0;
+    if (!trialMode) stepLiveStackSway(w, v, dt, 0, diffSpeed, 0);
+    return;
+  }
   const cosA = Math.cos(v.angle);
   const sinA = Math.sin(v.angle);
   let nx = v.px + cosA * v.speedNow * dt;
   let ny = v.py + sinA * v.speedNow * dt;
+  if (feel && Math.abs(feel.slipVel) > 0.015) {
+    const slipNx = nx - sinA * feel.slipVel * dt;
+    const slipNy = ny + cosA * feel.slipVel * dt;
+    if (!isBlocked(w, Math.floor(slipNx), Math.floor(slipNy))) {
+      nx = slipNx;
+      ny = slipNy;
+    } else {
+      feel.slipVel *= 0.4;
+    }
+  }
   const dir = Math.sign(v.speedNow);
   let ftx = Math.floor(nx + cosA * 0.32 * dir);
   let fty = Math.floor(ny + sinA * 0.32 * dir);
+  let scrapeJolt = 0;
   const atBoostRisk = Boolean(inp.boost) || Math.abs(v.speedNow) > BOOST_COLLISION_SPEED * diffSpeed;
   if (isBlocked(w, ftx, fty) || isBlocked(w, Math.floor(nx), Math.floor(ny))) {
     let slid = false;
@@ -473,6 +722,59 @@ function stepHumanSingle(
           slid = true;
         }
       }
+    } else if (!trialMode) {
+      // Glancing wall-scrape forgiveness while boosting: grazing a wall/rack nearly parallel
+      // scrubs speed and sparks a `'scrape'` event WITHOUT dropping cargo or nuking combo.
+      const maxNormal = chassis.scrapeShield ? 0.62 : 0.5;
+      const minParallel = Math.sqrt(1 - maxNormal * maxNormal);
+      const scrubMul = chassis.scrapeShield ? 0.72 : 0.58;
+      const nxX = v.px + cosA * v.speedNow * scrubMul * dt;
+      const nyX = v.py;
+      const ftxX = Math.floor(nxX + cosA * 0.32 * dir);
+      const ftyX = Math.floor(nyX);
+      const canScrapeX =
+        Math.abs(cosA) >= minParallel &&
+        Math.abs(sinA) <= maxNormal &&
+        !isBlocked(w, ftxX, ftyX) &&
+        !isBlocked(w, Math.floor(nxX), Math.floor(nyX));
+
+      const nxY = v.px;
+      const nyY = v.py + sinA * v.speedNow * scrubMul * dt;
+      const ftxY = Math.floor(nxY);
+      const ftyY = Math.floor(nyY + sinA * 0.32 * dir);
+      const canScrapeY =
+        Math.abs(sinA) >= minParallel &&
+        Math.abs(cosA) <= maxNormal &&
+        !isBlocked(w, ftxY, ftyY) &&
+        !isBlocked(w, Math.floor(nxY), Math.floor(nyY));
+
+      if (canScrapeX && (!canScrapeY || Math.abs(cosA) >= Math.abs(sinA))) {
+        nx = nxX;
+        ny = nyX;
+        ftx = ftxX;
+        fty = ftyX;
+        v.speedNow *= scrubMul;
+        scrapeJolt = (sinA >= 0 ? -1 : 1) * (chassis.scrapeShield ? 0.1 : 0.16);
+        slid = true;
+      } else if (canScrapeY) {
+        nx = nxY;
+        ny = nyY;
+        ftx = ftxY;
+        fty = ftyY;
+        v.speedNow *= scrubMul;
+        scrapeJolt = (cosA >= 0 ? 1 : -1) * (chassis.scrapeShield ? 0.1 : 0.16);
+        slid = true;
+      }
+
+      if (slid && feel && w.t - feel.lastScrapeAt >= 0.8) {
+        feel.lastScrapeAt = w.t;
+        emit(
+          w,
+          'scrape',
+          `${v.driver || v.id} glanced off the racking — load held${chassis.scrapeShield ? ' (scrape shield)' : ''}!`,
+          { kind: 'scrape', vid: v.id, x: v.tile.x, y: v.tile.y, shield: chassis.scrapeShield },
+        );
+      }
     }
     if (!slid) {
       if (atBoostRisk) {
@@ -481,6 +783,7 @@ function stepHumanSingle(
         }
         v.stunnedUntil = Math.max(v.stunnedUntil, w.t + 2.0);
       }
+      if (feel) feel.slipVel = 0;
       v.brakeFrom = null; // stopping against a wall is not a Crazy Stop
       v.speedNow = 0;
       return;
@@ -490,19 +793,20 @@ function stepHumanSingle(
     // with the corridor axis, gently keep the forklift centered without sliding in open lanes.
     const cTx = Math.floor(nx);
     const cTy = Math.floor(ny);
+    const centerRate = chassis.narrowAisleAssist ? 4.5 : 3;
     if (
       Math.abs(sinA) > 0.98 &&
       isBlocked(w, cTx - 1, cTy) &&
       isBlocked(w, cTx + 1, cTy)
     ) {
-      nx += (cTx + 0.5 - nx) * Math.min(1, dt * 3);
+      nx += (cTx + 0.5 - nx) * Math.min(1, dt * centerRate);
       ftx = Math.floor(nx + cosA * 0.32 * dir);
     } else if (
       Math.abs(cosA) > 0.98 &&
       isBlocked(w, cTx, cTy - 1) &&
       isBlocked(w, cTx, cTy + 1)
     ) {
-      ny += (cTy + 0.5 - ny) * Math.min(1, dt * 3);
+      ny += (cTy + 0.5 - ny) * Math.min(1, dt * centerRate);
       fty = Math.floor(ny + sinA * 0.32 * dir);
     }
   }
@@ -547,6 +851,7 @@ function stepHumanSingle(
     if (atBoostRisk || Math.abs(v.speedNow) > COLLISION_SPEED) {
       incident(w, v, other, ftx, fty, atBoostRisk);
     }
+    if (feel) feel.slipVel = 0;
     v.speedNow = 0;
     return;
   }
@@ -565,9 +870,14 @@ function stepHumanSingle(
     const fy = Math.floor(v.py + Math.sin(v.angle) * 0.4);
     if (!occ.has(`${fx},${fy}`)) occ.set(`${fx},${fy}`, v);
   }
+  if (!trialMode) {
+    checkNearMissBoost(w, v);
+    stepLiveStackSway(w, v, dt, yawRate, diffSpeed, scrapeJolt);
+  }
   const kDrain = K_DRAIN[kindAtTile(w.map, v.tile.x, v.tile.y)];
   const baseDrain = s * dt * 0.032 * kDrain;
-  const boostDrain = isBoosting ? dt * 1.15 * kDrain * (mods.drainMul ?? 1) : 0;
+  const boostDrain =
+    isBoosting && !slipstreamActive ? dt * 1.15 * kDrain * (mods.drainMul ?? 1) : 0;
   drain(w, v, baseDrain + boostDrain);
 }
 
@@ -707,6 +1017,11 @@ export function humanInteract(
       hint('Trailer is away. Wait for the next one to dock.');
       return false;
     }
+    const win = bayWindowState(w, bay.id);
+    if (win && !win.open) {
+      hint(`${win.label || 'Airlock'} at bay ${bay.id} is cycling — opens in ${Math.ceil(win.left)}s.`);
+      return false;
+    }
     if (!deliver(w, v, bay.id)) {
       const closed = v.cargo.find((o) => o.putaway && o.xdockBay === bay.id && !xdockOpen(w, o));
       if (closed) {
@@ -753,6 +1068,7 @@ export function humanInteract(
         const liftEval = evaluateRackLift(opts.forkHeight, targetLevel, {
           forkLiftMul: getCardModifiers(w, v).forkLiftMul ?? 1,
           district,
+          chassis: v.chassis,
         });
         v.fork = Math.max(0.05, Math.min(0.98, opts.forkHeight));
         v.forkTarget = 0.3;
@@ -799,8 +1115,9 @@ export function humanInteract(
   }
   const o = near.hit && near.hit.kind === 'pick' ? near.hit.order : null;
   if (o) {
-    if (v.cargo.length >= capacity(v)) {
-      hint('Forks are full (2 pallets max).');
+    const cap = capacity(v, w);
+    if (v.cargo.length >= cap) {
+      hint(`Forks are full (${cap} pallet${cap === 1 ? '' : 's'} max).`);
       return false;
     }
     if (o.claimant && o.claimant !== v.id) {
@@ -817,7 +1134,7 @@ export function humanInteract(
     // Picking something else releases chosen orders bound for other bays (same-bay ones stay as a Carpool).
     v.orders = v.orders.filter((q) => {
       if (q === o || v.cargo.includes(q) || q.claimant !== v.id || q.state !== 'claimed') return true;
-      if (carpoolable(q, o) && v.cargo.length + 1 < capacity(v)) return true;
+      if (carpoolable(q, o) && v.cargo.length + 1 < cap) return true;
       q.claimant = null;
       q.state = 'open';
       return false;
@@ -828,6 +1145,38 @@ export function humanInteract(
     o.pickedAt = w.t;
     stampParLoaded(w, o);
     v.cargo.push(o);
+    // Magnet Forks rule-bender: auto-claim nearest open same-bay Carpool pallet when a fork slot is free.
+    let magnetCallout = '';
+    if (
+      !o.putaway &&
+      v.cargo.length < cap &&
+      hasRuleCard(w, v, RULE_CARD_TITLES.magnetForks, 'activeOrDone')
+    ) {
+      const hasClaimedCarpool = v.orders.some(
+        (q) => !v.cargo.includes(q) && q.state === 'claimed' && q.claimant === v.id && carpoolable(q, o),
+      );
+      if (!hasClaimedCarpool) {
+        let bestMate: Order | null = null;
+        let bestDist = Infinity;
+        for (const cand of w.orders) {
+          if (cand === o || cand.state !== 'open' || cand.claimant) continue;
+          if (v.cargo.includes(cand) || reservedAgainst(w, cand, v)) continue;
+          if (!carpoolable(cand, o)) continue;
+          const d = manhattan(v.tile.x, v.tile.y, cand.slot.ax, cand.slot.ay);
+          if (d < bestDist) {
+            bestDist = d;
+            bestMate = cand;
+          }
+        }
+        if (bestMate) {
+          bestMate.state = 'claimed';
+          bestMate.claimant = v.id;
+          bestMate.chosenAt = w.t;
+          if (!v.orders.includes(bestMate)) v.orders.push(bestMate);
+          magnetCallout = ` Magnet Forks locked Carpool #${bestMate.id} (${bestDist} tiles).`;
+        }
+      }
+    }
     const targetSlot = o.slot;
     const targetLevel = (targetSlot?.level ?? 0) as 0 | 1 | 2;
     const targetFork = isRackSlot(targetSlot) ? RACK_LEVEL_FORK_TARGETS[targetLevel] : 0.15;
@@ -843,6 +1192,7 @@ export function humanInteract(
       const liftEval = evaluateRackLift(opts.forkHeight, targetLevel, {
         forkLiftMul: getCardModifiers(w, v).forkLiftMul ?? 1,
         district,
+        chassis: v.chassis,
       });
       v.fork = Math.max(0.05, Math.min(0.98, opts.forkHeight));
       v.forkTarget = 0.3;
@@ -871,16 +1221,17 @@ export function humanInteract(
       v.forkTarget = 0.3;
     }
     consumePrecisionStop(w, v, [{ x: o.slot.ax, y: o.slot.ay }]);
+    const xBonus = crisisXdockBonus(w);
     hint(
       `${liftCallout}${
         o.putaway
           ? `Picked inbound #${o.id} → stow at rack ${o.putaway.rackId} (${o.value} pts)${
               xdockOpen(w, o)
-                ? `, or cross-dock to bay ${o.xdockBay} in ${Math.max(0, Math.round((o.xdockDue ?? w.t) - w.t))} min for +${XDOCK_BONUS}`
+                ? `, or cross-dock to bay ${o.xdockBay} in ${Math.max(0, Math.round((o.xdockDue ?? w.t) - w.t))} min for +${xBonus}`
                 : ''
             }.`
           : `Picked #${o.id} → bay ${o.bay}${o.p0 ? ' (P0)' : ''}. Due in ${Math.max(0, Math.round(o.due - w.t))} min.`
-      }`,
+      }${magnetCallout}`,
     );
     return true;
   }
@@ -930,7 +1281,7 @@ export function guide(w: World, v: Vehicle | null | undefined) {
   const chooser = isManualHuman(v) && !v.isBot;
   const chosen = chooser ? chosenOrderOf(w, v) : null;
   // Carpool: a chosen same-bay order while carrying one pallet is picked before the drop.
-  if (v.cargo.length && !(chosen && v.cargo.length < capacity(v))) {
+  if (v.cargo.length && !(chosen && v.cargo.length < capacity(v, w))) {
     const o = v.cargo[0];
     if (o.putaway) {
       const nh = interactAt(w, v).hit;
@@ -940,7 +1291,8 @@ export function guide(w: World, v: Vehicle | null | undefined) {
       const left = open ? Math.max(0, Math.ceil((o.xdockDue ?? w.t) - w.t)) : 0;
       const atRack = !!nh && nh.kind === 'stow' && nh.orders.includes(o);
       const atXdock = !!nh && nh.kind === 'drop' && !!xbay && nh.bay.id === xbay.id;
-      const xText = xbay ? ` Or cross-dock to bay ${xbay.id} for +${XDOCK_BONUS} (${left}s left).` : '';
+      const xBonus = crisisXdockBonus(w);
+      const xText = xbay ? ` Or cross-dock to bay ${xbay.id} for +${xBonus} (${left}s left).` : '';
       return {
         kind: 'drop' as const,
         stow: true,
@@ -948,7 +1300,7 @@ export function guide(w: World, v: Vehicle | null | undefined) {
         y: o.putaway.ay,
         alt: xt ? { x: xt.x, y: xt.y, bay: xbay!.id, left } : null,
         text: atXdock
-          ? `In range of bay ${xbay!.id}: press E to cross-dock (+${XDOCK_BONUS})`
+          ? `In range of bay ${xbay!.id}: press E to cross-dock (+${xBonus})`
           : atRack
             ? `In range of rack ${o.putaway.rackId}: press E to stow`
             : `Stow inbound #${o.id} at rack ${o.putaway.rackId}, then press E.${xText}`,

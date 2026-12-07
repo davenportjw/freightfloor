@@ -107,6 +107,13 @@ function vehicleObj(
     lastDecision: null,
     lastTacticsReqAt: 0,
     target: null,
+    chassis: type === 'reach' ? 'reach' : type === 'turret' ? 'speedster' : 'counterbalance',
+    sway: 0,
+    swayVel: 0,
+    swayWarn: 0,
+    nearMissStreak: 0,
+    nearMissCooldowns: {},
+    buzzerGraceUntil: undefined,
   };
 }
 
@@ -595,6 +602,9 @@ export function releaseDriverHold(w: World, v: Vehicle | undefined, key: string 
     v.orders = [];
     v.fareOffer = null;
     v.target = null;
+    v.sway = 0;
+    v.swayVel = 0;
+    v.swayWarn = 0;
   }
   if (!key) return;
   const h = w.cards[key];

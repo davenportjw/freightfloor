@@ -22,6 +22,7 @@ import {
   addPts,
   cardOwnerOf,
   getCardModifiers,
+  hasActiveGlassCannon,
   hazardAt,
   isManualHuman,
   keyOf,
@@ -32,6 +33,19 @@ import {
   stratOf,
   vehicleReach,
 } from './helpers.js';
+import { chassisSpecOf } from './chassis.js';
+import {
+  bayWindowState,
+  computeOrderFreshness,
+  isBayWindowOpen,
+  siteDeliveryBonusMul,
+} from './siteRules.js';
+import {
+  crisisBayMultiplier,
+  crisisChargerMul,
+  crisisRetBonus,
+  crisisXdockBonus,
+} from './crises.js';
 import {
   appendRunTape,
   DAILY_EFFECTS,
@@ -49,10 +63,13 @@ import {
   plan,
   turnToward,
 } from './navigation.js';
-import { stowable, XDOCK_BONUS, xdockOpen } from './putaway.js';
+import { stowable, xdockOpen } from './putaway.js';
 import { autoRedrawIfNeeded, cardsOnDeliver, type DeliverRec } from './cards.js';
 import {
+  ACT3_CLOSER_BONUS_MUL,
+  carpoolStackMultiplier,
   comboOf,
+  inAct3Climax,
   isLongHaul,
   isShortHop,
   parBayFor,
@@ -260,12 +277,14 @@ interface TripCtx {
   kwhEach: number;
   mods: ReturnType<typeof getCardModifiers>;
   payoutMul: number;
+  batchMul: number;
+  bayId: string | null;
   recs: DeliverRec[];
   poachedOwners: string[];
   tip: number;
 }
 
-function tripCtx(w: World, v: Vehicle, n: number): TripCtx {
+function tripCtx(w: World, v: Vehicle, n: number, bayId: string | null = null, batchMul = 1.0): TripCtx {
   const kwhEach = (v.energySince * KWH_PER_PCT) / Math.max(1, n);
   v.energySince = 0;
   const mods = getCardModifiers(w, v);
@@ -274,6 +293,8 @@ function tripCtx(w: World, v: Vehicle, n: number): TripCtx {
     kwhEach,
     mods,
     payoutMul: 1 + mods.payoutBonus,
+    batchMul,
+    bayId,
     recs: [],
     poachedOwners: [],
     tip: 0,
@@ -324,14 +345,24 @@ function scoreTrip(
     const rating = rateFare(actual, par, onTime);
     const combo = comboOf(v);
     const allBonus = bonus + (mods.ptsBonus ?? 0) + (o.p0 ? (mods.p0Bonus ?? 0) : 0);
-    // Scoring: (value + bonuses) × rating × combo × payoutMul × daily modifier. The delivery
-    // streak is a stat only (no multiplier).
+    // Perishable freshness bonus: up to +40% when delivered crisp.
+    const freshness = o.trait === 'perishable' ? computeOrderFreshness(w, o) : 0;
+    const freshnessMul = o.trait === 'perishable' ? 1 + 0.4 * freshness : 1.0;
+    const bayForBonus = ctx.bayId;
+    const siteMul = bayForBonus ? siteDeliveryBonusMul(w, bayForBonus) : 1.0;
+    const airlockMul = bayForBonus ? (bayWindowState(w, bayForBonus)?.multiplier ?? 1.0) : 1.0;
+    const crisisMul = bayForBonus ? crisisBayMultiplier(w, bayForBonus, o.p0) : 1.0;
+    const glassCannonMul = rating === 'speedy' && hasActiveGlassCannon(w, v) ? 2.0 : 1.0;
+    // Scoring: (value + bonuses) × rating × combo × payoutMul × daily × wave1 multipliers.
+    // Single standard calm den-1 pallets have all wave1 multipliers = 1.0 (zero regression).
     const base = o.value + allBonus;
     const ratingMul =
       rating === 'speedy' && dailyModOf(v) === 'express'
         ? DAILY_EFFECTS.express.speedyMul
         : RATING_MUL[rating];
-    const pts = base * ratingMul * combo * payoutMul * dailyScoreMul(v, o);
+    const extraMul =
+      ctx.batchMul * freshnessMul * siteMul * airlockMul * crisisMul * glassCannonMul;
+    const pts = base * ratingMul * combo * payoutMul * dailyScoreMul(v, o) * extraMul;
     addPts(v, pts);
     v.sShipped++;
     v.runDeliveries = (v.runDeliveries ?? 0) + 1;
@@ -405,8 +436,14 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
   );
   if (!here.length) return 0;
   const bay = w.bays.find((b) => b.id === bayId) || w.bays[0];
-  const ctx = tripCtx(w, v, here.length);
+  const batchMul = carpoolStackMultiplier(here.length);
+  const ctx = tripCtx(w, v, here.length, bay.id, batchMul);
   const { s, recs } = ctx;
+  const xBonus = crisisXdockBonus(w);
+  const retBonus = crisisRetBonus(w);
+  const closerPts = inAct3Climax(w, v)
+    ? Math.round(TRAILER_CLOSER_PTS * ACT3_CLOSER_BONUS_MUL * 10) / 10
+    : TRAILER_CLOSER_PTS;
 
   here.forEach((o) => {
     const xdock = !!o.putaway;
@@ -415,16 +452,16 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
       v,
       o,
       ctx,
-      (bay.id === 'RET' ? 6 : 0) + (xdock ? XDOCK_BONUS : 0),
+      (bay.id === 'RET' ? retBonus : 0) + (xdock ? xBonus : 0),
       xdock ? parBayFor(w, o) : ratedParLoaded(w, o),
     );
     if (xdock) {
       w.totals.crossDocks = (w.totals.crossDocks ?? 0) + 1;
-      emit(w, 'xdock', `Cross-dock! ${v.driver || v.id} ran inbound #${o.id} straight to bay ${bay.id}: +${XDOCK_BONUS} bonus`, {
+      emit(w, 'xdock', `Cross-dock! ${v.driver || v.id} ran inbound #${o.id} straight to bay ${bay.id}: +${xBonus} bonus`, {
         vid: v.id,
         orderId: o.id,
         bay: bay.id,
-        bonus: XDOCK_BONUS,
+        bonus: xBonus,
       });
     }
     bay.load++;
@@ -435,13 +472,13 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
       !o.isTransfer &&
       !o.destSite
     ) {
-      addPts(v, TRAILER_CLOSER_PTS);
+      addPts(v, closerPts);
       stepCombo(w, v);
       recs[recs.length - 1].closer = true;
-      emit(w, 'trailer_closer', `${v.id} closed the trailer at bay ${bay.id}: +${TRAILER_CLOSER_PTS}`, {
+      emit(w, 'trailer_closer', `${v.id} closed the trailer at bay ${bay.id}: +${closerPts}`, {
         vid: v.id,
         bay: bay.id,
-        pts: TRAILER_CLOSER_PTS,
+        pts: closerPts,
         combo: v.combo,
       });
     }
@@ -490,6 +527,20 @@ export function deliver(w: World, v: Vehicle, bayId: string): number {
     }
   }
   finishTrips(w, v, ctx);
+  if (
+    v.human &&
+    v.runEndsAt != null &&
+    w.t >= v.runEndsAt &&
+    typeof v.buzzerGraceUntil === 'number' &&
+    w.t <= v.buzzerGraceUntil
+  ) {
+    emit(
+      w,
+      'buzzer_beater',
+      `BUZZER BEATER! ${v.driver || v.id} slammed ${here.length} pallet${here.length === 1 ? '' : 's'} into bay ${bay.id} at the horn!`,
+      { kind: 'buzzer_beater', vid: v.id, bay: bay.id, count: here.length },
+    );
+  }
   return here.length;
 }
 
@@ -595,6 +646,11 @@ export function stepTask(w: World, v: Vehicle, dt: number): void {
           v.msg = 'Waiting for the next trailer';
           break;
         }
+        if (!isBayWindowOpen(w, bay.id)) {
+          v.braking = true;
+          v.msg = 'Waiting for airlock window';
+          break;
+        }
         v.state = 'dropping';
         v.timer = 0.75;
         v.forkTarget = 0.55;
@@ -619,7 +675,7 @@ export function stepTask(w: World, v: Vehicle, dt: number): void {
       }
       break;
     case 'charging':
-      v.battery = Math.min(100, v.battery + 5 * dt);
+      v.battery = Math.min(100, v.battery + 5 * chassisSpecOf(v).chargeMul * crisisChargerMul(w) * dt);
       if (v.battery >= 95 && w.phase === 'running') {
         v.chargerIdx = -1;
         v.state = 'idle';

@@ -37,8 +37,10 @@ import {
   buildAgentContext,
   contractReserveMin,
   handKey,
+  hasRuleCard,
   inLastCall,
   ownsHandKey,
+  RULE_CARD_TITLES,
   runWindowMin,
   valueTotal,
 } from './helpers.js';
@@ -318,6 +320,43 @@ export const SKILLS: SkillTemplate[] = [
     title: 'Priority Broker',
     desc: 'Deliver 3 on-time pallets. Perk: +0.15 tile pickup/drop reach.',
     perk: { reachBonus: 0.15 },
+  },
+  // Wave 1 rule-bending skill cards.
+  {
+    type: 'crazy_stop',
+    goal: 2,
+    pts: 20,
+    title: 'Drift Capacitor',
+    desc: 'Land 2 Crazy Stops. Rule-bender: Crazy Stops restore +12% battery (active & unlocked).',
+    perk: { chargeBonus: 2 },
+    humanOnly: true,
+  },
+  {
+    type: 'overdrive',
+    goal: 2,
+    pts: 15,
+    title: 'Slipstream',
+    desc: 'Deliver 2 pallets. Rule-bender: driving within 2.5 tiles behind a moving truck grants +18% speed with zero boost drain.',
+    perk: { speedMul: 1.05 },
+  },
+  {
+    type: 'ghost_hunter',
+    goal: 3,
+    pts: 35,
+    title: 'Glass Cannon',
+    desc: 'Wild. All cargo uses fragile sway cap (0.65), but every Speedy fare pays 2×. Land 3 Speedy fares without dropping a pallet.',
+    perk: {},
+    rarity: 'wild',
+    humanOnly: true,
+  },
+  {
+    type: 'batch',
+    goal: 1,
+    pts: 20,
+    title: 'Magnet Forks',
+    desc: 'Deliver a 2+ pallet Carpool batch. Rule-bender: +0.5 reach & auto-claims nearest open same-bay Carpool pallet on pickup when a fork slot is free.',
+    perk: { reachBonus: 0.5 },
+    feasible: batchFeasible,
   },
 ];
 
@@ -690,7 +729,11 @@ export function cardsOnDeliver(w: World, v: Vehicle, recs: DeliverRec[]): void {
         }
         break;
       case 'ghost_hunter':
-        c.progress += recs.filter((r) => r.beatGhost).length;
+        if (c.title === RULE_CARD_TITLES.glassCannon) {
+          c.progress += recs.filter((r) => r.rating === 'speedy').length;
+        } else {
+          c.progress += recs.filter((r) => r.beatGhost).length;
+        }
         break;
       case 'double_nothing':
         for (const r of recs) {
@@ -747,6 +790,9 @@ export function cardsOnCrash(w: World, v: Vehicle): void {
       addPts(v, -INCIDENT_PENALTY);
       loseCard(w, c, v, `Crash! High Roller burned (−${INCIDENT_PENALTY} pts).`);
       lostAny = true;
+    } else if (c.title === RULE_CARD_TITLES.glassCannon) {
+      loseCard(w, c, v, 'Crash shattered Glass Cannon.');
+      lostAny = true;
     }
   });
   if (lostAny) {
@@ -754,8 +800,36 @@ export function cardsOnCrash(w: World, v: Vehicle): void {
   }
 }
 
+/** Burn Glass Cannon when a swaying live stack drops a pallet onto the floor. */
+export function cardsOnStackDrop(w: World, v: Vehicle): void {
+  const h = w.cards[handKey(v)] || (v.driver ? w.cards[v.driver] : undefined);
+  if (!h) return;
+  let lostAny = false;
+  h.cards.forEach((c) => {
+    if (c.status === 'active' && c.title === RULE_CARD_TITLES.glassCannon) {
+      loseCard(w, c, v, 'Dropped pallet shattered Glass Cannon.');
+      lostAny = true;
+    }
+  });
+  if (lostAny) {
+    autoRedrawIfNeeded(w, v);
+  }
+}
+
+/** Battery restored on a Crazy Stop when Drift Capacitor is active or unlocked. */
+export const DRIFT_CAPACITOR_BATTERY = 12;
+
 /** Crazy Stop progress: a precision stop followed by a pick or drop. */
 export function cardsOnPrecisionStop(w: World, v: Vehicle): void {
+  if (hasRuleCard(w, v, RULE_CARD_TITLES.driftCapacitor, 'activeOrDone')) {
+    v.battery = Math.min(100, v.battery + DRIFT_CAPACITOR_BATTERY);
+    emit(
+      w,
+      'card',
+      `Drift Capacitor: Crazy Stop restored +${DRIFT_CAPACITOR_BATTERY}% battery.`,
+      { vid: v.id, battery: DRIFT_CAPACITOR_BATTERY },
+    );
+  }
   const h = w.cards[handKey(v)] || (v.driver ? w.cards[v.driver] : undefined);
   if (!h) return;
   let completedAny = false;

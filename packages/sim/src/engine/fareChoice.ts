@@ -134,7 +134,8 @@ function copilotReason(best: ScoredOrder, alt: ScoredOrder | undefined, carpool:
  * Orders reserved or claimed by someone else are excluded. Deterministic (no rng).
  */
 export function fareOptions(w: World, v: Vehicle): Omit<FareOffer, 'since'> | null {
-  const carpool = v.cargo.length === 1 && capacity(v) >= 2;
+  const cap = capacity(v, w);
+  const carpool = v.cargo.length >= 1 && v.cargo.length < cap;
   if (v.cargo.length && !carpool) return null;
   const load = carpool ? v.cargo[0] : null;
   const scored = scoreOrdersFor(

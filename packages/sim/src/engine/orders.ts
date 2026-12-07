@@ -1,3 +1,4 @@
+import type { CargoTrait } from '@warehouse/protocol';
 import {
   type AgentDirective,
   BACKLOG_CAP,
@@ -10,10 +11,11 @@ import {
   type World,
 } from '../types.js';
 import { BASE_SPEED, diffOf } from './constants.js';
-import { emit, isRushHour, minuteOfDay, rng } from './rng.js';
+import { emit, isRushHour, minuteOfDay, rng, sideRng } from './rng.js';
 import { activeCardIds, isManualHuman, manhattan, policy, siblingSites } from './helpers.js';
 import { nextLeg } from './navigation.js';
 import { maxRackLevelsForKind, usedSlotKeys } from './putaway.js';
+import { rollOrderTrait, siteRulesOf } from './siteRules.js';
 
 // ---------- Orders, Transfers & Market ----------
 
@@ -27,6 +29,7 @@ export interface PostOrderOptions {
   value?: number;
   sku?: string;
   force?: boolean;
+  trait?: CargoTrait;
 }
 
 /** Standard value of a normal outbound order. */
@@ -89,7 +92,19 @@ export function postOrder(w: World, opts: PostOrderOptions = {}): Order | null {
       isTransfer = true;
     } else {
       const pool = regularBays.length ? regularBays : w.map.bays;
-      bay = pool[Math.floor(rng(w) * pool.length)];
+      // Draw from main RNG first so site carpool bias never perturbs `w.rngState`.
+      const basePick = pool[Math.floor(rng(w) * pool.length)];
+      const carpoolBias = opts.card ? 0 : siteRulesOf(w).carpoolBayBias;
+      let carpoolBay: (typeof pool)[number] | undefined;
+      if (carpoolBias > 0 && sideRng(w, w.nextOrderId + 1, 19) < carpoolBias) {
+        const openBays = pool.filter((b) =>
+          w.orders.some((ord) => !ord.putaway && ord.state === 'open' && ord.bay === b.id),
+        );
+        if (openBays.length) {
+          carpoolBay = openBays[Math.floor(sideRng(w, w.nextOrderId + 1, 23) * openBays.length)];
+        }
+      }
+      bay = carpoolBay ?? basePick;
     }
   } else if (bay.id === 'RET') {
     isTransfer = false;
@@ -104,13 +119,17 @@ export function postOrder(w: World, opts: PostOrderOptions = {}): Order | null {
   const id = ++w.nextOrderId;
   const prefix = getSiteTheme(w.siteId).skuPrefix;
   const sku = opts.sku || `${prefix}-${slot.zone}-${String(id).slice(-3)}`;
+  const trait = rollOrderTrait(w, slot, id, opts.trait);
+  const baseValue = opts.value ?? (opts.p0 ? P0_ORDER_VALUE : ORDER_VALUE);
+  const value =
+    opts.value !== undefined ? opts.value : trait === 'fragile' ? Math.round(baseValue * 1.6) : baseValue;
   const o: Order = {
     id,
     sku,
     slot,
     bay: bay.id,
     p0: !!opts.p0,
-    value: opts.value ?? (opts.p0 ? P0_ORDER_VALUE : ORDER_VALUE),
+    value,
     created: w.t,
     due:
       w.t +
@@ -122,6 +141,8 @@ export function postOrder(w: World, opts: PostOrderOptions = {}): Order | null {
     destSite,
     fromSite: null,
     transferId: null,
+    trait,
+    ...(trait === 'perishable' ? { freshness: 1, freshnessAt: w.t } : {}),
   };
   w.orders.push(o);
   if (o.p0) {
