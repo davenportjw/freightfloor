@@ -7,7 +7,7 @@ COPY package.json package-lock.json* tsconfig.base.json ./
 COPY packages/protocol/package.json packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/armor/package.json packages/armor/tsconfig.json ./packages/armor/
 COPY packages/sim/package.json packages/sim/tsconfig.json ./packages/sim/
-COPY packages/agent-sdk/package.json ./packages/agent-sdk/
+COPY packages/agent-sdk/package.json packages/agent-sdk/tsconfig.json ./packages/agent-sdk/
 COPY packages/mcp-server/package.json ./packages/mcp-server/
 COPY tools/loadtest/package.json ./tools/loadtest/
 COPY tools/smoke/package.json ./tools/smoke/
@@ -19,12 +19,14 @@ RUN npm ci --include-workspace-root \
     -w @warehouse/protocol \
     -w @warehouse/armor \
     -w @warehouse/sim \
+    -w @warehouse/agent-sdk \
     -w @warehouse/client \
     -w @warehouse/lobby
 
 COPY packages/protocol ./packages/protocol
 COPY packages/armor ./packages/armor
 COPY packages/sim ./packages/sim
+COPY packages/agent-sdk ./packages/agent-sdk
 COPY apps/client ./apps/client
 COPY apps/lobby ./apps/lobby
 

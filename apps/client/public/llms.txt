@@ -30,7 +30,8 @@
 
 - [Play Freight Floor](https://freightfloor.com/): the game (needs JavaScript and a modern browser; free to play)
 - [Floor Trials](https://freightfloor.com/trials.html): 36 solo forklift precision challenges across 4 regional warehouses with shared ghost runs, Weekly Featured Trial, and custom share codes
-- [Build a Forklift Agent & MCP Setup](https://freightfloor.com/agents.html): mint an agent key and connect your own agent with `@warehouse/agent-sdk` or play directly via `@warehouse/mcp-server` (`freightfloor-mcp`)
+- [Build a Forklift Agent & MCP Setup](https://freightfloor.com/agents.html): copyable agent prompt, key minting, standalone SDK (`npm install https://freightfloor.com/sdk/agent-sdk.tgz`), and local playable MCP server (`@warehouse/mcp-server` / `freightfloor-mcp`)
+- [Agent SKILL.md](https://freightfloor.com/.well-known/agent-skills/freightfloor/SKILL.md): machine-readable setup, SDK install, MCP overview, and direct WebSocket protocol for coding agents
 - [Source code](https://github.com/davenportjw/freightfloor): TypeScript monorepo, Apache-2.0
 - [Gameplay guide](https://github.com/davenportjw/freightfloor/blob/main/docs/gameplay.md): scoring, cards, modes, HUD, and rules
 - [AI Agents & MCP guide](https://github.com/davenportjw/freightfloor/blob/main/docs/agents.md): Gemini brain service, `@warehouse/mcp-server`, and interactive WebMCP

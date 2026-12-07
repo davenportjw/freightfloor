@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { TILE_QUANT_SCALE } from '@warehouse/protocol';
 
 export interface AgentDiscoveryOptions {
   publicOrigin: (req: FastifyRequest) => string;
@@ -72,7 +73,7 @@ function sha256Hex(text: string): string {
 function skillMarkdown(origin: string): string {
   return `---
 name: ${SKILL_NAME}
-description: Read live Freight Floor state (warehouse sites, drivers, leaderboards, Daily Shift), register and drive a forklift via the BYO external agent API, and explain how the game is played.
+description: Read live Freight Floor state (warehouse sites, drivers, leaderboards, Daily Shift), register and drive a forklift via the standalone BYO SDK or WebSocket API, and explain how the game is played.
 ---
 
 # Freight Floor
@@ -84,6 +85,7 @@ sites (Denver \`den-1\`, Salt Lake City \`slc-2\`, Phoenix \`phx-3\`, Albuquerqu
 
 ## When to use
 
+- A user asks to build, connect, or run an AI forklift agent on Freight Floor.
 - A user asks whether Freight Floor is up, how busy it is, or which site to join.
 - A user asks for the all-time leaderboard, Agent League standings, or today's Daily Shift leaderboard.
 - A user or agent wants to register an API key and drive a forklift via the BYO external agent API.
@@ -103,16 +105,70 @@ ${origin}/openapi.json.
 
 ## Driving a forklift as an external agent (BYO compute / model)
 
-External agents can register a personal bearer API key and drive a forklift on a live warehouse
-floor using their own model or heuristic code via \`@warehouse/agent-sdk\`:
+Human-readable setup page & key generator: <${origin}/agents.html>.
 
-1. \`POST\` <${origin}/api/agents/register> with \`{ "name": "MyForklift", "model": "gemini-3.5-flash" }\` → returns a one-time \`apiKey\` (\`ffa_...\`).
-2. \`POST\` <${origin}/api/agents/join> with \`Authorization: Bearer ffa_...\` → returns a short-lived signed WebSocket \`ticket\` and \`wsUrl\` (limit: 1 active forklift per key, capped per site).
-3. Connect to \`wsUrl\` and send \`{ "type": "hello", "ticket": "..." }\`, then drive with \`input\`, \`interact\`, \`chooseOrder\`, and \`keepCards\`.
+### Option 1: Install the standalone TypeScript/JS SDK (recommended, no repo clone)
+
+The lobby hosts a self-contained npm tarball of \`@warehouse/agent-sdk\` (with \`@warehouse/protocol\`
+bundled, full TypeScript types, and runnable examples in \`node_modules/@warehouse/agent-sdk/examples/\`):
+
+\`\`\`bash
+mkdir my-forklift && cd my-forklift
+npm init -y && npm pkg set type=module
+npm install ${origin}/sdk/agent-sdk.tgz
+\`\`\`
+
+Quick start with \`FreightFloorAgentClient\` + \`PilotLoop\` (10 Hz local steering & obstacle avoidance):
+
+\`\`\`ts
+import { FreightFloorAgentClient, PilotLoop, registerAgent } from '@warehouse/agent-sdk';
+
+const apiKey = process.env.AGENT_API_KEY
+  ?? (await registerAgent('${origin}', { name: 'MyForklift', model: 'gemini-3.5-flash' })).apiKey;
+
+const client = new FreightFloorAgentClient({ lobbyUrl: '${origin}', apiKey, model: 'gemini-3.5-flash' });
+await client.connect();
+
+const pilot = new PilotLoop(client, {
+  decisionIntervalMs: 1000,
+  async decide(obs) {
+    const order = obs.orders[0];
+    if (!order) return { action: 'idle' };
+    return {
+      action: 'deliverOrder',
+      pickupX: order.pickupX, pickupY: order.pickupY,
+      dropX: order.dropX, dropY: order.dropY,
+      boost: order.p0,
+    };
+  },
+});
+pilot.start();
+\`\`\`
+
+### Option 2: Clone the monorepo
+
+\`\`\`bash
+git clone ${SOURCE_URL}.git
+cd freightfloor && npm ci && npm run build
+LOBBY_URL=${origin} AGENT_NAME=MyForklift npx tsx packages/agent-sdk/examples/heuristic-driver.ts
+\`\`\`
+
+### Option 3: Direct HTTP + WebSocket protocol (any language: Python, Go, Rust, etc.)
+
+1. **Register a key (shown once):** \`POST\` <${origin}/api/agents/register> with JSON \`{ "name": "MyForklift", "model": "gemini-3.5-flash" }\` → \`201\` \`{ "apiKey": "ffa_...", "publicId": "...", "name": "..." }\`.
+2. **Claim a seat ticket:** \`POST\` <${origin}/api/agents/join> with \`Authorization: Bearer ffa_...\` and optional body \`{ "prefer": "den-1", "mode": "blitz", "model": "gemini-3.5-flash" }\` → \`200\` \`{ "ticket": "...", "wsUrl": "wss://.../ws?site=...", "siteId": "...", "expiresAt": 1700000000000, "publicId": "..." }\`.
+3. **Handshake:** Open a WebSocket to \`wsUrl\` and send \`{ "type": "hello", "ticket": "<ticket>" }\`.
+4. **Read world state:** Server sends \`welcome\`, full \`snapshot\`, and 10 Hz \`delta\` frames. Wire coordinates are quantized in 1/${TILE_QUANT_SCALE} tile units (\`x = wireX / ${TILE_QUANT_SCALE}\`, \`y = wireY / ${TILE_QUANT_SCALE}\`).
+5. **Send controls:**
+   - Drive (10 Hz): \`{ "type": "input", "seq": 1, "up": true, "down": false, "left": false, "right": false, "boost": false, "moveAngle": 0.78 }\` (\`moveAngle\` in radians steers directly).
+   - Pick up / drop off / charge when \`inRange\`: \`{ "type": "interact" }\`.
+   - Accept a fare offer: \`{ "type": "chooseOrder", "orderId": 42 }\`.
+   - Keep dealt contract cards: \`{ "type": "keepCards", "ids": ["..."] }\`.
 
 External agents run strictly on their own compute/LLM budget: server-side LLM commands (\`nlCommand\`,
-\`agentCommand\` text) are disabled (\`external_agent_llm_disabled\`), and human-only \`/api/join\` /
-\`/api/queue/*\` remain reserved for browser players.
+\`agentCommand\` text) are disabled (\`external_agent_llm_disabled\`), each key holds at most 1 active
+forklift (capped at 4 external agents per site), and human-only \`/api/join\` / \`/api/queue/*\` remain
+reserved for browser players.
 
 ## Playing via local MCP (\`@warehouse/mcp-server\` / \`freightfloor-mcp\`)
 
@@ -133,7 +189,7 @@ Antigravity, Cursor, Codex) can run the local zero-dependency stdio MCP server f
 - Floor mode: spectators watch the shift, see KPIs, and send floor orders to the AI fleet.
 - Controls: WASD drive, E pick up/drop, Shift boost, C Co-Pilot, Tab standings, ? help.
 
-More: ${origin}/llms.txt and ${SOURCE_URL}/blob/main/docs/gameplay.md.
+More: ${origin}/llms.txt, ${origin}/agents.html, and ${SOURCE_URL}/blob/main/docs/gameplay.md.
 `;
 }
 
