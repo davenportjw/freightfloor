@@ -209,7 +209,7 @@ export function buildAgentDirectiveFromDraft(draft: AgentDraft): AgentDirective 
     strategy: draft.persona,
     priority: draft.priority,
     focusZones: zones,
-    preferredZone: zones[0] ?? null,
+    ...(zones[0] ? { preferredZone: zones[0] } : {}),
     immediateTask: draft.immediateTask,
     tactics: {
       speed: draft.speed,
@@ -226,10 +226,13 @@ export function buildAgentDirectiveFromDraft(draft: AgentDraft): AgentDirective 
 }
 
 export function formatDirectiveSummary(
-  v: Pick<Vehicle, 'autopilot' | 'strategy' | 'directive' | 'tactics'> | null | undefined,
+  v:
+    | Pick<Vehicle, 'autopilot' | 'strategy' | 'directive' | 'tactics' | 'isCommanderSquad'>
+    | null
+    | undefined,
 ): string {
   if (!v) return 'No vehicle assigned';
-  if (!v.autopilot) {
+  if (!v.autopilot && !v.isCommanderSquad) {
     if (v.directive?.summary) return `Manual (WASD) · Saved: ${v.directive.summary}`;
     return 'Manual (WASD) · Press C to engage Co-Pilot';
   }
@@ -246,17 +249,57 @@ export function formatDirectiveSummary(
       ? ` · ${v.directive.priority.replace(/_/g, ' ')}`
       : '';
   const spd = v.tactics?.speed ? ` · ${v.tactics.speed.toFixed(2)}×` : '';
-  return `Co-Pilot (${persona}${prio}${zones}${spd})`;
+  return v.isCommanderSquad
+    ? `Squad AI (${persona}${prio}${zones}${spd})`
+    : `Co-Pilot (${persona}${prio}${zones}${spd})`;
 }
 
-export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
+export interface SquadTuneTarget {
+  vid: string;
+  vehicle?: Vehicle | null;
+  label?: string;
+  onOrder: (vid: string, directive: AgentDirective) => void;
+  onClose?: () => void;
+}
+
+export interface AgentDesignerModule extends UiModule {
+  /** Open the Agent Designer targeting a specific Shift Commander squad truck. */
+  openForSquadTruck(target: SquadTuneTarget): void;
+  /** Clear any active squad truck target and return to personal Co-Pilot mode. */
+  clearSquadTarget(): void;
+  /** Currently targeted squad truck id, or null when in personal Co-Pilot mode. */
+  getSquadTargetVid(): string | null;
+}
+
+export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): AgentDesignerModule {
   const { store, actions } = ctx;
 
   let draft: AgentDraft = createDraftFromVehicle(store.myVehicle());
   let wasOpen = false;
   let lastEchoRef = store.ui.lastAgentEcho;
+  let squadTarget: SquadTuneTarget | null = null;
+  let squadStatusNote = '';
+  let inSquadUi = false;
+
+  const resolveSquadVehicle = (target: SquadTuneTarget): Vehicle | null =>
+    store.world?.vehicles.find((v) => v.id === target.vid) ?? target.vehicle ?? null;
+
+  const closeModal = (): void => {
+    if (squadTarget) {
+      const prev = squadTarget;
+      squadTarget = null;
+      squadStatusNote = '';
+      wasOpen = false;
+      overlay.hidden = true;
+      prev.onClose?.();
+      return;
+    }
+    actions.showAgentDesigner(false);
+  };
 
   // Header elements
+  const kickerEl = el('span', { class: 'ad-kicker', text: 'VEHICLE CO-PILOT & AGENT DESIGNER' });
+  const headingEl = el('h2', { text: 'Direct Your Forklift Agent' });
   const titleBadge = el('span', { class: 'ad-veh-badge', text: 'DRV-01' });
   const modeBadge = el('span', { class: 'ad-mode-badge', text: 'MANUAL (WASD)' });
   const closeBtn = el('button', {
@@ -264,7 +307,7 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
     title: 'Close Agent Designer (Esc or G)',
     text: '✕ Close (Esc)',
     attrs: { type: 'button' },
-    onClick: () => actions.showAgentDesigner(false),
+    onClick: closeModal,
   });
 
   // Natural Language section
@@ -345,6 +388,13 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
         }
         nlInput.value = pill.text;
         syncFormControlsFromDraft();
+        if (squadTarget) {
+          squadTarget.onOrder(squadTarget.vid, { ...pill.directive });
+          squadStatusNote = `✓ Order sent to ${squadTarget.vid}: ${pill.directive.summary ?? pill.label}`;
+          echoStatusText.textContent = squadStatusNote;
+          echoStatusText.className = 'ad-echo-line ok';
+          return;
+        }
         actions.agentCommand({
           vid: store.you?.vid ?? undefined,
           mode: 'autopilot',
@@ -517,6 +567,13 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
     attrs: { id: 'agent-deploy-btn', type: 'button' },
     onClick: () => {
       const directive = buildAgentDirectiveFromDraft(draft);
+      if (squadTarget) {
+        squadTarget.onOrder(squadTarget.vid, directive);
+        squadStatusNote = `✓ Order applied to ${squadTarget.vid}: ${directive.summary ?? draft.persona}`;
+        echoStatusText.textContent = squadStatusNote;
+        echoStatusText.className = 'ad-echo-line ok';
+        return;
+      }
       const nlText = nlInput.value.trim();
       actions.agentCommand({
         vid: store.you?.vid ?? undefined,
@@ -600,6 +657,19 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
     flatPathCb.checked = draft.flatPath;
   }
 
+  const nlSectionHeading = el('h3', {
+    text: '1. Natural-Language Co-Pilot Instruction (Gemini 3.5 Flash-Lite)',
+  });
+  const nlHintEl = el('span', {
+    class: 'ad-hint',
+    text: 'Press Enter to send or click a Quick Intent Pill',
+  });
+  const nlRowEl = el('div', { class: 'ad-nl-row' }, [nlInput, nlSendBtn]);
+  const footerNoteEl = el('div', {
+    class: 'ad-footer-note',
+    text: 'Tip: Press WASD or Arrow keys at any time on the floor to take manual control instantly. Press C to hand back to Co-Pilot.',
+  });
+
   const card = el(
     'div',
     {
@@ -609,9 +679,9 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
     [
       el('header', { class: 'ad-header' }, [
         el('div', { class: 'ad-header-left' }, [
-          el('span', { class: 'ad-kicker', text: 'VEHICLE CO-PILOT & AGENT DESIGNER' }),
+          kickerEl,
           el('div', { class: 'ad-title-row' }, [
-            el('h2', { text: 'Direct Your Forklift Agent' }),
+            headingEl,
             titleBadge,
             modeBadge,
           ]),
@@ -623,10 +693,10 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
         // Section 1: Natural Language Co-Pilot + Quick Intent Pills
         el('section', { class: 'ad-section ad-nl-section' }, [
           el('div', { class: 'ad-section-head' }, [
-            el('h3', { text: '1. Natural-Language Co-Pilot Instruction (Gemini 3.5 Flash-Lite)' }),
-            el('span', { class: 'ad-hint', text: 'Press Enter to send or click a Quick Intent Pill' }),
+            nlSectionHeading,
+            nlHintEl,
           ]),
-          el('div', { class: 'ad-nl-row' }, [nlInput, nlSendBtn]),
+          nlRowEl,
           el('div', { class: 'ad-pills-bar' }, [
             el('span', { class: 'ad-pills-label', text: 'Quick Intents:' }),
             pillsWrap,
@@ -710,10 +780,7 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
       ]),
 
       el('footer', { class: 'ad-footer' }, [
-        el('div', {
-          class: 'ad-footer-note',
-          text: 'Tip: Press WASD or Arrow keys at any time on the floor to take manual control instantly. Press C to hand back to Co-Pilot.',
-        }),
+        footerNoteEl,
         el('div', { class: 'ad-footer-actions' }, [manualBtn, deployBtn]),
       ]),
     ],
@@ -721,11 +788,75 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
 
   overlay.replaceChildren(card);
   overlay.addEventListener('click', (e) => {
-    if (e.target === overlay) actions.showAgentDesigner(false);
+    if (e.target === overlay) closeModal();
   });
 
-  return {
+  const mod: AgentDesignerModule = {
+    openForSquadTruck(target: SquadTuneTarget) {
+      squadTarget = target;
+      squadStatusNote = '';
+      wasOpen = true;
+      draft = createDraftFromVehicle(resolveSquadVehicle(target));
+      nlInput.value = '';
+      syncFormControlsFromDraft();
+      mod.update();
+    },
+
+    clearSquadTarget() {
+      if (!squadTarget) return;
+      squadTarget = null;
+      squadStatusNote = '';
+      wasOpen = false;
+      if (!store.ui.agentDesignerOpen) {
+        overlay.hidden = true;
+      }
+      mod.update();
+    },
+
+    getSquadTargetVid() {
+      return squadTarget?.vid ?? null;
+    },
+
     update() {
+      if (squadTarget) {
+        inSquadUi = true;
+        overlay.hidden = false;
+        const sv = resolveSquadVehicle(squadTarget);
+        kickerEl.textContent = 'SHIFT COMMANDER · SQUAD QUICK TUNE';
+        headingEl.textContent = squadTarget.label ?? `Tune Squad Truck ${squadTarget.vid}`;
+        titleBadge.textContent = squadTarget.vid;
+        modeBadge.textContent = '🎖️ SQUAD AI';
+        modeBadge.className = 'ad-mode-badge auto';
+        nlSectionHeading.textContent = '1. Squad Quick Intents';
+        nlHintEl.textContent = 'Click a preset or customize persona, zones, and tactics below';
+        nlRowEl.hidden = true;
+        manualBtn.hidden = true;
+        deployBtn.textContent = 'Apply Squad Order';
+        footerNoteEl.textContent =
+          'Orders apply immediately to this Shift Commander squad truck without leaving Floor View.';
+        activeDirectiveText.textContent = sv
+          ? formatDirectiveSummary({ ...sv, isCommanderSquad: true })
+          : `Squad AI (${draft.persona})`;
+        echoStatusText.textContent =
+          squadStatusNote ||
+          `Ready · Direct ${squadTarget.vid} with Quick Intents or custom tactics.`;
+        echoStatusText.className = squadStatusNote ? 'ad-echo-line ok' : 'ad-echo-line';
+        return;
+      }
+
+      if (inSquadUi) {
+        inSquadUi = false;
+        kickerEl.textContent = 'VEHICLE CO-PILOT & AGENT DESIGNER';
+        headingEl.textContent = 'Direct Your Forklift Agent';
+        nlSectionHeading.textContent = '1. Natural-Language Co-Pilot Instruction (Gemini 3.5 Flash-Lite)';
+        nlHintEl.textContent = 'Press Enter to send or click a Quick Intent Pill';
+        nlRowEl.hidden = false;
+        manualBtn.hidden = false;
+        deployBtn.textContent = '🤖 Deploy Co-Pilot Directive';
+        footerNoteEl.textContent =
+          'Tip: Press WASD or Arrow keys at any time on the floor to take manual control instantly. Press C to hand back to Co-Pilot.';
+      }
+
       const open = store.ui.agentDesignerOpen;
       if (!open) {
         if (!overlay.hidden) overlay.hidden = true;
@@ -775,4 +906,6 @@ export function mountAgentDesigner(overlay: HTMLElement, ctx: UiCtx): UiModule {
       }
     },
   };
+
+  return mod;
 }
