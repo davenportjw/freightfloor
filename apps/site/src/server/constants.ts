@@ -42,6 +42,7 @@ import type {
   DispatchersCallCoordinator,
   DispatchersCallModelClient,
 } from '../dispatchersCall.js';
+import type { RunMasteryTracker } from '../cosmetics.js';
 
 export const MAX_SOCKETS = 300;
 /** Client-timed input stream: initial and maximum wall-clock budget (game-min) for slices. */
@@ -319,6 +320,8 @@ export interface ConnectedClient {
   streamBudget?: number;
   /** Wall-clock ms the stream budget was last accrued. */
   streamBudgetAtMs?: number;
+  /** True once this connection explicitly updated cosmetics via `setCosmetics` (guards async initial hydration). */
+  cosmeticsSetByClient?: boolean;
 }
 
 export interface SiteServerOptions {
@@ -429,6 +432,7 @@ export interface SiteServerContext {
   readonly brainScheduler: AgentBrainScheduler;
   readonly nlPipeline: NlOrderPipeline;
   readonly dispatchersCall: DispatchersCallCoordinator;
+  readonly runMasteryTracker: RunMasteryTracker;
 
   readonly clients: Set<ConnectedClient>;
   readonly recentExternalDisconnects: Map<string, number>;

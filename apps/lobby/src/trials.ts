@@ -15,7 +15,7 @@ import {
   type TrialGhostsResponse,
   type TrialRunSubmitResponse,
 } from '@warehouse/protocol';
-import { trialLevel, trialRev, validateGhostRun } from '@warehouse/sim';
+import { TRIAL_LEVELS, trialLevel, trialRev, validateGhostRun } from '@warehouse/sim';
 
 /** A stored best run (Firestore doc fields; `clientId` is the doc id and never served). */
 export interface StoredTrialRun {
@@ -50,6 +50,8 @@ export interface TrialGhostStore {
   getTrialNext(board: string, time: number): Promise<StoredTrialRun | null>;
   /** Number of runs strictly faster than `time`. */
   countTrialFaster(board: string, time: number): Promise<number>;
+  /** Sum of earned Floor Trial stars for `clientId` across all current-revision trial boards. */
+  getPlayerTrialStars?(clientId: string): Promise<number>;
 }
 
 function toStoredTrialRun(data: Record<string, unknown>): StoredTrialRun {
@@ -108,6 +110,26 @@ export class FirestoreTrialGhostStore implements TrialGhostStore {
     const agg = await this.runs(board).where('time', '<', time).count().get();
     return agg.data().count;
   }
+
+  async getPlayerTrialStars(clientId: string): Promise<number> {
+    const refs = TRIAL_LEVELS.map((level) =>
+      this.runs(trialBoardKey(level.id, trialRev(level))).doc(clientId),
+    );
+    if (refs.length === 0) return 0;
+    const snaps =
+      typeof this.db.getAll === 'function'
+        ? await this.db.getAll(...refs)
+        : await Promise.all(refs.map((ref) => ref.get()));
+    let total = 0;
+    for (const snap of snaps) {
+      if (!snap.exists) continue;
+      const stars = snap.data()?.stars;
+      if (typeof stars === 'number' && Number.isFinite(stars) && stars > 0) {
+        total += Math.min(3, Math.floor(stars));
+      }
+    }
+    return total;
+  }
 }
 
 /** In-memory board for tests and local dev without Firestore. */
@@ -147,6 +169,17 @@ export class InMemoryTrialGhostStore implements TrialGhostStore {
 
   async countTrialFaster(board: string, time: number): Promise<number> {
     return [...this.board(board).values()].filter((r) => r.time < time).length;
+  }
+
+  async getPlayerTrialStars(clientId: string): Promise<number> {
+    let total = 0;
+    for (const level of TRIAL_LEVELS) {
+      const run = this.boards.get(trialBoardKey(level.id, trialRev(level)))?.get(clientId);
+      if (run && Number.isFinite(run.stars) && run.stars > 0) {
+        total += Math.min(3, Math.floor(run.stars));
+      }
+    }
+    return total;
   }
 }
 

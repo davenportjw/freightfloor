@@ -292,4 +292,60 @@ describe('DispatchersCallCoordinator lifecycle', () => {
     expect(s.client.calls).toHaveLength(0);
     expect(s.v.dispatchersCall?.skipReason).toBe('budget_exhausted');
   });
+
+  it('includes live activeCrisis telemetry in model prompt and A2UI screen, with no fabricated fallback on failure', async () => {
+    const s = setup(async () => JSON.stringify(GOOD));
+    withP0Surge(s.w);
+    s.w.activeCrisis = {
+      kind: 'express_convoy',
+      label: 'Express Convoy (untrusted label never injected)',
+      startedAt: s.w.t - 10,
+      endsAt: s.w.t + 25.4,
+      targetBays: ['E3', 'E5', 'INJECTED_BAD_BAY'],
+      multiplier: 2,
+    };
+
+    const telemetry = buildDispatchersCallTelemetry(s.w, s.v, detectDispatchersCallSituation(s.w)!);
+    expect(telemetry.activeCrisis).toEqual({
+      kind: 'express_convoy',
+      targetBays: ['E3', 'E5'],
+      leftMin: 25.4,
+      multiplier: 2,
+    });
+    const rendered = renderDispatchersCallPrompt(telemetry, [s.v.driver!]);
+    expect(rendered.prompt).toContain('activeCrisis kind=express_convoy targetBays=E3,E5 left=25.4min multiplier=2x');
+    expect(rendered.prompt).not.toContain('INJECTED_BAD_BAY');
+    expect(rendered.prompt).not.toContain('untrusted label');
+
+    await s.coord.poll(s.w);
+    expect(s.client.calls).toHaveLength(1);
+    expect(s.client.calls[0].prompt).toContain('activeCrisis kind=express_convoy targetBays=E3,E5 left=25.4min multiplier=2x');
+    expect(s.offers).toHaveLength(1);
+    expect(s.offers[0].screen.telemetry.some((p) => p.id === 'crisis')).toBe(true);
+    expect(() => A2uiScreenMessageSchema.parse(s.offers[0].screen)).not.toThrow();
+
+    // Expired crisis yields activeCrisis=none
+    s.w.activeCrisis.endsAt = s.w.t - 1;
+    const expiredTelemetry = buildDispatchersCallTelemetry(s.w, s.v, detectDispatchersCallSituation(s.w)!);
+    expect(expiredTelemetry.activeCrisis).toBeNull();
+    expect(renderDispatchersCallPrompt(expiredTelemetry, [s.v.driver!]).prompt).toContain('activeCrisis=none');
+
+    // Model failure during live crisis still offers zero fabricated/canned fallback
+    const failing = setup(async () => {
+      throw new Error('503 vertex unavailable');
+    });
+    withP0Surge(failing.w);
+    failing.w.activeCrisis = {
+      kind: 'brownout',
+      label: 'Brownout',
+      startedAt: failing.w.t - 5,
+      endsAt: failing.w.t + 30,
+      targetBays: [],
+      multiplier: 2,
+    };
+    await failing.coord.poll(failing.w);
+    expect(failing.offers).toHaveLength(0);
+    expect(failing.v.dispatchersCall?.status).toBe('skipped');
+    expect(failing.v.dispatchersCall?.skipReason).toBe('model_error');
+  });
 });

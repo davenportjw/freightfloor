@@ -1,7 +1,11 @@
-import type { WebSocket, RawData } from 'ws';
+import { WebSocket, type RawData } from 'ws';
 import {
   ClientMessageSchema,
+  DEFAULT_COSMETIC_LOADOUT,
+  HonkMessageSchema,
   MAX_WS_FRAME_BYTES,
+  SetChassisMessageSchema,
+  SetCosmeticsMessageSchema,
   isTimedRun,
   isValidSiteId,
   signTicket,
@@ -30,10 +34,18 @@ import {
   takeWheel,
   type Card,
   type RunMode,
+  type SimEvent,
   type Vehicle,
 } from '@warehouse/sim';
 import { SITE_TICK_MS } from '../governance.js';
 import { buildA2uiScreen } from '../armor-pipeline.js';
+import {
+  HONK_COOLDOWN_MS,
+  chassisToVehicleType,
+  persistEquippedCosmetics,
+  resolvePlayerCosmetics,
+  validateAndSanitizeCosmetics,
+} from '../cosmetics.js';
 import { parseDispatchersCallActionId } from '../dispatchersCall.js';
 import {
   MAX_DRIVERS,
@@ -88,10 +100,12 @@ export function createWsHandler(
     world,
     app,
     wss,
+    persistence,
     governor,
     brainScheduler,
     nlPipeline,
     dispatchersCall,
+    runMasteryTracker,
     clients,
     recentExternalDisconnects,
     pendingEvents,
@@ -100,6 +114,51 @@ export function createWsHandler(
     broadcast,
     getOrCreateAnnex,
   } = ctx;
+
+  /** Per-clientId wall-clock timestamp (ms) of last accepted horn honk (rate-limited >= 2.0s). */
+  const lastHonkAtMs = new Map<string, number>();
+
+  async function hydrateDriverCosmetics(conn: ConnectedClient, vid: string): Promise<void> {
+    try {
+      const profile = await persistence.getPlayerStats(conn.clientId);
+      if (conn.cosmeticsSetByClient) return;
+      const live = world.vehicles.find((x) => x.id === vid && x.human);
+      if (!live) return;
+      const { equipped } = resolvePlayerCosmetics(profile);
+      live.cosmetics = equipped;
+    } catch (err) {
+      logAsyncError(siteId, 'cosmetics profile load', err);
+    }
+  }
+
+  function finalizeAuthWelcome(conn: ConnectedClient, nowMs: number): void {
+    if (!clients.has(conn) || conn.socket.readyState !== WebSocket.OPEN) return;
+
+    conn.trafficLayer = false;
+    sendTo(conn.socket, delta.buildWelcome(conn));
+
+    sendTo(conn.socket, {
+      type: 'phase',
+      phase: world.phase,
+      resumesAt:
+        world.phase === 'resuming'
+          ? nowMs + Math.round(world.resumeCountdown * 1000)
+          : undefined,
+    });
+
+    const healthMsg = brainScheduler.getBrainHealthMessage(
+      nowMs,
+      nlPipeline.getArmorBlocks1h(nowMs),
+    );
+    sendTo(conn.socket, healthMsg);
+
+    if (conn.isBot && clients.size > 4) {
+      delta.schedulePresenceBroadcast();
+    } else {
+      broadcast(delta.buildPresenceMessage());
+    }
+    lifecycle.scheduleHeartbeatFlush();
+  }
 
   function evictDriverToSpectator(
     clientId: string,
@@ -119,6 +178,7 @@ export function createWsHandler(
     } else if (v.human) {
       release(world, v.id);
     }
+    runMasteryTracker.clear(evictedVid);
 
     for (const c of clients) {
       if (!c.authenticated || c.clientId !== clientId) continue;
@@ -429,6 +489,7 @@ export function createWsHandler(
           }
           if (ticketRole === 'spectator') {
             removePlayerVehicle(world, conn.clientId);
+            runMasteryTracker.clear(ev.id);
           }
         }
       }
@@ -440,6 +501,7 @@ export function createWsHandler(
       countActiveDrivers(clients) < MAX_DRIVERS &&
       countClientDrivers(clients, conn.clientId) < MAX_DRIVERS_PER_CLIENT;
 
+    let spawnedHumanVid: string | null = null;
     if (canDrive) {
       const vehicle = spawnPlayerVehicle(world, {
         clientId: conn.clientId,
@@ -448,10 +510,15 @@ export function createWsHandler(
         ...(payload.runMode ? { runMode: payload.runMode, mode: payload.runMode } : {}),
       });
       if (vehicle) {
+        if (!vehicle.chassis) vehicle.chassis = 'counterbalance';
+        if (!vehicle.cosmetics) vehicle.cosmetics = { ...DEFAULT_COSMETIC_LOADOUT };
         applyCarryOverToVehicle(conn, vehicle, payload);
         conn.vid = vehicle.id;
         conn.role = 'driver';
         conn.playerId = vehicle.playerOpaqueId || `P${world.nextPlayerSeq}`;
+        if (!conn.isBot && !conn.externalAgent) {
+          spawnedHumanVid = vehicle.id;
+        }
       } else {
         conn.vid = null;
         conn.role = 'spectator';
@@ -463,30 +530,13 @@ export function createWsHandler(
       conn.playerId = `P${++world.nextPlayerSeq}`;
     }
 
-    conn.trafficLayer = false;
-    sendTo(conn.socket, delta.buildWelcome(conn));
-
-    sendTo(conn.socket, {
-      type: 'phase',
-      phase: world.phase,
-      resumesAt:
-        world.phase === 'resuming'
-          ? nowMs + Math.round(world.resumeCountdown * 1000)
-          : undefined,
-    });
-
-    const healthMsg = brainScheduler.getBrainHealthMessage(
-      nowMs,
-      nlPipeline.getArmorBlocks1h(nowMs),
-    );
-    sendTo(conn.socket, healthMsg);
-
-    if (conn.isBot && clients.size > 4) {
-      delta.schedulePresenceBroadcast();
+    if (spawnedHumanVid) {
+      void hydrateDriverCosmetics(conn, spawnedHumanVid).finally(() => {
+        finalizeAuthWelcome(conn, nowMs);
+      });
     } else {
-      broadcast(delta.buildPresenceMessage());
+      finalizeAuthWelcome(conn, nowMs);
     }
-    lifecycle.scheduleHeartbeatFlush();
     return true;
   }
 
@@ -678,9 +728,14 @@ export function createWsHandler(
                   : {}),
               });
               if (vehicle) {
+                if (!vehicle.chassis) vehicle.chassis = 'counterbalance';
+                if (!vehicle.cosmetics) vehicle.cosmetics = { ...DEFAULT_COSMETIC_LOADOUT };
                 applyCarryOverToVehicle(conn, vehicle, verified.payload);
                 conn.vid = vehicle.id;
                 conn.role = 'driver';
+                if (!conn.isBot && !conn.externalAgent) {
+                  await hydrateDriverCosmetics(conn, vehicle.id);
+                }
               }
             }
           }
@@ -942,6 +997,156 @@ export function createWsHandler(
         conn.lastHumanActivityAt = nowMs;
         setDriverRunMode(world, conn.clientId, msg.mode);
         delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+        break;
+      }
+
+      case 'setChassis': {
+        const parsed = SetChassisMessageSchema.safeParse(msg);
+        if (!parsed.success) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_message',
+            message: parsed.error.issues[0]?.message || 'Invalid forklift chassis.',
+          });
+          break;
+        }
+        const v =
+          conn.role === 'driver' && conn.vid
+            ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+            : null;
+        if (!v || conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'no_active_vehicle',
+            message: 'Only active human drivers can change forklift chassis.',
+          });
+          break;
+        }
+        const runMode = v.runMode ?? 'blitz';
+        const lockedMidBlitz =
+          isTimedRun(runMode) && (v.runStartedAt !== null || Boolean(v.runFinished));
+        if (lockedMidBlitz) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'chassis_locked_mid_run',
+            message:
+              'Forklift chassis can only be changed before the Blitz clock starts or in Free Range.',
+          });
+          break;
+        }
+        conn.lastHumanActivityAt = nowMs;
+        v.chassis = parsed.data.chassis;
+        v.type = chassisToVehicleType(parsed.data.chassis);
+        delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+        break;
+      }
+
+      case 'setCosmetics': {
+        if (conn.isBot || conn.externalAgent) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'cosmetics_human_only',
+            message: 'Cosmetics are only available to human drivers.',
+          });
+          break;
+        }
+        const parsed = SetCosmeticsMessageSchema.safeParse(msg);
+        if (!parsed.success) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_message',
+            message: parsed.error.issues[0]?.message || 'Invalid cosmetics loadout.',
+          });
+          break;
+        }
+        conn.lastHumanActivityAt = nowMs;
+        let profile;
+        try {
+          profile = await persistence.getPlayerStats(conn.clientId);
+        } catch (err) {
+          logAsyncError(siteId, 'cosmetics unlock check', err);
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'cosmetics_unavailable',
+            message: 'Could not verify unlocked cosmetics right now.',
+          });
+          break;
+        }
+        const { loadout } = validateAndSanitizeCosmetics(parsed.data.cosmetics, profile);
+        conn.cosmeticsSetByClient = true;
+        const v = conn.vid
+          ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+          : world.vehicles.find(
+              (x) =>
+                x.human &&
+                (x.ownerClientId === conn.clientId || x.controlledByClientId === conn.clientId),
+            );
+        if (v) {
+          v.cosmetics = loadout;
+        }
+        void persistEquippedCosmetics(persistence, conn.clientId, loadout, {
+          name: conn.name,
+          siteId,
+          nowMs,
+        }).catch((err) => logAsyncError(siteId, 'cosmetics persist', err));
+        if (v) {
+          delta.broadcastDelta(pendingEvents.splice(0), true, nowMs);
+        }
+        break;
+      }
+
+      case 'honk': {
+        const parsed = HonkMessageSchema.safeParse(msg);
+        if (!parsed.success) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'invalid_message',
+            message: 'Invalid honk message.',
+          });
+          break;
+        }
+        const v =
+          conn.role === 'driver' && conn.vid
+            ? world.vehicles.find((x) => x.id === conn.vid && x.human)
+            : null;
+        if (!v) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'no_active_vehicle',
+            message: 'Take the wheel of a vehicle before honking.',
+          });
+          break;
+        }
+        const prevHonk = lastHonkAtMs.get(conn.clientId);
+        if (prevHonk !== undefined && nowMs - prevHonk < HONK_COOLDOWN_MS) {
+          sendTo(conn.socket, {
+            type: 'error',
+            code: 'rate_limited',
+            message: 'Horn cooldown active (1 honk per 2 seconds).',
+          });
+          break;
+        }
+        if (lastHonkAtMs.size > 1000) {
+          for (const [cid, ts] of lastHonkAtMs.entries()) {
+            if (nowMs - ts >= HONK_COOLDOWN_MS) lastHonkAtMs.delete(cid);
+          }
+        }
+        lastHonkAtMs.set(conn.clientId, nowMs);
+        conn.lastHumanActivityAt = nowMs;
+        v.honkAt = world.t;
+        const horn = v.cosmetics?.horn ?? DEFAULT_COSMETIC_LOADOUT.horn;
+        const honkEvent: SimEvent = {
+          t: world.t,
+          type: 'honk',
+          kind: 'honk',
+          text: `${v.driver || v.id} honked (${horn})`,
+          vid: v.id,
+          horn,
+        };
+        world.events.push(honkEvent);
+        if (world.events.length > 300) world.events.shift();
+        for (const fn of world.listeners) fn(honkEvent);
+        delta.broadcastDelta(pendingEvents.splice(0), false, nowMs);
         break;
       }
 
@@ -1543,6 +1748,9 @@ export function createWsHandler(
               );
             }
             removePlayerVehicle(world, conn.clientId);
+            if (v) {
+              runMasteryTracker.clear(v.id);
+            }
             if (conn.externalAgent) {
               recentExternalDisconnects.set(conn.clientId, Date.now());
             }

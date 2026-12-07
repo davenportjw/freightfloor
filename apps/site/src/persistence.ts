@@ -5,6 +5,7 @@ import {
   GEMINI_DECISION_1_PRICE_PER_M_TOKENS,
   GEMINI_DECISION_MODEL,
   GEMINI_FLASH_LITE_PRICE_PER_M_TOKENS,
+  type CosmeticLoadout,
   type DailyScoreDoc,
   type DecisionKind,
   type Phase,
@@ -80,9 +81,29 @@ export interface PlayerProfileDoc {
   /** Best pallets-per-real-minute of a run (sim `computeDriverPpm`). */
   ppm?: number;
   shiftsPlayed: number;
+  /** Lifetime zero-incident completed human runs (`runIncidents === 0 && runDeliveries > 0`). */
+  cleanShifts?: number;
+  /** Lifetime best delivery streak across runs. */
+  bestStreak?: number;
+  /** Lifetime Perfect Rack Lifts completed. */
+  perfectLifts?: number;
+  /** Lifetime near-miss boosts earned. */
+  nearMisses?: number;
+  /** Lifetime express cross-docks completed. */
+  crossDocks?: number;
+  /** Lifetime floor crises completed while actively driving. */
+  crisesCompleted?: number;
+  /** Stored Floor Trial stars earned across trial levels. */
+  trialStars?: number;
+  /** Canonical base site IDs (e.g. `den-1`, `slc-2`, `phx-3`, `abq-4`) completed with >= 3 deliveries in a run. */
+  sitesCompleted?: string[];
+  /** Server-sanitized equipped cosmetic loadout. */
+  equippedCosmetics?: CosmeticLoadout;
   lastSiteId: SiteId;
   updatedAt: number;
 }
+
+export type PlayerProfile = PlayerProfileDoc;
 
 export interface DecisionJournalEntry {
   id: string;
@@ -197,6 +218,12 @@ export interface PersistenceStore {
   getHallOfFame(limit?: number): Promise<HallOfFameEntry[]>;
   upsertPlayerStats(stats: PlayerProfileDoc): Promise<void>;
   getPlayerStats(clientId: string): Promise<PlayerProfileDoc | null>;
+  /** Persist a server-sanitized cosmetic loadout onto `players/{clientId}` without clobbering lifetime stats. */
+  savePlayerCosmetics?(
+    clientId: string,
+    cosmetics: CosmeticLoadout,
+    nowMs?: number,
+  ): Promise<void>;
   appendDecisionJournal(siteId: SiteId, entry: DecisionJournalEntry): Promise<void>;
   appendArmorJournal(siteId: SiteId, entry: ArmorJournalEntry): Promise<void>;
   getJournal(
@@ -380,12 +407,48 @@ export class InMemoryPersistenceStore implements PersistenceStore {
   }
 
   async upsertPlayerStats(stats: PlayerProfileDoc): Promise<void> {
-    this.players.set(stats.clientId, { ...stats });
+    this.players.set(stats.clientId, {
+      ...stats,
+      ...(stats.sitesCompleted ? { sitesCompleted: [...stats.sitesCompleted] } : {}),
+      ...(stats.equippedCosmetics ? { equippedCosmetics: { ...stats.equippedCosmetics } } : {}),
+    });
   }
 
   async getPlayerStats(clientId: string): Promise<PlayerProfileDoc | null> {
     const doc = this.players.get(clientId);
-    return doc ? { ...doc } : null;
+    if (!doc) return null;
+    return {
+      ...doc,
+      ...(doc.sitesCompleted ? { sitesCompleted: [...doc.sitesCompleted] } : {}),
+      ...(doc.equippedCosmetics ? { equippedCosmetics: { ...doc.equippedCosmetics } } : {}),
+    };
+  }
+
+  async savePlayerCosmetics(
+    clientId: string,
+    cosmetics: CosmeticLoadout,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    const existing = this.players.get(clientId);
+    if (existing) {
+      this.players.set(clientId, {
+        ...existing,
+        equippedCosmetics: { ...cosmetics },
+        updatedAt: nowMs,
+      });
+      return;
+    }
+    this.players.set(clientId, {
+      clientId,
+      name: '',
+      isBot: false,
+      totalDeliveries: 0,
+      totalScore: 0,
+      shiftsPlayed: 0,
+      equippedCosmetics: { ...cosmetics },
+      lastSiteId: 'den-1',
+      updatedAt: nowMs,
+    });
   }
 
   async recordDailyScore(doc: DailyScoreDoc): Promise<boolean> {
@@ -636,6 +699,25 @@ export class CloudPersistenceStore implements PersistenceStore {
     const doc = await this.db.collection(this.colName('players')).doc(clientId).get();
     if (!doc.exists) return null;
     return doc.data() as PlayerProfileDoc;
+  }
+
+  async savePlayerCosmetics(
+    clientId: string,
+    cosmetics: CosmeticLoadout,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    await this.fallback.savePlayerCosmetics(clientId, cosmetics, nowMs);
+    await this.db
+      .collection(this.colName('players'))
+      .doc(clientId)
+      .set(
+        {
+          clientId,
+          equippedCosmetics: { ...cosmetics },
+          updatedAt: nowMs,
+        },
+        { merge: true },
+      );
   }
 
   async recordDailyScore(doc: DailyScoreDoc): Promise<boolean> {

@@ -24,6 +24,7 @@ import {
   type A2uiScreenMessage,
   type DispatchersCallMinigame,
   type DispatchersCallRevealMessage,
+  type FloorCrisisKind,
 } from '@warehouse/protocol';
 import {
   BLITZ_DURATION_MIN,
@@ -113,6 +114,13 @@ const MODE_LABELS: Record<NonNullable<DispatchParams['mode']>, string> = {
 // Telemetry + prompt (numeric / enum only — never player text)
 // ---------------------------------------------------------------------------
 
+export interface ActiveCrisisTelemetry {
+  kind: FloorCrisisKind;
+  targetBays: string[];
+  leftMin: number;
+  multiplier: number;
+}
+
 export interface DispatchersCallTelemetry {
   situation: DispatchersCallSituation;
   runElapsedMin: number;
@@ -125,6 +133,8 @@ export interface DispatchersCallTelemetry {
   bays: Array<{ id: string; load: number; cap: number; departing: boolean }>;
   /** Bay ids the model may target (existing, dispatchable bays plus `auto`). */
   targetBays: string[];
+  /** Live mid-shift floor crisis when active on the shard (null when calm). */
+  activeCrisis: ActiveCrisisTelemetry | null;
 }
 
 export function buildDispatchersCallTelemetry(
@@ -145,6 +155,15 @@ export function buildDispatchersCallTelemetry(
     .map((b) => ({ id: b.id, load: b.load, cap: b.cap, departing: w.t < b.departUntil }));
   const started = v.runStartedAt ?? w.t;
   const ends = v.runEndsAt ?? started + BLITZ_DURATION_MIN;
+  const liveCrisis =
+    w.activeCrisis && w.activeCrisis.endsAt > w.t
+      ? {
+          kind: w.activeCrisis.kind,
+          targetBays: w.activeCrisis.targetBays.filter((id) => allowed.has(id)),
+          leftMin: Math.max(0, Math.round((w.activeCrisis.endsAt - w.t) * 10) / 10),
+          multiplier: Math.round(w.activeCrisis.multiplier * 100) / 100,
+        }
+      : null;
   return {
     situation,
     runElapsedMin: Math.round((w.t - started) * 10) / 10,
@@ -155,6 +174,7 @@ export function buildDispatchersCallTelemetry(
     openByZone,
     bays,
     targetBays: [...bays.map((b) => b.id), 'auto'],
+    activeCrisis: liveCrisis,
   };
 }
 
@@ -164,6 +184,7 @@ export const DISPATCHERS_CALL_SYSTEM_INSTRUCTION = [
   `Rules: question <= ${DISPATCHERS_CALL_QUESTION_MAX} chars; 2 or 3 options; each option label <= ${DISPATCHERS_CALL_LABEL_MAX} chars;`,
   'each option is a concrete, meaningfully different dispatch (sourceZone, targetBay, priority, count, mode) that addresses the situation;',
   `count is 1-${DISPATCH_MAX_COUNT}; targetBay must be one of the listed target bays;`,
+  'when activeCrisis is live (not none), factor its kind, targetBays, multiplier, and time left into your question, options, and pick;',
   `geminiPick is the 0-based index of the option you would choose; reason <= ${DISPATCHERS_CALL_REASON_MAX} chars explains your pick.`,
   'Return JSON only. Plain words, no markdown, no URLs.',
 ].join(' ');
@@ -419,8 +440,12 @@ export function renderDispatchersCallPrompt(
     (c) =>
       `candidate_${c.idx}: label="${c.label}" sourceZone=${c.action.sourceZone} targetBay=${c.action.targetBay} priority=${c.action.priority} count=${c.action.count} mode=${c.action.mode}`,
   );
+  const crisisLine = t.activeCrisis
+    ? `activeCrisis kind=${t.activeCrisis.kind} targetBays=${t.activeCrisis.targetBays.length > 0 ? t.activeCrisis.targetBays.join(',') : 'none'} left=${t.activeCrisis.leftMin}min multiplier=${t.activeCrisis.multiplier}x`
+    : 'activeCrisis=none';
   const lines = [
     `situation=${s.kind}`,
+    crisisLine,
     `spills=${s.spills} openP0=${s.openP0} hazmatOpen=${s.hazmatOpen} dockPutawayOpen=${s.dockOpen}`,
     `fullestLoadingBay=${s.bayId ?? 'none'} load=${s.bayLoad}/${s.bayCap}`,
     `run elapsed=${t.runElapsedMin}min left=${t.runLeftMin}min pts=${t.runPts} delivered=${t.runDeliveries} onTime=${t.runOnTime}`,
@@ -759,8 +784,19 @@ export type DispatchersCallReveal = DispatchersCallRevealMessage;
 
 export const DISPATCHERS_CALL_OPTION_PREFIX = 'dc-opt-';
 
-function situationPills(s: DispatchersCallSituation): DispatchersCallScreen['telemetry'] {
+function situationPills(
+  s: DispatchersCallSituation,
+  activeCrisis?: ActiveCrisisTelemetry | null,
+): DispatchersCallScreen['telemetry'] {
   const pills: DispatchersCallScreen['telemetry'] = [];
+  if (activeCrisis) {
+    pills.push({
+      id: 'crisis',
+      label: 'Crisis',
+      value: `${activeCrisis.kind} · ${Math.ceil(activeCrisis.leftMin)}s`,
+      tone: 'amber',
+    });
+  }
   if (s.spills > 0) pills.push({ id: 'spills', label: 'Spills', value: String(s.spills), tone: 'red' });
   if (s.openP0 > 0) pills.push({ id: 'p0', label: 'Open P0', value: String(s.openP0), tone: 'red' });
   if (s.bayId && s.bayCap > 0) {
@@ -781,6 +817,7 @@ export function buildDispatchersCallScreen(
   situation: DispatchersCallSituation,
   proposal: DispatchersCallProposal,
   deadlineT: number,
+  activeCrisis?: ActiveCrisisTelemetry | null,
 ): DispatchersCallScreen {
   const options = proposal.options.map((o) => ({
     idx: o.idx,
@@ -793,7 +830,7 @@ export function buildDispatchersCallScreen(
     screenId: id,
     title: DISPATCHERS_CALL_SCREEN_TITLE,
     subtitle: proposal.question,
-    telemetry: situationPills(situation),
+    telemetry: situationPills(situation, activeCrisis),
     selectors: [],
     presets: options.map((o) => ({
       id: `${DISPATCHERS_CALL_OPTION_PREFIX}${o.idx}`,
@@ -998,6 +1035,7 @@ export class DispatchersCallCoordinator {
       live,
       proposal,
       Math.round((state.offeredAt + DISPATCHERS_CALL_PICK_MIN) * 10) / 10,
+      telemetry.activeCrisis,
     );
     this.opts.onOffer?.({
       vid: v.id,

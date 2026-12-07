@@ -17,6 +17,7 @@ import {
   type World,
 } from '@warehouse/sim';
 import { InMemoryPersistenceStore } from './persistence.js';
+import { RunMasteryTracker } from './cosmetics.js';
 import { createPublicIdMapper } from './public-id.js';
 import { FacilityGovernor } from './governance.js';
 import {
@@ -103,6 +104,10 @@ export {
   guideExtras,
   choiceStats,
   vehicleDetail,
+  drivingDepthVehicleFields,
+  orderTraitFields,
+  encodeOrderDelta,
+  encodeActiveCrisis,
   type VehicleDetail,
 } from './server/deltaEncoder.js';
 
@@ -284,8 +289,11 @@ export async function createSiteServer(
       onHealthBroadcast: (h) => broadcast(h),
     });
 
+  const runMasteryTracker = new RunMasteryTracker();
+
   world.listeners.push((ev) => {
     pendingEvents.push(ev);
+    runMasteryTracker.onSimEvent(world, ev);
   });
 
   const vertexDispatchersCallClient = new VertexDispatchersCallClient({
@@ -369,6 +377,7 @@ export async function createSiteServer(
     brainScheduler,
     nlPipeline,
     dispatchersCall,
+    runMasteryTracker,
     clients,
     recentExternalDisconnects,
     pendingEvents,

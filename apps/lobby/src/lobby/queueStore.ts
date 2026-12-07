@@ -2,6 +2,7 @@ import { Firestore } from '@google-cloud/firestore';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  CosmeticLoadoutSchema,
   isValidSiteId,
   QueueStatusSchema,
   SITE_IDS,
@@ -128,6 +129,59 @@ export class FirestoreLobbyStore implements LobbyStore {
     const snap = await this.db.collection(this.colName('players')).doc(clientId).get();
     const data = snap.exists ? (snap.data() ?? {}) : {};
     return typeof data.name === 'string' && data.name && !data.isBot ? data.name : null;
+  }
+
+  async getPlayerProfile(clientId: string): Promise<StoredPlayerDoc | null> {
+    const snap = await this.db.collection(this.colName('players')).doc(clientId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() ?? {};
+    const nonNeg = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+    const deliveries = nonNeg(data.totalDeliveries) ?? nonNeg(data.deliveries) ?? 0;
+    const points =
+      nonNeg(data.points) ?? nonNeg(data.lifetimePoints) ?? nonNeg(data.totalScore) ?? 0;
+    const lifetimePoints = nonNeg(data.lifetimePoints) ?? nonNeg(data.totalScore) ?? points;
+    const siteRaw = String(data.siteId || data.lastSiteId || '');
+    const parsedCosmetics = CosmeticLoadoutSchema.safeParse(data.equippedCosmetics);
+    const sitesCompleted = Array.isArray(data.sitesCompleted)
+      ? (data.sitesCompleted as unknown[]).filter((s): s is string => typeof s === 'string')
+      : undefined;
+    return {
+      clientId,
+      name: typeof data.name === 'string' && data.name ? data.name : 'Driver',
+      siteId: isValidSiteId(siteRaw) ? siteRaw : undefined,
+      points,
+      lifetimePoints,
+      ...(nonNeg(data.bestBlitzPts) !== undefined ? { bestBlitzPts: nonNeg(data.bestBlitzPts) } : {}),
+      ...(normalizePpm(data.ppm) !== undefined ? { ppm: normalizePpm(data.ppm) } : {}),
+      deliveries,
+      totalDeliveries: deliveries,
+      ...(nonNeg(data.shiftsPlayed) !== undefined ? { shiftsPlayed: nonNeg(data.shiftsPlayed) } : {}),
+      ...(nonNeg(data.cleanShifts) !== undefined ? { cleanShifts: nonNeg(data.cleanShifts) } : {}),
+      ...(nonNeg(data.bestStreak) !== undefined ? { bestStreak: nonNeg(data.bestStreak) } : {}),
+      ...(nonNeg(data.perfectLifts) !== undefined ? { perfectLifts: nonNeg(data.perfectLifts) } : {}),
+      ...(nonNeg(data.nearMisses) !== undefined ? { nearMisses: nonNeg(data.nearMisses) } : {}),
+      ...(nonNeg(data.crossDocks) !== undefined ? { crossDocks: nonNeg(data.crossDocks) } : {}),
+      ...(nonNeg(data.crisesCompleted) !== undefined
+        ? { crisesCompleted: nonNeg(data.crisesCompleted) }
+        : {}),
+      ...(nonNeg(data.trialStars) !== undefined ? { trialStars: nonNeg(data.trialStars) } : {}),
+      ...(sitesCompleted ? { sitesCompleted } : {}),
+      ...(parsedCosmetics.success ? { equippedCosmetics: parsedCosmetics.data } : {}),
+      isBot: Boolean(data.isBot),
+    };
+  }
+
+  async syncPlayerTrialStars(
+    clientId: string,
+    trialStars: number,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    if (!Number.isFinite(trialStars) || trialStars < 0) return;
+    await this.db
+      .collection(this.colName('players'))
+      .doc(clientId)
+      .set({ clientId, trialStars: Math.floor(trialStars), updatedAt: nowMs }, { merge: true });
   }
 
   private colName(base: string): string {
@@ -763,6 +817,42 @@ export class InMemoryLobbyStore implements LobbyStore {
   async getPlayerName(clientId: string): Promise<string | null> {
     const p = this.players.get(clientId);
     return p && p.name && !p.isBot ? p.name : null;
+  }
+
+  async getPlayerProfile(clientId: string): Promise<StoredPlayerDoc | null> {
+    const p = this.players.get(clientId);
+    if (!p) return null;
+    const { resumeTokenHash: _omit, ...safeDoc } = p;
+    return {
+      ...safeDoc,
+      ...(safeDoc.sitesCompleted ? { sitesCompleted: [...safeDoc.sitesCompleted] } : {}),
+      ...(safeDoc.equippedCosmetics ? { equippedCosmetics: { ...safeDoc.equippedCosmetics } } : {}),
+    };
+  }
+
+  async syncPlayerTrialStars(
+    clientId: string,
+    trialStars: number,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    if (!Number.isFinite(trialStars) || trialStars < 0) return;
+    const existing = this.players.get(clientId);
+    const stars = Math.floor(trialStars);
+    if (existing) {
+      this.players.set(clientId, {
+        ...existing,
+        trialStars: Math.max(existing.trialStars ?? 0, stars),
+        updatedAt: nowMs,
+      });
+    } else {
+      this.players.set(clientId, {
+        clientId,
+        name: '',
+        deliveries: 0,
+        trialStars: stars,
+        updatedAt: nowMs,
+      });
+    }
   }
 
   setDailyScore(dayKey: string, row: StoredDailyScore): void {
