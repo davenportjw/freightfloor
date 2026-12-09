@@ -49,10 +49,10 @@ class OfflineReferenceDecisionsTransport implements DecisionsApiTransport {
         // Score candidates heuristically from their factual description so offline runs pick realistically
         const scored = entries.map(([optKey, desc]) => {
           let w = 1;
-          if (/p0=1/.test(desc)) w += 3;
-          if (/rivalTarget=1/.test(desc)) w += 1.5;
-          if (/fill=7\/8/.test(desc)) w += 2.5;
-          if (/Choice reroute/.test(desc)) w += 2.5;
+          if (/\bP0\b|p0=1/.test(desc)) w += 3;
+          if (/\bRIV\b|rivalTarget=1/.test(desc)) w += 1.5;
+          if (/CLOSER\+5|fill=7\/8/.test(desc)) w += 2.5;
+          if (/^reroute:|Choice reroute/.test(desc)) w += 2.5;
           return { optKey, w };
         });
         const sum = scored.reduce((a, b) => a + b.w, 0);

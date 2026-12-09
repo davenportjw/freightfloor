@@ -83,6 +83,23 @@ export const PERSONA_RUBRICS: Readonly<Record<Archetype, string>> = {
     'Optimize shift standings, cross-site transfers, active skill-card completion goals, combo preservation, and adaptive speed/buffer/chargeAt tuning based on backlog and incidents.',
 };
 
+/**
+ * Compact per-archetype decision rules embedded once per request/batch in `gemini-decision-1` input.
+ * Keeps `PERSONA_RUBRICS` intact for `brain.ts` compatibility while cutting per-question token repetition.
+ */
+export const COMPACT_PERSONA_RULES: Readonly<Record<Archetype, string>> = {
+  Sprinter:
+    'P0/tight slack, close pickups, close near-full bays (+5), contest rival, fast spill detour.',
+  Steady:
+    'Open safe-slack orders, low congestion, Clean Shift safety; wait/detour spills, never push.',
+  Batcher:
+    'With cap>=2 pair 2 same-bay orders; favor trailer-closer bays and batch/reach cards.',
+  Opportunist:
+    'Highest pts, RET hazmat (+6), trailer-closer (+5), poach distant claims, snipe rival.',
+  Strategist:
+    'Optimize standings, xfers, active card goals, combo; tune pace/buffer/chargeAt to load.',
+};
+
 export type DecisionsAdcMode = 'vertex' | 'oauth-adc';
 
 export interface DecisionsAdcProbeResult {
@@ -559,41 +576,11 @@ const TACTICS_RUBRIC_GUIDANCE: Record<
   TacticsOption['param'],
   readonly [string, string, string, string, string]
 > = {
-  speed: [
-    'Cautious crawl: safest in heavy congestion or after crashes; lowest battery drain.',
-    'Conservative pace: prioritizes collision-free Clean Shift over raw trip speed.',
-    'Standard shift cruise: balanced throughput, aisle safety, and battery efficiency.',
-    'Brisk sprint: clears backlog and P0 surges faster when incident count is low.',
-    'Maximum overdrive: highest P0 & rival-race speed when aisles are clear and crash-free.',
-  ],
-  buffer: [
-    '1-tile tight buffer: aggressive close following through busy aisles; higher near-miss risk.',
-    '2-tile standard buffer: balanced spacing for normal warehouse traffic.',
-    '3-tile wide buffer: defensive spacing that prevents collisions in dense intersections.',
-    '4-tile maximum buffer: ultra-cautious yield distance after incidents or near-misses.',
-    '4-tile maximum buffer: ultra-cautious yield distance.',
-  ],
-  respect: [
-    'Low claim respect: aggressively poaches/contests soft claims and takes priority.',
-    'Moderate-low respect: yields occasionally while pressing urgent deliveries.',
-    'Balanced respect: cooperates with nearby fleet claims unless much closer.',
-    'High respect: honors soft claims and yields cleanly at aisle bottlenecks.',
-    'Full respect: strictly honors all teammate claims and yields right-of-way.',
-  ],
-  chargeAt: [
-    'Deep-cycle (10%): maximizes continuous floor uptime before pit-stopping.',
-    'Low threshold (~19%): runs long shifts, charging only when battery gets low.',
-    'Balanced threshold (~28%): charges comfortably between contract waves.',
-    'Conservative (~36%): keeps healthy battery reserve against Limp Mode.',
-    'Early top-off (45%): prioritizes Juice Saver / high-battery safety reserve.',
-  ],
-  batch: [
-    'Single-pallet (1): immediate point-to-point delivery with zero detour delay.',
-    'Two-pallet batching (2): pairs compatible same-bay orders to double drop throughput.',
-    'Two-pallet batching (2): pairs compatible same-bay orders.',
-    'Two-pallet batching (2): pairs compatible same-bay orders.',
-    'Two-pallet batching (2): pairs compatible same-bay orders.',
-  ],
+  speed: ['crawl/safest', 'conservative/clean', 'balanced cruise', 'brisk P0 sprint', 'max overdrive'],
+  buffer: ['1t tight/risky', '2t standard', '3t wide/safe', '4t max yield', '4t max yield'],
+  respect: ['low/poach', 'mod-low/press', 'balanced', 'high/yield', 'full/strict'],
+  chargeAt: ['10% deep', '19% low', '28% balanced', '36% safe', '45% early'],
+  batch: ['1 single/fast', '2 pair same-bay', '2 pair same-bay', '2 pair same-bay', '2 pair same-bay'],
 };
 
 function buildLinearRubricLevels(
@@ -606,7 +593,7 @@ function buildLinearRubricLevels(
   if (integer && maxVal - minVal <= 4) {
     const values: number[] = [];
     for (let v = Math.round(minVal); v <= Math.round(maxVal); v++) values.push(v);
-    const criteria = values.map((v, idx) => `${param}=${v}: ${hints[Math.min(idx, hints.length - 1)]}`);
+    const criteria = values.map((v, idx) => `${v}: ${hints[Math.min(idx, hints.length - 1)]}`);
     return { values, criteria };
   }
   const steps = 5;
@@ -615,34 +602,49 @@ function buildLinearRubricLevels(
     const raw = minVal + (i / (steps - 1)) * (maxVal - minVal);
     values.push(integer ? Math.round(raw) : Number(raw.toFixed(2)));
   }
-  const criteria = values.map((v, i) => `${param}=${v}: ${hints[i]}`);
+  const criteria = values.map((v, i) => `${v}: ${hints[i]}`);
   return { values, criteria };
 }
 
-function semanticOrderSignals(
+function sharedOrderFlags(o: ContractOption): string {
+  const f: string[] = [];
+  if (o.p0) f.push('P0');
+  if (o.slack <= 18) f.push('URG');
+  else if (o.slack <= 35) f.push('TIGHT');
+  if (o.bayLoad !== undefined && o.bayCap !== undefined && o.bayCap > 0) {
+    if (o.bayLoad >= o.bayCap - 1) f.push('CLOSER+5');
+    else if (o.bayLoad / o.bayCap >= 0.75) f.push('NEAR');
+  }
+  if (o.bay === 'RET') f.push('RET+6');
+  if (o.isTransfer) f.push('XFER');
+  return f.join(',') || '-';
+}
+
+function formatSharedOrderRow(o: ContractOption): string {
+  const fill =
+    o.bayLoad !== undefined && o.bayCap !== undefined ? `${o.bayLoad}/${o.bayCap}` : '-';
+  const clm = o.claimant && o.claimant !== 'none' ? o.claimant : '-';
+  return `${o.orderId}|${o.bay}|${fill}|${o.zone ?? o.district}|${o.slack}|${o.value}|${clm}|${sharedOrderFlags(o)}`;
+}
+
+function compactCriteriaOrderDesc(
   o: ContractOption,
   bayCounts: ReadonlyMap<string, number>,
   activeGoals: readonly string[] | undefined,
 ): string {
   const tags: string[] = [];
-  if (o.p0) tags.push('P0_CRITICAL');
-  if (o.slack <= 18) tags.push('DEADLINE_IMMINENT');
-  else if (o.slack <= 35) tags.push('TIGHT_SLACK');
-  else tags.push('SAFE_SLACK');
-
-  if (o.distance <= 10) tags.push('VERY_CLOSE');
-  else if (o.distance <= 22) tags.push('MEDIUM_DIST');
-  else tags.push('LONG_HAUL');
-
-  if (o.bayLoad !== undefined && o.bayCap !== undefined && o.bayCap > 0) {
-    if (o.bayLoad >= o.bayCap - 1) tags.push('CLOSES_TRAILER_PLUS_5');
-    else if (o.bayLoad / o.bayCap >= 0.75) tags.push('BAY_NEAR_FULL');
+  if (o.p0) tags.push('P0');
+  if (o.slack <= 18) tags.push('URG');
+  else if (o.slack <= 35) tags.push('TIGHT');
+  if (o.bayLoad !== undefined && o.bayCap !== undefined && o.bayCap > 0 && o.bayLoad >= o.bayCap - 1) {
+    tags.push('CLOSER+5');
   }
-  if (o.bay === 'RET') tags.push('RET_CONTAINMENT_PLUS_6');
-  if ((bayCounts.get(o.bay) ?? 0) >= 2) tags.push('SAME_BAY_BATCH_PAIRABLE');
-  if (o.claimant && o.claimant !== 'none') tags.push(`CLAIMED_BY_${o.claimant}_POACH`);
-  else tags.push('UNCLAIMED_OPEN');
-  if (o.isRivalTarget) tags.push('CONTESTS_RIVAL');
+  if (o.bay === 'RET') tags.push('RET+6');
+  if (o.isTransfer) tags.push('XFER');
+  if ((bayCounts.get(o.bay) ?? 0) >= 2) tags.push('PAIR');
+  if (o.claimant && o.claimant !== 'none') tags.push(`CLM:${o.claimant}`);
+  if (o.isRivalTarget) tags.push('RIV');
+  if (o.congestion > 0) tags.push(`cg${o.congestion}`);
 
   if (activeGoals?.length) {
     const zone = (o.zone ?? '').toUpperCase();
@@ -654,13 +656,20 @@ function semanticOrderSignals(
       if (g.startsWith(`route(${zone}->${o.bay}):`)) return true;
       return false;
     });
-    if (matchesGoal) tags.push('ADVANCES_ACTIVE_CARD');
+    if (matchesGoal) tags.push('GOAL');
   }
-  return tags.join(',');
+  return `#${o.orderId} ${o.bay} d${o.distance} slk${o.slack} ${o.value}pt${tags.length ? ` [${tags.join(',')}]` : ''}`;
+}
+
+export interface BuildDecisionQuestionsOptions {
+  /** When true, caller hoisted the persona legend into a shared batch header. */
+  omitPersonaRule?: boolean;
+  /** When true, caller hoisted deduplicated candidate orders into a shared batch header. */
+  omitSharedOrdersTable?: boolean;
 }
 
 /**
- * Compiles one `DecisionRequest` into a numeric context block and closed-set
+ * Compiles one `DecisionRequest` into a compact numeric context block and closed-set
  * `gemini-decision-1` questions (`choice`, `noul`, `score`).
  * Enforces `assertNoUntrustedText` across the context block, instructions, and criteria.
  */
@@ -669,54 +678,65 @@ export function buildDecisionQuestionsForRequest(
   req: DecisionRequest,
   keyPrefix = 'q',
   extraUntrustedStrings: readonly string[] = [],
+  opts?: BuildDecisionQuestionsOptions,
 ): CompiledDecisionQuestions {
   const ctx = req.context;
   const pfx = safePrefix(keyPrefix);
-  const rubric = PERSONA_RUBRICS[ctx.persona];
   const vehicle = world.vehicles.find((x) => x.id === req.agentId);
   const dirLine = formatDirectiveLine(vehicle);
 
-  const headerLines = [
-    `[${req.id}] agent=${ctx.agentId} persona=${ctx.persona} vehicle=${ctx.vehicleType} tile=(${ctx.tile.x},${ctx.tile.y}) battery=${Math.round(ctx.battery)}% cap=${ctx.capacity} cargo=${ctx.cargoCount} combo=${ctx.combo ?? 1}`,
-    `standings: pts=${Math.round(ctx.shiftPts)} shipped=${ctx.shiftShipped} incidents=${ctx.incidents} nearMisses=${ctx.nearMisses} difficulty=${ctx.difficulty}${ctx.rivalScoreGap != null ? ` rivalGap=${ctx.rivalScoreGap >= 0 ? `+${ctx.rivalScoreGap}` : ctx.rivalScoreGap}` : ''}`,
-    ...(ctx.activeGoals?.length ? [`activeGoals: ${ctx.activeGoals.join(', ')}`] : []),
-    ...(dirLine ? [`activeDirective: ${dirLine}`] : []),
-  ];
+  const headerLines: string[] = [];
+  if (!opts?.omitPersonaRule) {
+    headerLines.push(`role ${ctx.persona}: ${COMPACT_PERSONA_RULES[ctx.persona]}`);
+  }
+  const comboPart = (ctx.combo ?? 1) > 1 ? ` cmb=${ctx.combo}` : '';
+  const gapPart =
+    ctx.rivalScoreGap != null
+      ? ` gap=${ctx.rivalScoreGap >= 0 ? `+${ctx.rivalScoreGap}` : ctx.rivalScoreGap}`
+      : '';
+  headerLines.push(
+    `[${req.id}] ${ctx.agentId} ${ctx.persona} ${ctx.vehicleType} bat=${Math.round(ctx.battery)}% cap=${ctx.capacity} cargo=${ctx.cargoCount}${comboPart} pts=${Math.round(ctx.shiftPts)} shp=${ctx.shiftShipped} inc=${ctx.incidents} nm=${ctx.nearMisses}${gapPart}`,
+  );
+  if (ctx.activeGoals?.length) {
+    headerLines.push(`goals: ${ctx.activeGoals.join(', ')}`);
+  }
+  if (dirLine) {
+    headerLines.push(`dir: ${dirLine}`);
+  }
 
   const questions: Decisions.CreateDecisionRequest['questions'] = {};
 
   if (req.kind === 'contract') {
-    const opts = req.options as ContractOption[];
+    const contractOpts = req.options as ContractOption[];
     const criteria: Record<string, string> = {};
-    const orderLines: string[] = [];
     const bayCounts = new Map<string, number>();
 
-    for (const o of opts) {
+    for (const o of contractOpts) {
       bayCounts.set(o.bay, (bayCounts.get(o.bay) ?? 0) + 1);
     }
 
-    for (const o of opts) {
-      const bayFill =
-        o.bayLoad !== undefined && o.bayCap !== undefined ? `${o.bayLoad}/${o.bayCap}` : 'n/a';
-      const signals = semanticOrderSignals(o, bayCounts, ctx.activeGoals);
-      const desc = `Order ${o.orderId} [${signals}]: bay=${o.bay} (fill=${bayFill}) zone=${o.zone ?? o.district} district=${o.district} dist=${o.distance} slackMin=${o.slack} val=${o.value} p0=${o.p0 ? 1 : 0} xfer=${o.isTransfer ? 1 : 0} cong=${o.congestion} claimant=${o.claimant ?? 'none'} rivalTarget=${o.isRivalTarget ? 1 : 0}.`;
-      criteria[String(o.orderId)] = desc;
-      orderLines.push(`- ${desc}`);
+    if (!opts?.omitSharedOrdersTable && contractOpts.length > 0) {
+      headerLines.push(
+        'orders(id|bay|fill|z|slk|val|clm|flg):',
+        ...contractOpts.map(formatSharedOrderRow),
+      );
     }
 
-    headerLines.push('candidateOrders:', ...orderLines);
+    for (const o of contractOpts) {
+      criteria[String(o.orderId)] = compactCriteriaOrderDesc(o, bayCounts, ctx.activeGoals);
+    }
 
-    if (opts.length >= 2) {
+    if (contractOpts.length >= 2) {
       questions[`${pfx}primary`] = {
         type: 'choice',
-        instructions: `For [${req.id}] (${ctx.persona}: ${rubric}), which single orderId from [${req.id}]'s candidateOrders should vehicle ${ctx.agentId} claim first?`,
+        instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): best first order to claim?`,
         criteria,
       };
-    } else if (opts.length === 1) {
+    } else if (contractOpts.length === 1) {
       // Choice requires >=2 options per Decisions API limits; single candidate uses a noul confirmation.
       questions[`${pfx}single`] = {
         type: 'noul',
-        instructions: `For [${req.id}] (${ctx.persona}), is order ${opts[0].orderId} viable to claim right now?`,
+        instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): claim ${criteria[String(contractOpts[0].orderId)]}?`,
       };
     }
 
@@ -725,12 +745,10 @@ export function buildDecisionQuestionsForRequest(
     if (canBatchSameBay) {
       questions[`${pfx}batch`] = {
         type: 'noul',
-        instructions: `For [${req.id}] (${ctx.persona}: ${rubric}), should vehicle ${ctx.agentId} pair a second compatible same-bay order from [${req.id}]'s candidateOrders on this trip?`,
+        instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): pair a 2nd same-bay order?`,
         criteria: {
-          true_description:
-            'Vehicle has capacity >= 2, sufficient slack/battery, and batching two same-bay pallets improves throughput.',
-          false_description:
-            'Single-pallet urgent sprint is safer due to tight P0 slack, low battery, or persona preference.',
+          true_description: 'Batch 2 same-bay pallets.',
+          false_description: 'Single-pallet sprint.',
         },
       };
     }
@@ -739,50 +757,47 @@ export function buildDecisionQuestionsForRequest(
     const validOpts = rawOpts.filter(
       (o) => !(o.choice === 'reroute' && o.detourLen === null),
     );
-    const opts = validOpts.length > 0 ? validOpts : rawOpts;
+    const hazardOpts = validOpts.length > 0 ? validOpts : rawOpts;
     const criteria: Record<string, string> = {};
-    for (const o of opts) {
+    for (const o of hazardOpts) {
       criteria[o.choice] =
-        `Choice ${o.choice}: detourTiles=${o.detourLen ?? 'none'}, spillClearsInMin=${o.timeLeft}, skidRisk=${o.skidRisk}.`;
+        `${o.choice}: detour=${o.detourLen ?? 'no'} clear=${o.timeLeft}m risk=${o.skidRisk}`;
     }
-    headerLines.push(
-      `hazard: spill #${ctx.hazardId ?? 0} at (${ctx.hazardTile?.x ?? 0},${ctx.hazardTile?.y ?? 0}) slackMin=${ctx.slack ?? 'none'}`,
-      ...Object.values(criteria).map((c) => `- ${c}`),
-    );
+    headerLines.push(`spill #${ctx.hazardId ?? 0} slack=${ctx.slack ?? '-'}`);
     questions[`${pfx}hazard`] = {
       type: 'choice',
-      instructions: `For [${req.id}] (${ctx.persona}: ${rubric}), which hazard action should vehicle ${ctx.agentId} take for spill #${ctx.hazardId ?? 0}?`,
+      instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): best spill action?`,
       criteria,
     };
   } else if (req.kind === 'cards') {
-    const opts = (req.options as CardOption[]).filter(
+    const cardOpts = (req.options as CardOption[]).filter(
       (o) => !HUMAN_ONLY_CARD_TYPES.has(o.cardType),
     );
     headerLines.push(
-      'offeredCards:',
-      ...opts.map((o) => {
+      'cards(id|type|rar|pts|goal|perk|title):',
+      ...cardOpts.map((o) => {
         const perk =
           o.perk && Object.keys(o.perk).length
-            ? ` perk=${Object.entries(o.perk)
+            ? Object.entries(o.perk)
                 .map(([k, n]) => `${k}:${n}`)
-                .join(',')}`
-            : '';
-        return `- id=${o.id} type=${o.cardType} rarity=${o.rarity ?? 'common'} pts=${o.pts} goal=${o.goal}${perk} title="${o.title}"`;
+                .join(',')
+            : '-';
+        return `${o.id}|${o.cardType}|${o.rarity ?? 'common'}|${o.pts}|${o.goal}|${perk}|${o.title}`;
       }),
     );
-    opts.forEach((o, idx) => {
+    cardOpts.forEach((o, idx) => {
       questions[`${pfx}card_${idx}`] = {
         type: 'noul',
-        instructions: `For [${req.id}] (${ctx.persona}: ${rubric}), should vehicle ${ctx.agentId} keep shift card ${o.id} (${o.title}, type=${o.cardType}, rarity=${o.rarity ?? 'common'}, pts=${o.pts}, goal=${o.goal})?`,
+        instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): keep card ${o.id}?`,
       };
     });
   } else {
     // tactics: 5 linear rubric score questions
-    const opts = req.options as TacticsOption[];
+    const tacticsOpts = req.options as TacticsOption[];
     headerLines.push(
-      `currentTactics: ${opts.map((o) => `${o.param}=${o.current}[${o.min}..${o.max}]`).join(' ')}`,
+      `tactics: ${tacticsOpts.map((o) => `${o.param}=${o.current}[${o.min}..${o.max}]`).join(' ')}`,
     );
-    for (const o of opts) {
+    for (const o of tacticsOpts) {
       const protoBounds = TACTICS_PROTOCOL_BOUNDS[o.param];
       const minVal = Math.max(o.min, protoBounds.min);
       const maxVal = Math.min(o.max, protoBounds.max);
@@ -794,7 +809,7 @@ export function buildDecisionQuestionsForRequest(
       );
       questions[`${pfx}tac_${o.param}`] = {
         type: 'score',
-        instructions: `For [${req.id}] (${ctx.persona}: ${rubric}), rate the optimal ${o.param} setting for vehicle ${ctx.agentId} given its shift metrics and incidents.`,
+        instructions: `[${req.id}] ${ctx.agentId} (${ctx.persona}): optimal ${o.param}?`,
         criteria,
       };
     }
@@ -1098,7 +1113,36 @@ export class GeminiDecisionsBatchClient implements BrainModelClient {
       .filter((b) => !b.isTransferBay && b.cap > 0)
       .map((b) => `${b.id}:${b.load}/${b.cap}`)
       .join(' ');
-    const sharedFloorHeader = `warehouseFloor t=${Math.round(world.t * 10) / 10} difficulty=${world.difficulty} openOrders=${world.orders.filter((o) => o.state === 'open').length} openP0=${openP0} spills=${world.spills.length} bays=[${baySummary}]`;
+    const sharedFloorLines = [
+      `floor t=${Math.round(world.t * 10) / 10} diff=${world.difficulty} open=${world.orders.filter((o) => o.state === 'open').length} p0=${openP0} spills=${world.spills.length} bays=[${baySummary}]`,
+    ];
+
+    // Hoist deduplicated persona rules and candidate orders once per batch.
+    const usedPersonas = new Set<Archetype>();
+    const sharedOrders = new Map<number, ContractOption>();
+    for (const req of requests) {
+      usedPersonas.add(req.context.persona);
+      if (req.kind === 'contract') {
+        for (const o of req.options as ContractOption[]) {
+          if (!sharedOrders.has(o.orderId)) {
+            sharedOrders.set(o.orderId, o);
+          }
+        }
+      }
+    }
+    if (usedPersonas.size > 0) {
+      sharedFloorLines.push(
+        'roles:',
+        ...[...usedPersonas].map((p) => `${p}: ${COMPACT_PERSONA_RULES[p]}`),
+      );
+    }
+    if (sharedOrders.size > 0) {
+      sharedFloorLines.push(
+        'orders(id|bay|fill|z|slk|val|clm|flg):',
+        ...[...sharedOrders.values()].map(formatSharedOrderRow),
+      );
+    }
+    const sharedFloorHeader = sharedFloorLines.join('\n');
     assertNoUntrustedText(sharedFloorHeader, untrusted);
 
     const blocks: string[] = [sharedFloorHeader];
@@ -1108,7 +1152,10 @@ export class GeminiDecisionsBatchClient implements BrainModelClient {
     requests.forEach((req, idx) => {
       const pfx = `r${idx}`;
       prefixes.set(req.id, pfx);
-      const compiled = buildDecisionQuestionsForRequest(world, req, pfx, extraUntrustedStrings);
+      const compiled = buildDecisionQuestionsForRequest(world, req, pfx, extraUntrustedStrings, {
+        omitPersonaRule: true,
+        omitSharedOrdersTable: true,
+      });
       blocks.push(compiled.contextBlock);
       Object.assign(allQuestions, compiled.questions);
     });
@@ -1116,7 +1163,7 @@ export class GeminiDecisionsBatchClient implements BrainModelClient {
     const res = await this.transport.create(
       {
         model: this.model,
-        input: blocks.join('\n\n'),
+        input: blocks.join('\n'),
         questions: allQuestions,
       },
       AbortSignal.timeout(BRAIN_CALL_TIMEOUT_MS),

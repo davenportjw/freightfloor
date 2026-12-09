@@ -297,6 +297,14 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     const budget = await persistence.getBudget();
     expect(budget.agentTokensOut).toBe(0);
     expect(budget.agentCalls).toBe(1);
+
+    // Compact batch encoding hoists deduplicated orders and persona rules once into shared input.
+    const batchInput = String(transport.calls[0]!.input);
+    expect(batchInput.match(/orders\(id\|bay\|fill\|z\|slk\|val\|clm\|flg\):/g)).toHaveLength(1);
+    expect(batchInput.match(/^roles:$/gm)).toHaveLength(1);
+    for (const q of Object.values(transport.calls[0]!.questions)) {
+      expect(q.instructions.length).toBeLessThan(100);
+    }
   });
 
   it('Variant 4 (hybrid): fast-paths high-confidence choices on gemini-decision-1 and escalates low-confidence + tactics to planner', async () => {
