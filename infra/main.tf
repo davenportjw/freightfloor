@@ -240,7 +240,7 @@ resource "google_secret_manager_secret_iam_member" "lobby_secret_accessor" {
 
 # 4b. Legacy Secret Manager Fallback: Gemini Decisions API Key
 # `@warehouse/site` now calls `gemini-decision-2` natively over Google Cloud Vertex AI ADC
-# (`POST /v1/projects/<project>/locations/global/decisions`). Kept as an inactive hot-fallback secret
+# (`POST /v1beta1/projects/<project>/locations/global/decisions`). Kept as an inactive hot-fallback secret
 # so rolling image updates before/during IAM role propagation never drop Decisions coverage.
 resource "google_apikeys_key" "gemini_decisions" {
   project      = var.project_id

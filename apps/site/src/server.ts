@@ -24,6 +24,7 @@ import { createPublicIdMapper } from './public-id.js';
 import { FacilityGovernor } from './governance.js';
 import {
   AgentBrainScheduler,
+  DEFAULT_DECISIONS_VERTEX_LOCATION,
   VertexGeminiBrainClient,
   resolveBrainVariant,
   resolveGeminiModel,
@@ -517,7 +518,7 @@ export async function createSiteServer(
     ? startDailyDecisionsAdcMonitor({
         siteId,
         projectId: gcpProjectId,
-        location: vertexLocation,
+        location: process.env.GEMINI_DECISIONS_LOCATION || DEFAULT_DECISIONS_VERTEX_LOCATION,
       })
     : null;
 

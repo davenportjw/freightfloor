@@ -42,6 +42,7 @@ import {
   DECISIONS_STANDBY_COOLDOWN_MS,
   DEFAULT_BRAIN_VARIANT,
   DEFAULT_DECISIONS_BRAIN_VARIANT,
+  DEFAULT_DECISIONS_VERTEX_LOCATION,
   DEFAULT_GCP_PROJECT,
   DEFAULT_GEMINI_LOCATION,
   DEFAULT_HYBRID_CONFIDENCE_THRESHOLD,
@@ -52,6 +53,7 @@ import {
   HUMAN_ONLY_CARD_TYPES,
   HybridBrainClient,
   isDecisionsProviderUnavailableError,
+  isVertexDecisionsAdcDisabled,
   loadDecisionsApiKeyFromSecretManager,
   mapDecisionAnswersForRequest,
   PERSONA_RUBRICS,
@@ -74,6 +76,7 @@ export {
   DECISIONS_STANDBY_COOLDOWN_MS,
   DEFAULT_BRAIN_VARIANT,
   DEFAULT_DECISIONS_BRAIN_VARIANT,
+  DEFAULT_DECISIONS_VERTEX_LOCATION,
   DEFAULT_GCP_PROJECT,
   DEFAULT_GEMINI_LOCATION,
   DEFAULT_HYBRID_CONFIDENCE_THRESHOLD,
@@ -84,6 +87,7 @@ export {
   HUMAN_ONLY_CARD_TYPES,
   HybridBrainClient,
   isDecisionsProviderUnavailableError,
+  isVertexDecisionsAdcDisabled,
   loadDecisionsApiKeyFromSecretManager,
   mapDecisionAnswersForRequest,
   PERSONA_RUBRICS,
@@ -775,11 +779,13 @@ export class AgentBrainScheduler {
     const decisionsAuthMode: BrainHealth['decisionsAuthMode'] =
       this.variant === 'vertex-flash' || onStandby
         ? 'vertex-flash'
-        : adcProbe?.supported === false
+        : isVertexDecisionsAdcDisabled()
           ? 'api-key'
-          : adcProbe?.mode === 'oauth-adc'
-            ? 'adc-oauth'
-            : 'adc-vertex';
+          : adcProbe?.supported === false && resolveDecisionsApiKey()
+            ? 'api-key'
+            : adcProbe?.mode === 'oauth-adc'
+              ? 'adc-oauth'
+              : 'adc-vertex';
 
     return {
       ok: !this.budgetPaused && errors1m === 0,

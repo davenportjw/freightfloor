@@ -450,7 +450,8 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
       const keylessVertexTransport = new SdkDecisionsApiTransport({});
       expect(keylessVertexTransport.authMode).toBe('adc-vertex');
 
-      // 1. If an environment fails ADC probing: falls back to API key and reports authMode = 'api-key'
+      // 1. If an environment fails ADC probing: falls back to API key when present,
+      //    and does NOT permanently brick keyless Vertex transports after a transient probe timeout!
       const notYet = await probeDecisionsAdcSupport({
         nowMs: 1_700_000_000_000,
         tryVertex: async () => false,
@@ -459,16 +460,36 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
       expect(notYet.supported).toBe(false);
       expect(notYet.mode).toBeNull();
 
+      const keylessAfterTransientFail = new SdkDecisionsApiTransport({});
+      expect(keylessAfterTransientFail.authMode).toBe('adc-vertex');
+
       const sdkTransport = new SdkDecisionsApiTransport({ apiKey: 'temp-exception-key' });
       expect(sdkTransport.authMode).toBe('api-key');
+
+      // 1b. DISABLE_VERTEX_DECISIONS_ADC=1 kill switch forces vertex-flash unless an API key is provided
+      const prevDisable = process.env.DISABLE_VERTEX_DECISIONS_ADC;
+      process.env.DISABLE_VERTEX_DECISIONS_ADC = '1';
+      try {
+        const disabledProbe = await probeDecisionsAdcSupport({ nowMs: 1_700_000_001_000 });
+        expect(disabledProbe.supported).toBe(false);
+        expect(resolveBrainVariant(undefined, process.env)).toBe('vertex-flash');
+        expect(() => new SdkDecisionsApiTransport({})).toThrow(/DISABLE_VERTEX_DECISIONS_ADC/);
+        expect(new SdkDecisionsApiTransport({ apiKey: 'fallback-key' }).authMode).toBe('api-key');
+      } finally {
+        if (prevDisable === undefined) delete process.env.DISABLE_VERTEX_DECISIONS_ADC;
+        else process.env.DISABLE_VERTEX_DECISIONS_ADC = prevDisable;
+      }
 
       const scheduler = new AgentBrainScheduler({
         siteId: 'den-1',
         variant: 'decisions-batch',
         decisionsTransport: new DeterministicDecisionsTransport(),
+        decisionsApiKey: 'temp-exception-key',
         persistence: new InMemoryPersistenceStore(),
       });
+      process.env.GEMINI_DECISIONS_API_KEY = 'temp-exception-key';
       expect(scheduler.getBrainHealth().decisionsAuthMode).toBe('api-key');
+      delete process.env.GEMINI_DECISIONS_API_KEY;
       expect(scheduler.getBrainHealth().decisionsAdcSupported).toBe(false);
 
       // 2. Daily monitor detects Vertex ADC support -> transport & default variant cut over to ADC!
