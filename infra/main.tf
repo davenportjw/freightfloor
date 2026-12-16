@@ -100,9 +100,10 @@ resource "google_project_iam_custom_role" "vertex_predict" {
   project     = var.project_id
   role_id     = "warehouseVertexPredict${local.role_suffix}"
   title       = "Warehouse Vertex AI Online Prediction Only (${var.suffix == "" ? "prod" : var.suffix})"
-  description = "Least-privilege role granting only aiplatform.endpoints.predict for Gemini inference (no training, jobs, or endpoint deployment)"
+  description = "Least-privilege role granting only online Gemini inference and Decisions API evaluation (no training, jobs, or endpoint deployment)"
   permissions = [
     "aiplatform.endpoints.predict",
+    "aiplatform.interactions.create",
   ]
 
   depends_on = [google_project_service.apis]
@@ -237,10 +238,10 @@ resource "google_secret_manager_secret_iam_member" "lobby_secret_accessor" {
   member    = "serviceAccount:${google_service_account.lobby.email}"
 }
 
-# 4b. Secret Manager Exception: Gemini Decisions API Key (`gemini-decision-2` until ADC is enabled)
-# Provisioned via `google_apikeys_key` restricted strictly to `generativelanguage.googleapis.com`
-# and stored directly in Secret Manager (never hardcoded in git). Site shards probe daily for native
-# ADC support and automatically cut over off this key the moment Google Cloud ADC is enabled.
+# 4b. Legacy Secret Manager Fallback: Gemini Decisions API Key
+# `@warehouse/site` now calls `gemini-decision-2` natively over Google Cloud Vertex AI ADC
+# (`POST /v1/projects/<project>/locations/global/decisions`). Kept as an inactive hot-fallback secret
+# so rolling image updates before/during IAM role propagation never drop Decisions coverage.
 resource "google_apikeys_key" "gemini_decisions" {
   project      = var.project_id
   name         = "warehouse-decisions-key${var.suffix}"

@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import type { SiteId } from '@warehouse/protocol';
 import {
   loadDecisionsApiKeyFromSecretManager,
+  probeDecisionsAdcSupport,
   resolveBrainVariant,
   resolveGeminiModel,
 } from './brain.js';
@@ -41,8 +42,16 @@ export async function startMainServer(): Promise<void> {
   // erroring on every brain / dispatcher call at runtime.
   const geminiModel = resolveGeminiModel(process.env.GEMINI_MODEL);
   await loadDecisionsApiKeyFromSecretManager({ siteId });
+  const adcProbe = await probeDecisionsAdcSupport({
+    projectId:
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      process.env.GCP_PROJECT_ID ||
+      'davenporter-freightfloor',
+  });
   const brainVariant = resolveBrainVariant(process.env.BRAIN_VARIANT);
-  console.log(`[${siteId}] Brain variant: ${brainVariant} (generative fallback/NL model: ${geminiModel})`);
+  console.log(
+    `[${siteId}] Brain variant: ${brainVariant} (decisions ADC: ${adcProbe.supported ? adcProbe.mode : 'fallback'}, generative fallback/NL model: ${geminiModel})`,
+  );
 
   installProcessErrorHandlers(siteId);
 

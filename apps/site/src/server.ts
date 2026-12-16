@@ -268,7 +268,9 @@ export async function createSiteServer(
       ipHashSalt: ticketSecret,
     });
 
-  const brainVariant = options.brainVariant ?? resolveBrainVariant(process.env.BRAIN_VARIANT);
+  const brainVariant =
+    options.brainVariant ??
+    (options.brainClient ? 'vertex-flash' : resolveBrainVariant(process.env.BRAIN_VARIANT));
 
   const brainClient =
     options.brainClient ??

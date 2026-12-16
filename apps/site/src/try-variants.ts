@@ -9,7 +9,8 @@
  *   3. `decisions-batch` — Tick-batched `gemini-decision-2` (1 HTTP call for all 4 trucks)
  *   4. `hybrid`          — `gemini-decision-2` Chooser + Confidence Cascade to `gemini-3.5-flash-lite`
  *
- * Pass `--live` to hit live Vertex AI (ADC) and/or Gemini Decisions API (`GEMINI_API_KEY`).
+ * Pass `--live` to hit live Google Cloud Vertex AI (ADC) for both `gemini-decision-2` and
+ * `gemini-3.5-flash-lite` (with optional `GEMINI_API_KEY` fallback).
  * Without `--live`, runs deterministically offline using calibrated reference transports so
  * you can inspect exact prompts, question schemas, HUD pill strings, and cost math immediately.
  */
@@ -185,10 +186,14 @@ async function runVariant(variant: BrainVariant, live: boolean) {
   );
 
   if (live && variant !== 'vertex-flash' && !hasApiKey) {
-    return {
-      variant,
-      skipped: 'Set GEMINI_API_KEY to run live Decisions API variants',
-    };
+    const { getLastDecisionsAdcProbeResult, probeDecisionsAdcSupport } = await import('./brain.js');
+    const adc = getLastDecisionsAdcProbeResult() ?? (await probeDecisionsAdcSupport());
+    if (!adc.supported) {
+      return {
+        variant,
+        skipped: `Vertex AI Decisions ADC unavailable (${adc.detail}); run gcloud auth application-default login or set GEMINI_API_KEY`,
+      };
+    }
   }
 
   let scheduler: AgentBrainScheduler;

@@ -126,13 +126,22 @@ class DeterministicDecisionsTransport implements DecisionsApiTransport {
 }
 
 describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid', () => {
-  it('defaults to decisions-batch when API key exception or ADC is active, else falls back to vertex-flash (gemini-3.5-flash-lite)', () => {
+  it('defaults to decisions-batch on Google Cloud Vertex AI ADC (or API key), falling back to vertex-flash only when ADC is disabled/unsupported without a key', () => {
     setDecisionsAdcProbeResultForTesting(null);
-    expect(resolveBrainVariant(undefined, {})).toBe('vertex-flash');
-    expect(resolveBrainVariant('auto', {})).toBe('vertex-flash');
-    expect(resolveBrainVariant(undefined, { GEMINI_DECISIONS_API_KEY: 'test-key' })).toBe(
-      'decisions-batch',
+    expect(resolveBrainVariant(undefined, {})).toBe('decisions-batch');
+    expect(resolveBrainVariant('auto', {})).toBe('decisions-batch');
+    expect(resolveBrainVariant(undefined, { DISABLE_VERTEX_DECISIONS_ADC: '1' })).toBe(
+      'vertex-flash',
     );
+    expect(resolveBrainVariant('auto', { DISABLE_VERTEX_DECISIONS_ADC: '1' })).toBe(
+      'vertex-flash',
+    );
+    expect(
+      resolveBrainVariant(undefined, {
+        DISABLE_VERTEX_DECISIONS_ADC: '1',
+        GEMINI_DECISIONS_API_KEY: 'test-key',
+      }),
+    ).toBe('decisions-batch');
     expect(resolveBrainVariant('auto', { GEMINI_API_KEY: 'test-key' })).toBe('decisions-batch');
     expect(resolveBrainVariant('decisions', {})).toBe('decisions');
     expect(resolveBrainVariant('HYBRID', {})).toBe('hybrid');
@@ -437,8 +446,11 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
   it('probes daily for ADC support and automatically cuts SdkDecisionsApiTransport over from api-key to ADC', async () => {
     try {
       setDecisionsAdcProbeResultForTesting(null);
+      // 0. Default unprobed transport initializes cleanly on Google Cloud Vertex AI ADC with zero API key!
+      const keylessVertexTransport = new SdkDecisionsApiTransport({});
+      expect(keylessVertexTransport.authMode).toBe('adc-vertex');
 
-      // 1. Before ADC parity: requires API key and reports authMode = 'api-key'
+      // 1. If an environment fails ADC probing: falls back to API key and reports authMode = 'api-key'
       const notYet = await probeDecisionsAdcSupport({
         nowMs: 1_700_000_000_000,
         tryVertex: async () => false,

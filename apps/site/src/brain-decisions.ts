@@ -21,6 +21,8 @@ import {
 import type { BrainModelClient, RawBrainResponse } from './brain.js';
 
 export const DEFAULT_GEMINI_LOCATION = 'global';
+/** Vertex AI serves `POST /v1/projects/{project}/locations/global/decisions` on the `global` endpoint. */
+export const DEFAULT_DECISIONS_VERTEX_LOCATION = 'global';
 export const DEFAULT_GCP_PROJECT =
   process.env.GCP_PROJECT_ID ||
   process.env.GOOGLE_CLOUD_PROJECT ||
@@ -136,16 +138,22 @@ export function resolveDecisionsApiKey(
 export function hasDecisionsCredentials(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  return Boolean(resolveDecisionsApiKey(env) || lastDecisionsAdcProbe?.supported);
+  if (resolveDecisionsApiKey(env)) return true;
+  if (lastDecisionsAdcProbe) return lastDecisionsAdcProbe.supported;
+  // Gemini Decision 2 (`POST /v1/projects/{project}/locations/global/decisions`) is
+  // natively supported on Google Cloud Vertex AI via Application Default Credentials.
+  return env.DISABLE_VERTEX_DECISIONS_ADC !== '1';
 }
 
 /**
  * Resolves the active `BrainVariant`.
  * When `BRAIN_VARIANT` is unset or `'auto'`:
- *   - Uses `'decisions-batch'` (`gemini-decision-2`, $0.10/1M in, $0 out) whenever the
- *     Secret Manager / env Decisions API key exception is present OR daily ADC probing
- *     confirmed native ADC support.
- *   - Otherwise falls back to `'vertex-flash'` (`gemini-3.5-flash-lite` on Vertex AI ADC).
+ *   - Uses `'decisions-batch'` (`gemini-decision-2`, $0.10/1M in, $0 out) natively on
+ *     Google Cloud Vertex AI ADC (`aiplatform.googleapis.com`, `location=global`) or
+ *     via an explicit `GEMINI_DECISIONS_API_KEY` / `GEMINI_API_KEY` override.
+ *   - Falls back to `'vertex-flash'` (`gemini-3.5-flash-lite`) only when ADC probing
+ *     explicitly reports `supported: false` (or `DISABLE_VERTEX_DECISIONS_ADC=1`) and
+ *     no Decisions API key override is present.
  */
 export function resolveBrainVariant(
   value?: string | null,
@@ -221,19 +229,26 @@ export interface DecisionsAdcProbeOptions {
 }
 
 /**
- * Probes whether Google Cloud Application Default Credentials (ADC) now support
- * `gemini-decision-2` (`POST /v1beta/decisions`), checking:
- *   1. Vertex AI SDK (`vertexai: true`, `apiVersion: 'v1beta'`)
- *   2. Google Cloud OAuth2 ADC Bearer token on `generativelanguage.googleapis.com/v1beta/decisions`
+ * Probes Google Cloud Application Default Credentials (ADC) support for
+ * `gemini-decision-2` on Vertex AI (`POST /v1/projects/{project}/locations/global/decisions`),
+ * with secondary fallback check against `generativelanguage.googleapis.com/v1beta/decisions`.
  *
- * Costs ~$0.0000015 (~15 input tokens, 0 output tokens) when it reaches the model.
- * Once `supported === true`, `SdkDecisionsApiTransport` automatically switches off the API key to ADC.
+ * Note: On Vertex AI (`vertexai: true`), do NOT pass per-call `api_version: 'v1beta'`—the
+ * `@google/genai` SDK encodes `v1/projects/{project}/locations/{location}` into its internal
+ * `api_version` path segment, and overriding `api_version` strips the project/location prefix.
  */
 export async function probeDecisionsAdcSupport(
   opts: DecisionsAdcProbeOptions = {},
 ): Promise<DecisionsAdcProbeResult> {
-  const projectId = opts.projectId ?? process.env.GCP_PROJECT_ID ?? DEFAULT_GCP_PROJECT;
-  const location = opts.location ?? process.env.GEMINI_LOCATION ?? DEFAULT_GEMINI_LOCATION;
+  const projectId =
+    opts.projectId ??
+    process.env.GOOGLE_CLOUD_PROJECT ??
+    process.env.GCP_PROJECT_ID ??
+    DEFAULT_GCP_PROJECT;
+  const location =
+    opts.location ??
+    process.env.GEMINI_DECISIONS_LOCATION ??
+    DEFAULT_DECISIONS_VERTEX_LOCATION;
   const timeoutMs = opts.timeoutMs ?? 4_000;
   const checkedAt = opts.nowMs ?? Date.now();
 
@@ -250,7 +265,7 @@ export async function probeDecisionsAdcSupport(
 
   const errors: string[] = [];
 
-  // Path 1: Vertex AI endpoint (`vertexai: true`)
+  // Path 1: Native Google Cloud Vertex AI endpoint (`vertexai: true`, `location: 'global'`)
   try {
     const ok = opts.tryVertex
       ? await opts.tryVertex()
@@ -259,12 +274,10 @@ export async function probeDecisionsAdcSupport(
             vertexai: true,
             project: projectId,
             location,
-            apiVersion: 'v1beta',
           });
-          const res = await vertexAi.decisions.create(
-            { ...probePayload, api_version: 'v1beta' },
-            { timeout_ms: timeoutMs },
-          );
+          const res = await vertexAi.decisions.create(probePayload, {
+            timeout_ms: timeoutMs,
+          });
           return Boolean(res.answers?.adc_ping);
         })();
     if (ok) {
@@ -272,7 +285,7 @@ export async function probeDecisionsAdcSupport(
         supported: true,
         mode: 'vertex',
         checkedAt,
-        detail: `Vertex AI ADC (${projectId}/${location}) now supports ${GEMINI_DECISION_MODEL}`,
+        detail: `Vertex AI ADC (${projectId}/${location}) active for ${GEMINI_DECISION_MODEL}`,
       };
       lastDecisionsAdcProbe = result;
       return result;
@@ -393,24 +406,34 @@ export interface DecisionsApiTransport {
 }
 
 /**
- * Production `@google/genai` (>= 3.2) `v1beta` transport for `POST /v1beta/decisions`.
- * Automatically prefers Google Cloud ADC (`vertex` or `oauth-adc`) the moment the daily
- * ADC probe confirms support; otherwise uses the approved `GEMINI_DECISIONS_API_KEY` / `GEMINI_API_KEY` exception.
+ * Production `@google/genai` transport for `gemini-decision-2`:
+ * - Defaults directly to Google Cloud Vertex AI ADC (`POST /v1/projects/{project}/locations/global/decisions`
+ *   via `vertexai: true`, zero API key required).
+ * - Retains optional `GEMINI_DECISIONS_API_KEY` / `GEMINI_API_KEY` fallback (`v1beta` Developer API)
+ *   for local environments running without `gcloud auth application-default` credentials.
  */
 export class SdkDecisionsApiTransport implements DecisionsApiTransport {
   private readonly apiKeyAi?: GoogleGenAI;
   private readonly vertexAi?: GoogleGenAI;
   private readonly oauthAuth?: GoogleAuth;
   private readonly projectId: string;
+  private readonly location: string;
 
   constructor(opts?: { apiKey?: string; projectId?: string; location?: string }) {
-    this.projectId = opts?.projectId ?? process.env.GCP_PROJECT_ID ?? DEFAULT_GCP_PROJECT;
-    const location = opts?.location ?? process.env.GEMINI_LOCATION ?? DEFAULT_GEMINI_LOCATION;
+    this.projectId =
+      opts?.projectId ??
+      process.env.GOOGLE_CLOUD_PROJECT ??
+      process.env.GCP_PROJECT_ID ??
+      DEFAULT_GCP_PROJECT;
+    this.location =
+      opts?.location ??
+      process.env.GEMINI_DECISIONS_LOCATION ??
+      DEFAULT_DECISIONS_VERTEX_LOCATION;
     const apiKey = resolveDecisionsApiKey(process.env, opts?.apiKey);
 
-    if (!apiKey && !lastDecisionsAdcProbe?.supported) {
+    if (!apiKey && lastDecisionsAdcProbe?.supported === false) {
       throw new Error(
-        `Gemini Decisions API (${GEMINI_DECISION_MODEL}) requires GEMINI_DECISIONS_API_KEY / GEMINI_API_KEY until Google Cloud ADC support is enabled.`,
+        `Gemini Decisions API (${GEMINI_DECISION_MODEL}) Vertex AI ADC probe failed (${lastDecisionsAdcProbe.detail}) and no GEMINI_DECISIONS_API_KEY / GEMINI_API_KEY fallback is configured.`,
       );
     }
 
@@ -423,8 +446,7 @@ export class SdkDecisionsApiTransport implements DecisionsApiTransport {
     this.vertexAi = new GoogleGenAI({
       vertexai: true,
       project: this.projectId,
-      location,
-      apiVersion: 'v1beta',
+      location: this.location,
     });
     this.oauthAuth = new GoogleAuth({
       scopes: [
@@ -435,24 +457,46 @@ export class SdkDecisionsApiTransport implements DecisionsApiTransport {
   }
 
   public get authMode(): 'adc-vertex' | 'adc-oauth' | 'api-key' {
-    if (lastDecisionsAdcProbe?.supported) {
-      return lastDecisionsAdcProbe.mode === 'vertex' ? 'adc-vertex' : 'adc-oauth';
+    if (lastDecisionsAdcProbe?.supported === false) {
+      return 'api-key';
     }
-    return 'api-key';
+    if (lastDecisionsAdcProbe?.mode === 'oauth-adc') {
+      return 'adc-oauth';
+    }
+    return 'adc-vertex';
   }
 
   async create(
     params: Decisions.CreateDecisionRequest,
     signal?: AbortSignal,
   ): Promise<Decisions.CreateDecisionResponse> {
-    if (lastDecisionsAdcProbe?.supported && lastDecisionsAdcProbe.mode === 'vertex' && this.vertexAi) {
-      return this.vertexAi.decisions.create(
-        { ...params, api_version: 'v1beta' },
-        {
+    if (lastDecisionsAdcProbe?.supported !== false && lastDecisionsAdcProbe?.mode !== 'oauth-adc' && this.vertexAi) {
+      try {
+        const res = await this.vertexAi.decisions.create(params, {
           timeout_ms: BRAIN_CALL_TIMEOUT_MS,
           ...(signal ? { fetchOptions: { signal } } : {}),
-        },
-      );
+        });
+        if (!lastDecisionsAdcProbe) {
+          lastDecisionsAdcProbe = {
+            supported: true,
+            mode: 'vertex',
+            checkedAt: Date.now(),
+            detail: `Vertex AI ADC (${this.projectId}/${this.location}) active for ${GEMINI_DECISION_MODEL}`,
+          };
+        }
+        return res;
+      } catch (err) {
+        if (this.apiKeyAi && isDecisionsProviderUnavailableError(err)) {
+          return this.apiKeyAi.decisions.create(
+            { ...params, api_version: 'v1beta' },
+            {
+              timeout_ms: BRAIN_CALL_TIMEOUT_MS,
+              ...(signal ? { fetchOptions: { signal } } : {}),
+            },
+          );
+        }
+        throw err;
+      }
     }
 
     if (lastDecisionsAdcProbe?.supported && lastDecisionsAdcProbe.mode === 'oauth-adc' && this.oauthAuth) {
@@ -477,7 +521,7 @@ export class SdkDecisionsApiTransport implements DecisionsApiTransport {
     }
 
     if (!this.apiKeyAi) {
-      throw new Error(`No active ADC path or API key available for ${GEMINI_DECISION_MODEL}`);
+      throw new Error(`No active Vertex AI ADC path or API key available for ${GEMINI_DECISION_MODEL}`);
     }
 
     return this.apiKeyAi.decisions.create(

@@ -646,7 +646,9 @@ export class AgentBrainScheduler {
 
   constructor(opts: AgentBrainSchedulerOptions) {
     this.siteId = opts.siteId;
-    this.variant = opts.variant ?? resolveBrainVariant(process.env.BRAIN_VARIANT);
+    this.variant =
+      opts.variant ??
+      (opts.client ? DEFAULT_BRAIN_VARIANT : resolveBrainVariant(process.env.BRAIN_VARIANT));
     const plannerModelName = opts.modelName ?? resolveGeminiModel(process.env.GEMINI_MODEL);
     this.plannerModelName = plannerModelName;
     this.standbyCooldownMs = opts.standbyCooldownMs ?? DECISIONS_STANDBY_COOLDOWN_MS;
@@ -773,11 +775,11 @@ export class AgentBrainScheduler {
     const decisionsAuthMode: BrainHealth['decisionsAuthMode'] =
       this.variant === 'vertex-flash' || onStandby
         ? 'vertex-flash'
-        : adcProbe?.supported
-          ? adcProbe.mode === 'vertex'
-            ? 'adc-vertex'
-            : 'adc-oauth'
-          : 'api-key';
+        : adcProbe?.supported === false
+          ? 'api-key'
+          : adcProbe?.mode === 'oauth-adc'
+            ? 'adc-oauth'
+            : 'adc-vertex';
 
     return {
       ok: !this.budgetPaused && errors1m === 0,
