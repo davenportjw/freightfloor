@@ -1,12 +1,13 @@
 /**
- * On-demand & scheduled daily ADC parity probe for `gemini-decision-1`
+ * On-demand & scheduled daily ADC parity probe for `gemini-decision-2`
  * (`npm run brain:check-adc -w @warehouse/site`).
  *
  * Checks whether Google Cloud Application Default Credentials (Vertex AI endpoint or
  * OAuth2 ADC Bearer token on `generativelanguage.googleapis.com/v1beta/decisions`)
- * are now enabled for `gemini-decision-1`, allowing the Secret Manager API key
+ * are now enabled for `gemini-decision-2`, allowing the Secret Manager API key
  * exception (`gemini-decisions-api-key`) to be retired.
  */
+import { GEMINI_DECISION_MODEL } from '@warehouse/protocol';
 import { probeDecisionsAdcSupport } from './brain.js';
 
 async function main() {
@@ -18,7 +19,7 @@ async function main() {
     );
   } else {
     console.log(
-      `\n⏳ ADC not yet enabled for gemini-decision-1. Keeping GEMINI_DECISIONS_API_KEY exception active (next automatic shard check in 24h).`,
+      `\n⏳ ADC not yet enabled for ${GEMINI_DECISION_MODEL}. Keeping GEMINI_DECISIONS_API_KEY exception active (next automatic shard check in 24h).`,
     );
   }
 }

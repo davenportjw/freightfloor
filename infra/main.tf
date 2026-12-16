@@ -237,7 +237,7 @@ resource "google_secret_manager_secret_iam_member" "lobby_secret_accessor" {
   member    = "serviceAccount:${google_service_account.lobby.email}"
 }
 
-# 4b. Secret Manager Exception: Gemini Decisions API Key (`gemini-decision-1` until ADC is enabled)
+# 4b. Secret Manager Exception: Gemini Decisions API Key (`gemini-decision-2` until ADC is enabled)
 # Provisioned via `google_apikeys_key` restricted strictly to `generativelanguage.googleapis.com`
 # and stored directly in Secret Manager (never hardcoded in git). Site shards probe daily for native
 # ADC support and automatically cut over off this key the moment Google Cloud ADC is enabled.

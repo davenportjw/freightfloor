@@ -192,7 +192,7 @@ export const DISPATCHERS_CALL_SYSTEM_INSTRUCTION = [
 /**
  * Deterministic, guaranteed-valid candidate dispatches for a live floor situation.
  * Used both to ground generative Flash-Lite proposals (preventing duplicate/invalid-bay skips)
- * and as the closed-set option menu for `DecisionsDispatchersCallClient` (`gemini-decision-1`).
+ * and as the closed-set option menu for `DecisionsDispatchersCallClient` (`gemini-decision-2`).
  */
 export function buildDispatchersCallCandidates(
   t: DispatchersCallTelemetry,
@@ -648,7 +648,7 @@ export class VertexDispatchersCallClient implements DispatchersCallModelClient {
 }
 
 /**
- * Gemini Decisions API (`gemini-decision-1`) client for Dispatcher's Call.
+ * Gemini Decisions API (`gemini-decision-2`) client for Dispatcher's Call.
  * Evaluates the deterministic situational candidate dispatches via a single `choice` pass
  * and surfaces the winning option + calibrated confidence in the reveal reason.
  */
@@ -720,7 +720,7 @@ export class DecisionsDispatchersCallClient implements DispatchersCallModelClien
     }
     const ans = res.answers?.dispatch_pick;
     if (!ans || ans.type !== 'choice') {
-      throw new Error('Missing dispatch_pick choice answer from gemini-decision-1');
+      throw new Error(`Missing dispatch_pick choice answer from ${this.model}`);
     }
     const pickedIdx = Number.parseInt(ans.choice.replace('opt_', ''), 10);
     const geminiPick =
@@ -990,9 +990,10 @@ export class DispatchersCallCoordinator {
       model = raw.model ?? model;
       // Budget ledger failures are logged, never treated as a model failure (no re-call).
       try {
-        const costUsd = model.includes(GEMINI_DECISION_MODEL)
-          ? estimateModelCallCostUsd(model, raw.tokensIn, raw.tokensOut)
-          : undefined;
+        const costUsd =
+          model.includes(GEMINI_DECISION_MODEL) || model.includes('gemini-decision-')
+            ? estimateModelCallCostUsd(model, raw.tokensIn, raw.tokensOut)
+            : undefined;
         await this.opts.budget.recordUsage('agent', raw.tokensIn, raw.tokensOut, costUsd, this.now());
       } catch (usageErr) {
         this.logger.warn('usage record failed', {

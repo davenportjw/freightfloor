@@ -138,7 +138,9 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     expect(resolveBrainVariant('HYBRID', {})).toBe('hybrid');
     expect(() => resolveBrainVariant('unknown-mode', {})).toThrow(/BRAIN_VARIANT/);
 
+    expect(GEMINI_DECISION_MODEL).toBe('gemini-decision-2');
     expect(estimateGeminiDecisionCostUsd(1_000_000)).toBeCloseTo(0.1, 6);
+    expect(estimateModelCallCostUsd('gemini-decision-2', 500_000, 999)).toBeCloseTo(0.05, 6);
     expect(estimateModelCallCostUsd('gemini-decision-1', 500_000, 999)).toBeCloseTo(0.05, 6);
     expect(estimateModelCallCostUsd('gemini-3.5-flash-lite', 1_000_000, 1_000_000)).toBeCloseTo(2.8, 5);
   });
@@ -307,7 +309,7 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     }
   });
 
-  it('Variant 4 (hybrid): fast-paths high-confidence choices on gemini-decision-1 and escalates low-confidence + tactics to planner', async () => {
+  it('Variant 4 (hybrid): fast-paths high-confidence choices on gemini-decision-2 and escalates low-confidence + tactics to planner', async () => {
     const w = createWorld({ siteId: 'den-1', seed: 9404, agents: 8 });
     w.pendingDecisions.length = 0;
     for (const v of w.vehicles) {
@@ -552,7 +554,7 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     expect(hStandby.model).toBe('gemini-3.5-flash-lite');
     expect(hStandby.decisionsStandbyReason).toContain('prepayment credits');
 
-    // Once cooldown expires and credits/ADC are restored, scheduler cuts back to gemini-decision-1!
+    // Once cooldown expires and credits/ADC are restored, scheduler cuts back to gemini-decision-2!
     shouldFail402 = false;
     w.vehicles[2]!.state = 'idle';
     w.vehicles[2]!.orders = [];

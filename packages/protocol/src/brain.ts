@@ -122,9 +122,12 @@ export interface JsonSchemaObject {
 export const GEMINI_FLASH_LITE_PRICE_PER_M_TOKENS = { input: 0.3, output: 2.5 } as const;
 
 /**
- * Gemini Developer API list price for `gemini-decision-1` (USD per 1M tokens; 0 output tokens billed).
+ * Gemini Developer API list price for `gemini-decision-2` (USD per 1M tokens; 0 output tokens billed).
  */
-export const GEMINI_DECISION_1_PRICE_PER_M_TOKENS = { input: 0.1, output: 0 } as const;
+export const GEMINI_DECISION_PRICE_PER_M_TOKENS = { input: 0.1, output: 0 } as const;
+export const GEMINI_DECISION_2_PRICE_PER_M_TOKENS = GEMINI_DECISION_PRICE_PER_M_TOKENS;
+/** @deprecated Use `GEMINI_DECISION_PRICE_PER_M_TOKENS` or `GEMINI_DECISION_2_PRICE_PER_M_TOKENS`. */
+export const GEMINI_DECISION_1_PRICE_PER_M_TOKENS = GEMINI_DECISION_PRICE_PER_M_TOKENS;
 
 /**
  * Compact JSON response schemas for Gemini structured outputs.

@@ -5,8 +5,8 @@ import {
   CommanderLeaderboardEntrySchema,
   CoopHallEntrySchema,
   DAILY_SCORE_TTL_DAYS,
-  GEMINI_DECISION_1_PRICE_PER_M_TOKENS,
   GEMINI_DECISION_MODEL,
+  GEMINI_DECISION_PRICE_PER_M_TOKENS,
   GEMINI_FLASH_LITE_PRICE_PER_M_TOKENS,
   addDays,
   dayKeyToMs,
@@ -206,10 +206,10 @@ export function estimateGeminiFlashCostUsd(tokensIn: number, tokensOut: number):
 }
 
 /**
- * Estimates `gemini-decision-1` cost in USD ($0.10 / 1M input tokens, $0 output tokens).
+ * Estimates `gemini-decision-2` cost in USD ($0.10 / 1M input tokens, $0 output tokens).
  */
 export function estimateGeminiDecisionCostUsd(tokensIn: number): number {
-  const raw = (Math.max(0, tokensIn) * GEMINI_DECISION_1_PRICE_PER_M_TOKENS.input) / 1_000_000;
+  const raw = (Math.max(0, tokensIn) * GEMINI_DECISION_PRICE_PER_M_TOKENS.input) / 1_000_000;
   return Math.max(0.000001, raw);
 }
 
@@ -218,7 +218,7 @@ export function estimateModelCallCostUsd(
   tokensIn: number,
   tokensOut: number,
 ): number {
-  if (model && model.includes(GEMINI_DECISION_MODEL)) {
+  if (model && (model.includes(GEMINI_DECISION_MODEL) || model.includes('gemini-decision-'))) {
     return estimateGeminiDecisionCostUsd(tokensIn);
   }
   return estimateGeminiFlashCostUsd(tokensIn, tokensOut);

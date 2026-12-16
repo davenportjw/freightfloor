@@ -341,7 +341,7 @@ export interface SiteServerOptions {
   nlParser?: NlOrderParserClient;
   nlPipeline?: NlOrderPipeline;
   enableIntervals?: boolean;
-  /** Runs the 24-hour background ADC parity check for `gemini-decision-1`. */
+  /** Runs the 24-hour background ADC parity check for `gemini-decision-2`. */
   enableDecisionsAdcMonitor?: boolean;
   inputLeaseMs?: number;
   idleEvictionMs?: number;

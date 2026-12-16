@@ -249,7 +249,7 @@ describe('rival reasoning pill', () => {
     expect(formatDecisionConfidence(0.876)).toBe('88% conf');
     expect(formatDecisionConfidence(undefined)).toBeNull();
 
-    // Pure gemini-decision-1 broadcast (0 output tokens -> empty prose note, real decision + confidence)
+    // Pure gemini-decision-2 broadcast (0 output tokens -> empty prose note, real decision + confidence)
     const dm = {
       vid: 'FL-03',
       kind: 'contract' as const,
@@ -282,7 +282,7 @@ describe('rival reasoning pill', () => {
       kind: 'hazard',
       note: '',
       latencyMs: 165,
-      model: 'gemini-decision-1',
+      model: 'gemini-decision-2',
       decision: { choice: 'reroute' },
       confidence: 0.92,
       at: 10,

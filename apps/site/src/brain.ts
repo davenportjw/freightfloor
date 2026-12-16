@@ -598,7 +598,7 @@ interface ErrorBackoffState {
 export interface AgentBrainSchedulerOptions {
   siteId: SiteId;
   client?: BrainModelClient;
-  /** Optional Vertex AI hot-standby client when `gemini-decision-1` returns 402/401/403/429/5xx. */
+  /** Optional Vertex AI hot-standby client when `gemini-decision-2` returns 402/401/403/429/5xx. */
   standbyClient?: BrainModelClient | null;
   standbyCooldownMs?: number;
   variant?: BrainVariant;
@@ -731,7 +731,7 @@ export class AgentBrainScheduler {
     this.decisionsStandbyReason = cleanReason;
     if (!wasActive) {
       console.warn(
-        `[${this.siteId}] [brain] gemini-decision-1 unavailable (${cleanReason}); failing over to Vertex AI ${this.plannerModelName} standby for ${Math.round(this.standbyCooldownMs / 1000)}s.`,
+        `[${this.siteId}] [brain] ${GEMINI_DECISION_MODEL} unavailable (${cleanReason}); failing over to Vertex AI ${this.plannerModelName} standby for ${Math.round(this.standbyCooldownMs / 1000)}s.`,
       );
     }
   }
@@ -1067,7 +1067,7 @@ export class AgentBrainScheduler {
         let mapped = parseAndMapDecision(req, raw.text);
         // Intra-batch probability de-confliction: when multiple trucks in the same forward pass
         // rank the same order #1 (or a non-poaching truck lands on an already soft-claimed order),
-        // assign their highest-probability unclaimed open candidate from `gemini-decision-1`.
+        // assign their highest-probability unclaimed open candidate from `gemini-decision-2`.
         const allowsPoach = req.context.persona === 'Opportunist' || req.context.persona === 'Sprinter';
         const hasConflict =
           req.kind === 'contract' &&

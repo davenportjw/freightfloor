@@ -31,11 +31,11 @@ export const HUMAN_ONLY_CARD_TYPES: ReadonlySet<string> = new Set(
   SKILLS.filter((s) => s.humanOnly).map((s) => s.type),
 );
 
-/** Cooldown before re-probing `gemini-decision-1` after a provider billing/auth/availability error. */
+/** Cooldown before re-probing `gemini-decision-2` after a provider billing/auth/availability error. */
 export const DECISIONS_STANDBY_COOLDOWN_MS = 15 * 60 * 1000;
 
 /**
- * Classifies upstream `gemini-decision-1` provider errors (e.g. HTTP 402 AI Studio prepay
+ * Classifies upstream `gemini-decision-2` provider errors (e.g. HTTP 402 AI Studio prepay
  * credits depleted, 401/403 key restriction, 404 model rollout, 429/5xx, network timeout)
  * that warrant seamless hot-standby failover to Vertex AI `gemini-3.5-flash-lite`.
  */
@@ -68,7 +68,7 @@ const DECISIONS_REST_ENDPOINT = 'https://generativelanguage.googleapis.com/v1bet
 
 /**
  * Explicit warehouse strategy rubrics for each AI archetype, shared between the
- * generative Vertex prompt cache (`brain.ts`) and the Decisions API (`gemini-decision-1`).
+ * generative Vertex prompt cache (`brain.ts`) and the Decisions API (`gemini-decision-2`).
  */
 export const PERSONA_RUBRICS: Readonly<Record<Archetype, string>> = {
   Sprinter:
@@ -84,7 +84,7 @@ export const PERSONA_RUBRICS: Readonly<Record<Archetype, string>> = {
 };
 
 /**
- * Compact per-archetype decision rules embedded once per request/batch in `gemini-decision-1` input.
+ * Compact per-archetype decision rules embedded once per request/batch in `gemini-decision-2` input.
  * Keeps `PERSONA_RUBRICS` intact for `brain.ts` compatibility while cutting per-question token repetition.
  */
 export const COMPACT_PERSONA_RULES: Readonly<Record<Archetype, string>> = {
@@ -142,7 +142,7 @@ export function hasDecisionsCredentials(
 /**
  * Resolves the active `BrainVariant`.
  * When `BRAIN_VARIANT` is unset or `'auto'`:
- *   - Uses `'decisions-batch'` (`gemini-decision-1`, $0.10/1M in, $0 out) whenever the
+ *   - Uses `'decisions-batch'` (`gemini-decision-2`, $0.10/1M in, $0 out) whenever the
  *     Secret Manager / env Decisions API key exception is present OR daily ADC probing
  *     confirmed native ADC support.
  *   - Otherwise falls back to `'vertex-flash'` (`gemini-3.5-flash-lite` on Vertex AI ADC).
@@ -222,7 +222,7 @@ export interface DecisionsAdcProbeOptions {
 
 /**
  * Probes whether Google Cloud Application Default Credentials (ADC) now support
- * `gemini-decision-1` (`POST /v1beta/decisions`), checking:
+ * `gemini-decision-2` (`POST /v1beta/decisions`), checking:
  *   1. Vertex AI SDK (`vertexai: true`, `apiVersion: 'v1beta'`)
  *   2. Google Cloud OAuth2 ADC Bearer token on `generativelanguage.googleapis.com/v1beta/decisions`
  *
@@ -331,14 +331,14 @@ export async function probeDecisionsAdcSupport(
     supported: false,
     mode: null,
     checkedAt,
-    detail: errors.join(' | ').slice(0, 280) || 'ADC not yet supported for gemini-decision-1',
+    detail: errors.join(' | ').slice(0, 280) || `ADC not yet supported for ${GEMINI_DECISION_MODEL}`,
   };
   lastDecisionsAdcProbe = result;
   return result;
 }
 
 /**
- * Starts a background 24-hour check for `gemini-decision-1` ADC support.
+ * Starts a background 24-hour check for `gemini-decision-2` ADC support.
  * Timer is `.unref()`'d so it never blocks graceful exit; returns a cleanup function.
  */
 export function startDailyDecisionsAdcMonitor(opts?: {
@@ -410,7 +410,7 @@ export class SdkDecisionsApiTransport implements DecisionsApiTransport {
 
     if (!apiKey && !lastDecisionsAdcProbe?.supported) {
       throw new Error(
-        'Gemini Decisions API (gemini-decision-1) requires GEMINI_DECISIONS_API_KEY / GEMINI_API_KEY until Google Cloud ADC support is enabled.',
+        `Gemini Decisions API (${GEMINI_DECISION_MODEL}) requires GEMINI_DECISIONS_API_KEY / GEMINI_API_KEY until Google Cloud ADC support is enabled.`,
       );
     }
 
@@ -477,7 +477,7 @@ export class SdkDecisionsApiTransport implements DecisionsApiTransport {
     }
 
     if (!this.apiKeyAi) {
-      throw new Error('No active ADC path or API key available for gemini-decision-1');
+      throw new Error(`No active ADC path or API key available for ${GEMINI_DECISION_MODEL}`);
     }
 
     return this.apiKeyAi.decisions.create(
@@ -670,7 +670,7 @@ export interface BuildDecisionQuestionsOptions {
 
 /**
  * Compiles one `DecisionRequest` into a compact numeric context block and closed-set
- * `gemini-decision-1` questions (`choice`, `noul`, `score`).
+ * `gemini-decision-2` questions (`choice`, `noul`, `score`).
  * Enforces `assertNoUntrustedText` across the context block, instructions, and criteria.
  */
 export function buildDecisionQuestionsForRequest(
@@ -1027,7 +1027,7 @@ function extractTotalInputTokens(res: Decisions.CreateDecisionResponse): number 
 }
 
 /**
- * Variant 2 (`BRAIN_VARIANT=decisions`): Per-agent Gemini Decisions API client (`gemini-decision-1`).
+ * Variant 2 (`BRAIN_VARIANT=decisions`): Per-agent Gemini Decisions API client (`gemini-decision-2`).
  */
 export class GeminiDecisionsBrainClient implements BrainModelClient {
   public readonly model = GEMINI_DECISION_MODEL;
@@ -1064,7 +1064,7 @@ export class GeminiDecisionsBrainClient implements BrainModelClient {
       AbortSignal.timeout(BRAIN_CALL_TIMEOUT_MS),
     );
     if (!res.answers) {
-      throw new Error('Empty answers map from gemini-decision-1');
+      throw new Error(`Empty answers map from ${this.model}`);
     }
     const mapped = mapDecisionAnswersForRequest(params.req, res.answers, 'q0');
     return {
@@ -1080,7 +1080,7 @@ export class GeminiDecisionsBrainClient implements BrainModelClient {
 }
 
 /**
- * Variant 3 (`BRAIN_VARIANT=decisions-batch`): Tick-level multi-agent batching over `gemini-decision-1`.
+ * Variant 3 (`BRAIN_VARIANT=decisions-batch`): Tick-level multi-agent batching over `gemini-decision-2`.
  * Evaluates all ready `DecisionRequest`s on a tick in a SINGLE forward pass (`1` shared warehouse
  * header + per-agent sections, up to 1,000 questions).
  */
@@ -1169,7 +1169,7 @@ export class GeminiDecisionsBatchClient implements BrainModelClient {
       AbortSignal.timeout(BRAIN_CALL_TIMEOUT_MS),
     );
     if (!res.answers) {
-      throw new Error('Empty answers map from batched gemini-decision-1 call');
+      throw new Error(`Empty answers map from batched ${this.model} call`);
     }
 
     const totalIn = extractTotalInputTokens(res);
@@ -1198,9 +1198,9 @@ export class GeminiDecisionsBatchClient implements BrainModelClient {
 
 /**
  * Variant 4 (`BRAIN_VARIANT=hybrid`): Industry Planner + Chooser architecture.
- * - Fast path (Chooser): Tick-batched `gemini-decision-1` handles `hazard`, `contract`, and `cards`.
+ * - Fast path (Chooser): Tick-batched `gemini-decision-2` handles `hazard`, `contract`, and `cards`.
  * - Slow/Cognitive path (Planner + Confidence Cascade): Escalates to `planner` (`gemini-3.5-flash-lite`)
- *   for strategic `tactics` tuning AND whenever `gemini-decision-1` confidence falls below `confidenceThreshold`.
+ *   for strategic `tactics` tuning AND whenever `gemini-decision-2` confidence falls below `confidenceThreshold`.
  */
 export class HybridBrainClient implements BrainModelClient {
   public readonly model: string;

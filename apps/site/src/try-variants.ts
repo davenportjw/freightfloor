@@ -5,9 +5,9 @@
  * `contract`, `Batcher` 2-slot `contract`, `hazard`, and `tactics` + human rival target +
  * nearly-full 7/8 trailer) and executes all 4 variants:
  *   1. `vertex-flash`    — Per-agent Vertex AI `gemini-3.5-flash-lite`
- *   2. `decisions`       — Per-agent `gemini-decision-1` (`POST /v1beta/decisions`)
- *   3. `decisions-batch` — Tick-batched `gemini-decision-1` (1 HTTP call for all 4 trucks)
- *   4. `hybrid`          — `gemini-decision-1` Chooser + Confidence Cascade to `gemini-3.5-flash-lite`
+ *   2. `decisions`       — Per-agent `gemini-decision-2` (`POST /v1beta/decisions`)
+ *   3. `decisions-batch` — Tick-batched `gemini-decision-2` (1 HTTP call for all 4 trucks)
+ *   4. `hybrid`          — `gemini-decision-2` Chooser + Confidence Cascade to `gemini-3.5-flash-lite`
  *
  * Pass `--live` to hit live Vertex AI (ADC) and/or Gemini Decisions API (`GEMINI_API_KEY`).
  * Without `--live`, runs deterministically offline using calibrated reference transports so

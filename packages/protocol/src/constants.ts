@@ -133,7 +133,7 @@ export const ALLOWED_GEMINI_MODELS = [
 ] as const;
 export type AllowedGeminiModel = (typeof ALLOWED_GEMINI_MODELS)[number];
 
-export const GEMINI_DECISION_MODEL = 'gemini-decision-1' as const;
+export const GEMINI_DECISION_MODEL = 'gemini-decision-2' as const;
 
 export const BRAIN_VARIANTS = [
   'vertex-flash',
