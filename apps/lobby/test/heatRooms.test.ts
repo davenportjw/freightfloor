@@ -145,6 +145,107 @@ describe('Lobby HeatRoomRegistry & code generator', () => {
 
     await app.close();
   });
+
+  it('honors the private flag in POST /api/heats and hides private rooms from GET /api/heats', async () => {
+    const app = Fastify();
+    const reg = new HeatRoomRegistry({ defaultSiteId: 'den-1' });
+    const nowMs = Date.UTC(2026, 11, 7, 17, 5, 0);
+
+    registerHeatRoomRoutes(app, {
+      registry: reg,
+      nowFn: () => nowMs,
+      publicIdFor: (cid) => `p1_${cid}`,
+      baseUrlFor: () => 'https://freightfloor.app/',
+    });
+
+    // `private: true` without `isPublic` must create a private lobby room excluded from GET /api/heats
+    const privAutoRes = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { clientId: 'host-1', private: true, siteId: 'slc-2' },
+    });
+    expect(privAutoRes.statusCode).toBe(201);
+    const privAuto = HeatRoomResponseSchema.parse(privAutoRes.json());
+    expect(privAuto.room.isPublic).toBe(false);
+    expect(privAuto.room.phase).toBe('lobby');
+    expect(privAuto.room.siteId).toBe('slc-2');
+    expect(privAuto.room.hostPublicId).toBe('p1_host-1');
+
+    // `private: true` with an explicit roomCode must also stay private and excluded from GET /api/heats
+    const privNamedRes = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { private: true, roomCode: 'PRIV99', maxPlayers: 4 },
+    });
+    expect(privNamedRes.statusCode).toBe(201);
+    const privNamed = HeatRoomResponseSchema.parse(privNamedRes.json());
+    expect(privNamed.room.roomCode).toBe('PRIV99');
+    expect(privNamed.room.isPublic).toBe(false);
+    expect(privNamed.room.phase).toBe('lobby');
+
+    // Consistent `{ isPublic: false, private: true }` creates a private room
+    const consistentPrivRes = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { isPublic: false, private: true, roomCode: 'CREW44' },
+    });
+    expect(consistentPrivRes.statusCode).toBe(201);
+    expect(HeatRoomResponseSchema.parse(consistentPrivRes.json()).room.isPublic).toBe(false);
+
+    // Public listing remains empty while only private rooms exist
+    const emptyList = HeatListResponseSchema.parse(
+      (await app.inject({ method: 'GET', url: '/api/heats' })).json(),
+    );
+    expect(emptyList.rooms).toHaveLength(0);
+
+    // Direct lookup by roomCode still succeeds for invited friends
+    const lookupRes = await app.inject({ method: 'GET', url: `/api/heats/${privAuto.room.roomCode}` });
+    expect(lookupRes.statusCode).toBe(200);
+    expect(HeatRoomResponseSchema.parse(lookupRes.json()).room.isPublic).toBe(false);
+
+    // Contradictory or non-boolean flags fail cleanly with 400 and never create public rooms
+    const conflictTrue = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { isPublic: true, private: true, roomCode: 'CONF11' },
+    });
+    expect(conflictTrue.statusCode).toBe(400);
+    expect(conflictTrue.json().error).toBe('invalid_heat_request');
+
+    const conflictFalse = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { isPublic: false, private: false, roomCode: 'CONF22' },
+    });
+    expect(conflictFalse.statusCode).toBe(400);
+    expect(conflictFalse.json().error).toBe('invalid_heat_request');
+
+    const badType = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { private: 'yes' },
+    });
+    expect(badType.statusCode).toBe(400);
+    expect(badType.json().error).toBe('invalid_heat_request');
+
+    // `private: false` creates/joins the public scheduled heat and appears in GET /api/heats
+    const pubViaPrivateFalse = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { private: false, siteId: 'phx-3' },
+    });
+    expect(pubViaPrivateFalse.statusCode).toBe(201);
+    const pubRoom = HeatRoomResponseSchema.parse(pubViaPrivateFalse.json());
+    expect(pubRoom.room.isPublic).toBe(true);
+
+    const listAfter = HeatListResponseSchema.parse(
+      (await app.inject({ method: 'GET', url: '/api/heats' })).json(),
+    );
+    expect(listAfter.rooms).toHaveLength(1);
+    expect(listAfter.rooms[0].roomCode).toBe(pubRoom.room.roomCode);
+
+    await app.close();
+  });
 });
 
 class FakeHeatFirestore {
@@ -336,6 +437,45 @@ describe('FirestoreHeatRoomRegistry (multi-instance lobby persistence & TTL)', (
     expect((await app.inject({ method: 'GET', url: '/api/heats' })).statusCode).toBe(503);
     expect((await app.inject({ method: 'POST', url: '/api/heats', payload: { isPublic: false } })).statusCode).toBe(503);
     expect((await app.inject({ method: 'GET', url: '/api/heats/CREW88' })).statusCode).toBe(503);
+    await app.close();
+  });
+
+  it('enforces the private flag in FirestoreHeatRoomRegistry and route handlers', async () => {
+    const fakeDb = new FakeHeatFirestore();
+    const reg = new FirestoreHeatRoomRegistry(fakeDb as unknown as Firestore, { colName: (b) => b });
+    const app = Fastify();
+    registerHeatRoomRoutes(app, { registry: reg, nowFn: () => Date.UTC(2026, 11, 7, 18, 1, 0) });
+
+    const privRes = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { private: true, roomCode: 'FSPR1V', siteId: 'abq-4' },
+    });
+    expect(privRes.statusCode).toBe(201);
+    const priv = HeatRoomResponseSchema.parse(privRes.json());
+    expect(priv.room.isPublic).toBe(false);
+    expect(priv.room.phase).toBe('lobby');
+
+    const privAutoRes = await app.inject({
+      method: 'POST',
+      url: '/api/heats',
+      payload: { private: true, siteId: 'den-1' },
+    });
+    expect(privAutoRes.statusCode).toBe(201);
+    const privAuto = HeatRoomResponseSchema.parse(privAutoRes.json());
+    expect(privAuto.room.isPublic).toBe(false);
+    expect(privAuto.room.phase).toBe('lobby');
+    expect(privAuto.room.roomCode).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+
+    const conflictDirect = await reg.createRoom({ isPublic: true, private: true });
+    expect(conflictDirect.ok).toBe(false);
+    if (!conflictDirect.ok) expect(conflictDirect.status).toBe(400);
+
+    const list = HeatListResponseSchema.parse(
+      (await app.inject({ method: 'GET', url: '/api/heats' })).json(),
+    );
+    expect(list.rooms).toHaveLength(0);
+
     await app.close();
   });
 });

@@ -12,6 +12,7 @@
 import { randomBytes } from 'node:crypto';
 import { Firestore, Timestamp } from '@google-cloud/firestore';
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import {
   CreateHeatRoomRequestSchema,
   fnv1a,
@@ -186,6 +187,45 @@ export type CreateHeatRoomOutcome =
   | { ok: true; record: HeatRoomRecord; response: HeatRoomResponse }
   | { ok: false; status: 400 | 409; error: string; message: string };
 
+const LobbyCreateHeatRoomRequestSchema = CreateHeatRoomRequestSchema.extend({
+  isPublic: z.boolean().optional(),
+  private: z.boolean().optional(),
+});
+
+type ParsedCreateHeatRoomInput =
+  | { ok: true; data: CreateHeatRoomRequest }
+  | { ok: false; status: 400; error: 'invalid_heat_request'; message: string };
+
+/**
+ * Validate heat-room creation payloads and normalize the `private` alias into `isPublic`,
+ * rejecting contradictory combinations such as `{ isPublic: true, private: true }`.
+ */
+function parseCreateHeatRoomRequest(rawReq: unknown): ParsedCreateHeatRoomInput {
+  const parsed = LobbyCreateHeatRoomRequestSchema.safeParse(rawReq ?? {});
+  if (!parsed.success) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_heat_request',
+      message: parsed.error.issues[0]?.message ?? 'Invalid heat room request.',
+    };
+  }
+  const { isPublic: rawIsPublic, private: rawPrivate, ...rest } = parsed.data;
+  if (rawIsPublic !== undefined && rawPrivate !== undefined && rawIsPublic === rawPrivate) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'invalid_heat_request',
+      message: 'Conflicting "isPublic" and "private" flags.',
+    };
+  }
+  const isPublic = rawPrivate !== undefined ? !rawPrivate : (rawIsPublic ?? true);
+  return {
+    ok: true,
+    data: { ...rest, isPublic },
+  };
+}
+
 function buildJoinUrl(roomCode: string, baseUrl?: string): string {
   const query = `?room=${encodeURIComponent(roomCode)}`;
   if (!baseUrl) return query;
@@ -318,14 +358,9 @@ export class HeatRoomRegistry {
     const nowMs = ctx.nowMs ?? Date.now();
     this.prune(nowMs);
 
-    const parsed = CreateHeatRoomRequestSchema.safeParse(rawReq ?? {});
-    if (!parsed.success) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'invalid_heat_request',
-        message: parsed.error.issues[0]?.message ?? 'Invalid heat room request.',
-      };
+    const parsed = parseCreateHeatRoomRequest(rawReq);
+    if (!parsed.ok) {
+      return parsed;
     }
 
     const req: CreateHeatRoomRequest = parsed.data;
@@ -627,14 +662,9 @@ export class FirestoreHeatRoomRegistry implements HeatRoomStore {
 
   async createRoom(rawReq: unknown, ctx: CreateHeatRoomContext = {}): Promise<CreateHeatRoomOutcome> {
     const nowMs = ctx.nowMs ?? Date.now();
-    const parsed = CreateHeatRoomRequestSchema.safeParse(rawReq ?? {});
-    if (!parsed.success) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'invalid_heat_request',
-        message: parsed.error.issues[0]?.message ?? 'Invalid heat room request.',
-      };
+    const parsed = parseCreateHeatRoomRequest(rawReq);
+    if (!parsed.ok) {
+      return parsed;
     }
 
     const req: CreateHeatRoomRequest = parsed.data;
@@ -870,12 +900,15 @@ export function registerHeatRoomRoutes(app: FastifyInstance, deps: HeatRoomRoute
 
   app.post('/api/heats', async (req, reply) => {
     const nowMs = deps.nowFn();
-    const rawBody = (req.body ?? {}) as Record<string, unknown>;
-    const clientId = typeof rawBody.clientId === 'string' && rawBody.clientId.trim() ? rawBody.clientId.trim() : null;
-    const hostPublicId = clientId && deps.publicIdFor ? deps.publicIdFor(clientId) : null;
+    const parsed = parseCreateHeatRoomRequest(req.body ?? {});
     reply.header('Cache-Control', 'no-store');
+    if (!parsed.ok) {
+      return reply.code(parsed.status).send({ error: parsed.error, message: parsed.message });
+    }
+    const clientId = parsed.data.clientId?.trim() || null;
+    const hostPublicId = clientId && deps.publicIdFor ? deps.publicIdFor(clientId) : null;
     try {
-      const outcome = await deps.registry.createRoom(rawBody, {
+      const outcome = await deps.registry.createRoom(parsed.data, {
         hostPublicId,
         defaultSiteId: deps.defaultSiteId?.(),
         baseUrl: deps.baseUrlFor?.(req.headers),

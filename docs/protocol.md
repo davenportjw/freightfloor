@@ -155,7 +155,7 @@ Returns compressed 5 Hz Daily Shift ghost recordings (`leader` and caller `myBes
 ### `POST /api/heats`, `GET /api/heats`, `GET /api/heats/:roomCode`
 Create, list, and inspect Synced Blitz Heat rooms (4–12 char room code, shared seed, synchronized countdown/live/podium phases).
 
-- **`POST /api/heats`** (`CreateHeatRoomRequestSchema` → `HeatRoomResponseSchema`): `{ clientId?, siteId?, isPublic?, maxPlayers?, roomCode? }` → `{ room: HeatRoomState, joinUrl? }`.
+- **`POST /api/heats`** (`CreateHeatRoomRequestSchema` → `HeatRoomResponseSchema`): `{ clientId?, siteId?, isPublic?, private?, maxPlayers?, roomCode? }` → `{ room: HeatRoomState, joinUrl? }`. Lobby also accepts `private` as a boolean alias for `!isPublic` (`private: true` creates a private lobby room excluded from `GET /api/heats`); conflicting `{ isPublic: true, private: true }` or `{ isPublic: false, private: false }` flags return `400 invalid_heat_request`.
 - **`GET /api/heats`** (`HeatListResponseSchema`): `{ rooms: HeatRoomState[], updatedAt? }`.
 - **`GET /api/heats/:roomCode`** (`HeatRoomResponseSchema`): `{ room: HeatRoomState, joinUrl? }`.
 
