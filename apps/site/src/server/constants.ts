@@ -63,6 +63,15 @@ export const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
 export const DEFAULT_INPUT_LEASE_MS = 5_000;
 export const DEFAULT_IDLE_EVICTION_MS = 60_000;
 /**
+ * Real ms an inactive spectator socket (no active driver/commander activity) may stay connected
+ * before the shard closes it with `IDLE_SPECTATOR_CLOSE_CODE` (4009). Prevents abandoned browser
+ * tabs from keeping an `IDLE_POLICY=break` shard awake and running 20 AI bots indefinitely.
+ * Override with `SPECTATOR_IDLE_MS`.
+ */
+export const DEFAULT_SPECTATOR_IDLE_MS = 5 * 60 * 1_000;
+/** WebSocket close code sent when disconnecting an idle spectator so the client pauses auto-reconnect. */
+export const IDLE_SPECTATOR_CLOSE_CODE = 4009;
+/**
  * Real ms with 0 connected sockets before Gemini brain calls pause and an `IDLE_POLICY=break`
  * site starts winding down. Kept short (90 s) because most visitors bounce within seconds and
  * every running minute costs ~50 brain calls; override with `IDLE_BREAK_MS`.
@@ -345,6 +354,7 @@ export interface SiteServerOptions {
   enableDecisionsAdcMonitor?: boolean;
   inputLeaseMs?: number;
   idleEvictionMs?: number;
+  spectatorIdleMs?: number;
   evictOnRunComplete?: boolean;
   idleBreakThresholdMs?: number;
   windDownMaxMs?: number;
@@ -418,6 +428,7 @@ export interface SiteServerContext {
   readonly verifyTransferPushToken: TransferPushTokenVerifier;
   readonly inputLeaseMs: number;
   readonly idleEvictionMs: number;
+  readonly spectatorIdleMs: number;
   readonly evictOnRunComplete: boolean;
   readonly idleBreakThresholdMs: number;
   readonly windDownMaxMs: number;

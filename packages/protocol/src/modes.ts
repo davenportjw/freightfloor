@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { DayKeySchema } from './calendar.js';
-import { ForkliftClassSchema } from './constants.js';
+import { ClientIdSchema, ForkliftClassSchema } from './constants.js';
 import { SiteIdSchema } from './sites.js';
 
 // ============================================================================
@@ -166,7 +166,7 @@ export const HeatRoomStateSchema = z.object({
 export type HeatRoomState = z.infer<typeof HeatRoomStateSchema>;
 
 export const CreateHeatRoomRequestSchema = z.object({
-  clientId: z.string().min(1).max(128).optional(),
+  clientId: ClientIdSchema.optional(),
   siteId: SiteIdSchema.optional(),
   isPublic: z.boolean().optional().default(true),
   maxPlayers: z.number().int().min(2).max(16).optional().default(8),

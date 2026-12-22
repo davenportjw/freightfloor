@@ -8,6 +8,7 @@ import {
   ClientMessageSchema,
   ContractDecisionSchema,
   CardsDecisionSchema,
+  CreateHeatRoomRequestSchema,
   DIFFICULTY_NAMES,
   DifficultyLevelSchema,
   GEMINI_RESPONSE_SCHEMAS,
@@ -29,6 +30,7 @@ import {
   TacticsDecisionSchema,
   TicketPayloadSchema,
   TransferSchema,
+  TrialRunSubmitSchema,
   dequantiseCoord,
   normaliseDifficultyKey,
   quantiseCoord,
@@ -120,6 +122,32 @@ describe('@warehouse/protocol', () => {
     it('round-trips JoinRequest and JoinResponse schemas', () => {
       const req = { name: 'Alice_01', clientId: 'client-uuid-12345678', prefer: 'den-1' as const };
       expect(JoinRequestSchema.parse(req)).toEqual(req);
+      expect(JoinRequestSchema.safeParse({ clientId: 'agent_1474f61c61bdc1d9741c9836' }).success).toBe(true);
+      expect(JoinRequestSchema.safeParse({ clientId: 'p1_1x7gaQsdtydl501S0Xo' }).success).toBe(true);
+      expect(JoinRequestSchema.safeParse({ clientId: 'bot:worker.1' }).success).toBe(true);
+      for (const bad of [
+        '../../../../etc/protocols',
+        'http://metadata.google.internal/computeMetadata/v1/',
+        'http://169.254.169.254/latest/meta-data/',
+        '<?xml version="1.0"?><p/>',
+        '/etc/protocols',
+        '..',
+        '.',
+        'has space',
+      ]) {
+        expect(JoinRequestSchema.safeParse({ clientId: bad }).success).toBe(false);
+        expect(CreateHeatRoomRequestSchema.safeParse({ clientId: bad }).success).toBe(false);
+        expect(
+          TrialRunSubmitSchema.safeParse({
+            clientId: bad,
+            rev: 1,
+            time: 12.5,
+            stars: 3,
+            strikes: 0,
+            track: 'AAAA',
+          }).success,
+        ).toBe(false);
+      }
 
       const res = {
         siteId: 'den-1' as const,

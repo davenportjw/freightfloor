@@ -654,6 +654,7 @@ function boot(webMcpController: AbortController | null = null): void {
         if (message) notify('error', 'Waiting line unavailable', message);
         store.changed();
       },
+      shouldPauseWhenHidden: () => !store.isDriving(),
     },
   );
 
@@ -1391,6 +1392,14 @@ function boot(webMcpController: AbortController | null = null): void {
         input.reset();
         store.clearAgentCommandPending(); // the socket died: no echo is coming
         store.setConn('reconnecting', `Retrying in ${Math.ceil(s.inMs / 1000)}s · ${s.reason}`);
+        break;
+      case 'paused':
+        input.reset();
+        store.clearAgentCommandPending();
+        store.setConn('idle', s.reason);
+        if (typeof document === 'undefined' || !document.hidden) {
+          notify('status', 'Connection paused', `${s.reason}. Click or press any key to reconnect.`);
+        }
         break;
       default:
         store.setConn('idle');
@@ -2162,8 +2171,14 @@ function boot(webMcpController: AbortController | null = null): void {
       rackLift.cancel(store.myVehicle());
       input.blur(performance.now());
     }
+    net.onVisibilityChange(document.hidden);
     poller.onVisibilityChange();
   });
+  const resumeIfPaused = (): void => {
+    if (!document.hidden && net.isPaused) net.resume();
+  };
+  window.addEventListener('pointerdown', resumeIfPaused, { passive: true });
+  window.addEventListener('keydown', resumeIfPaused, { passive: true });
   window.addEventListener('resize', () => {
     renderer.resize();
     unified?.resize();

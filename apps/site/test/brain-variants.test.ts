@@ -604,6 +604,67 @@ describe('Brain Variants: vertex-flash, decisions, decisions-batch, and hybrid',
     expect(broadcasts.at(-1)?.confidence).toBeCloseTo(0.89, 2);
   });
 
+  it('caps per-minute Vertex standby failover calls to standbyMaxCallsPerMin instead of full maxCallsPerMin', async () => {
+    const w = createWorld({ siteId: 'den-1', seed: 9607, agents: 6 });
+    w.pendingDecisions.length = 0;
+    for (const v of w.vehicles) {
+      v.battery = 90;
+      v.state = 'idle';
+      v.orders = [];
+      v.cargo = [];
+    }
+    w.orders = [];
+    postOrder(w, { zone: 'A', bayId: 'E1', p0: true, force: true });
+    postOrder(w, { zone: 'B', bayId: 'E2', force: true });
+    postOrder(w, { zone: 'C', bayId: 'E3', force: true });
+    postOrder(w, { zone: 'D', bayId: 'E4', force: true });
+
+    const failingTransport: DecisionsApiTransport = {
+      async create() {
+        const err = new Error('503 Service Unavailable');
+        (err as Error & { status?: number }).status = 503;
+        throw err;
+      },
+    };
+    let standbyCalls = 0;
+    const standbyFlash: BrainModelClient = {
+      async generateDecision(params) {
+        const idx = standbyCalls++;
+        const opts = (params.req?.options as Array<{ orderId?: number }> | undefined) ?? [];
+        const picked = opts[idx % Math.max(1, opts.length)]?.orderId ?? 1001;
+        return {
+          text: JSON.stringify({ orderIds: [String(picked)] }),
+          tokensIn: 180,
+          tokensOut: 16,
+          model: 'gemini-3.5-flash-lite',
+        };
+      },
+    };
+
+    const scheduler = new AgentBrainScheduler({
+      siteId: 'den-1',
+      variant: 'decisions-batch',
+      decisionsTransport: failingTransport,
+      standbyClient: standbyFlash,
+      maxCallsPerMin: 120,
+      standbyMaxCallsPerMin: 2,
+      maxConcurrent: 6,
+      standbyCooldownMs: 60_000,
+      persistence: new InMemoryPersistenceStore(),
+    });
+
+    const t0 = 1_700_200_000_000;
+    for (let i = 0; i < 4; i++) {
+      emitContractRequestIfNeeded(w, w.vehicles[i]!);
+    }
+
+    // Failover slice and subsequent standby drain within the same minute must not exceed standbyMaxCallsPerMin (2).
+    await scheduler.drainQueue(w, t0, [], { wait: true });
+    expect(standbyCalls).toBe(2);
+    await scheduler.drainQueue(w, t0 + 5_000, [], { wait: true });
+    expect(standbyCalls).toBe(2);
+  });
+
   it('parses reason-less compact schema responses and synthesizes factual notes', () => {
     // Verify none of the Gemini output schemas ask the model to emit free-text reason/note.
     for (const kind of ['contract', 'hazard', 'tactics', 'cards'] as const) {

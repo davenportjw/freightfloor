@@ -45,8 +45,10 @@ import {
   DEFAULT_IDLE_BREAK_MS,
   DEFAULT_IDLE_EVICTION_MS,
   DEFAULT_INPUT_LEASE_MS,
+  DEFAULT_SPECTATOR_IDLE_MS,
   DEFAULT_TICKET_SECRET,
   DEFAULT_WIND_DOWN_MAX_MS,
+  IDLE_SPECTATOR_CLOSE_CODE,
   TRANSFER_PUBLISH_RETRY_MS,
   WS_MAX_PAYLOAD_BYTES,
   broadcastToClients,
@@ -76,6 +78,8 @@ export {
   WS_MAX_PAYLOAD_BYTES,
   DEFAULT_INPUT_LEASE_MS,
   DEFAULT_IDLE_EVICTION_MS,
+  DEFAULT_SPECTATOR_IDLE_MS,
+  IDLE_SPECTATOR_CLOSE_CODE,
   DEFAULT_IDLE_BREAK_MS,
   DEFAULT_WIND_DOWN_MAX_MS,
   FLOOR_ORDERS_INTERVAL_MS,
@@ -142,6 +146,12 @@ export async function createSiteServer(
   const verifyTransferPushToken = options.verifyTransferPushToken ?? createPubSubPushVerifier();
   const inputLeaseMs = options.inputLeaseMs ?? DEFAULT_INPUT_LEASE_MS;
   const idleEvictionMs = options.idleEvictionMs ?? DEFAULT_IDLE_EVICTION_MS;
+  const envSpectatorIdleMs = Number(process.env.SPECTATOR_IDLE_MS);
+  const spectatorIdleMs =
+    options.spectatorIdleMs ??
+    (Number.isFinite(envSpectatorIdleMs) && envSpectatorIdleMs > 0
+      ? envSpectatorIdleMs
+      : DEFAULT_SPECTATOR_IDLE_MS);
   const evictOnRunComplete = options.evictOnRunComplete ?? true;
   const envIdleBreakMs = Number(process.env.IDLE_BREAK_MS);
   const idleBreakThresholdMs =
@@ -465,6 +475,7 @@ export async function createSiteServer(
     verifyTransferPushToken,
     inputLeaseMs,
     idleEvictionMs,
+    spectatorIdleMs,
     evictOnRunComplete,
     idleBreakThresholdMs,
     windDownMaxMs,

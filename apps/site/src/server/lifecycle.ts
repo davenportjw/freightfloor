@@ -95,6 +95,7 @@ export function createLifecycle(
     relocationCooldownUntil,
     persistedFinishedRuns,
     toPublicId,
+    spectatorIdleMs,
     idleBreakThresholdMs,
     windDownMaxMs,
     transferPublishRetryMs,
@@ -291,14 +292,26 @@ export function createLifecycle(
   }
 
   async function checkFactoryBreakPhase(nowMs: number = Date.now()): Promise<void> {
-    const connectedCount = countConnectedSockets(clients);
     const keepAlwaysWarm =
       process.env.IDLE_POLICY === 'warm' || process.env.IDLE_POLICY === 'run';
-    if (connectedCount > 0) {
-      const hasHumanOrSpectator = Array.from(clients).some(
-        (c) => c.authenticated && !c.externalAgent,
-      );
-      if (hasHumanOrSpectator) {
+    let hasActiveClient = false;
+    let hasActiveHuman = false;
+    for (const c of clients) {
+      if (!c.authenticated) continue;
+      const isActiveDriver = c.role === 'driver' && Boolean(c.vid);
+      const commanderRun = world.commanderRuns?.[c.clientId];
+      const isActiveCommander = Boolean(commanderRun?.active && !commanderRun.finished);
+      const isActiveSpectator =
+        !c.externalAgent && nowMs - c.lastHumanActivityAt <= spectatorIdleMs;
+      if (isActiveDriver || isActiveCommander || isActiveSpectator) {
+        hasActiveClient = true;
+        if (!c.externalAgent) {
+          hasActiveHuman = true;
+        }
+      }
+    }
+    if (hasActiveClient) {
+      if (hasActiveHuman) {
         ctx.lastHumanActiveAtMs = nowMs;
       }
       ctx.windingDownStartedAtMs = null;
