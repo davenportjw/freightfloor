@@ -7,6 +7,7 @@ import {
   createWorld,
   getVehicleSlipVel,
   postOrder,
+  serialize,
   setVehicleSlipVel,
   spawnPlayerVehicle,
   stepHuman,
@@ -842,6 +843,249 @@ describe('@warehouse/client (M4)', () => {
     expect(css).toContain('#run button.seg:not(:disabled):hover');
     expect(css).toContain('#run button.seg:disabled { cursor: default; }');
   });
+});
+
+describe('HUD panels, contract keying, clock display, and event log ordering', () => {
+  class FakeText {
+    constructor(public raw: string) {}
+    get textContent(): string { return this.raw; }
+    set textContent(v: string) { this.raw = String(v); }
+  }
+
+  class FakeEl {
+    tagName: string;
+    id = '';
+    className = '';
+    title = '';
+    disabled = false;
+    hidden = false;
+    inert = false;
+    children: Array<FakeEl | FakeText> = [];
+    private attrs = new Map<string, string>();
+    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+    readonly style = { props: new Map<string, string>(), setProperty(k: string, v: string) { this.props.set(k, v); } };
+    readonly dataset: Record<string, string>;
+    readonly classList: { contains: (c: string) => boolean; add: (c: string) => void; remove: (c: string) => void; toggle: (c: string, f?: boolean) => boolean };
+
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+      const self = this;
+      const k = (p: string) => `data-${p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+      this.dataset = new Proxy({} as Record<string, string>, {
+        set: (_t, p: string, val: string) => (self.attrs.set(k(p), String(val)), true),
+        get: (_t, p: string) => self.attrs.get(k(p)),
+      });
+      const classes = () => new Set(self.className.split(/\s+/).filter(Boolean));
+      this.classList = {
+        contains: (c) => classes().has(c),
+        add: (c) => { const s = classes(); s.add(c); self.className = [...s].join(' '); },
+        remove: (c) => { const s = classes(); s.delete(c); self.className = [...s].join(' '); },
+        toggle: (c, f) => { const next = f ?? !classes().has(c); next ? self.classList.add(c) : self.classList.remove(c); return next; },
+      };
+    }
+
+    get textContent(): string { return this.children.map((c) => c.textContent).join(''); }
+    set textContent(v: string) { this.children = v ? [new FakeText(String(v))] : []; }
+    setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+    getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+    append(...nodes: Array<FakeEl | FakeText | string>): void { for (const n of nodes) this.children.push(typeof n === 'string' ? new FakeText(n) : n); }
+    replaceChildren(...nodes: Array<FakeEl | FakeText | string>): void { this.children = []; this.append(...nodes); }
+    addEventListener(type: string, fn: (ev: unknown) => void): void { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
+    click(): void { for (const fn of this.listeners.get('click') ?? []) fn({ target: this, preventDefault() {} }); }
+    queryAll(pred: (el: FakeEl) => boolean): FakeEl[] {
+      const out: FakeEl[] = [];
+      const walk = (n: FakeEl | FakeText) => { if (n instanceof FakeEl) { if (pred(n)) out.push(n); n.children.forEach(walk); } };
+      walk(this);
+      return out;
+    }
+  }
+
+  function withFakeDom<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => new FakeEl(tag),
+      createElementNS: (_ns: string, tag: string) => new FakeEl(tag),
+      createTextNode: (text: string) => new FakeText(text),
+    };
+    return fn().finally(() => { (globalThis as Record<string, unknown>).document = prev; });
+  }
+
+  it('formats clock lines, time-of-day, shift countdowns, and Blitz timers', async () => {
+    const { clockLine, timeOfDay, shiftLeft, DASH } = await import('../src/ui/format.js');
+    const { formatBlitzRemaining } = await import('../src/ui/commandBar.js');
+    const { kpiView } = await import('../src/ui/kpiBar.js');
+    const { ClientStore } = await import('../src/state.js');
+
+    expect(clockLine(0)).toBe('Day 1 · 06:00 · Shift A');
+    expect(timeOfDay(0)).toBe('06:00');
+    expect(clockLine(2 * 1440 + 5 * 60 + 12)).toBe('Day 3 · 11:12 · Shift A');
+    expect(timeOfDay(2 * 1440 + 5 * 60 + 12)).toBe('11:12');
+    expect(shiftLeft(0)).toBe('8:00');
+    expect(shiftLeft(479)).toBe('0:01');
+    expect(formatBlitzRemaining({ runMode: 'blitz', runStartedAt: 100, runEndsAt: 280 }, 220)).toBe('01:00');
+    expect(formatBlitzRemaining({ runMode: 'blitz', runStartedAt: 100, runEndsAt: 280 }, 290)).toBe('00:00');
+    expect(formatBlitzRemaining({ runMode: 'blitz', runStartedAt: null, runEndsAt: null }, 0)).toBe('03:00');
+
+    const store = new ClientStore();
+    expect(kpiView(store, 0).clock).toBe(DASH);
+    store.welcomed = true;
+    store.world.t = 2 * 1440 + 5 * 60 + 12;
+    expect(kpiView(store, 0).clock).toBe('Day 3 · 11:12 · Shift A');
+  });
+
+  it('keys contract hands by player clientId (not vid) across welcome, delta, and mounted #contracts', () =>
+    withFakeDom(async () => {
+      const { ClientStore } = await import('../src/state.js');
+      const { mountContracts } = await import('../src/ui/contracts.js');
+      const w = createWorld({ seed: 5, siteId: 'den-1' });
+      const v = spawnPlayerVehicle(w, 'client-abc', 'PlayerOne')!;
+      const store = new ClientStore();
+      const myHand = {
+        cards: [{ id: 'c1', type: 'deliver', title: 'Fast Haul', desc: 'Deliver 4', progress: 2, goal: 4, pts: 40, status: 'active', starter: true }],
+        offer: [{ id: 'o1', type: 'deliver', title: 'Rush Pack', desc: 'Pick 1', progress: 0, goal: 2, pts: 30, status: 'offer', starter: false }],
+        pick: 1,
+      };
+      const vidHand = { cards: [{ id: 'wrong', type: 'deliver', title: 'Wrong Key', desc: '', progress: 1, goal: 1, pts: 99, status: 'active', starter: true }], offer: null, pick: null };
+      const snap = serialize(w) as unknown as Record<string, unknown>;
+      snap.cards = { 'client-abc': myHand, [v.id]: vidHand, 'ai-1': vidHand };
+      store.applyWelcome({ type: 'welcome', you: { clientId: 'client-abc', name: 'PlayerOne', vid: v.id, role: 'driver', siteId: 'den-1' }, snapshot: snap as never });
+
+      expect(store.myHand()?.cards[0]?.id).toBe('c1');
+      const root = new FakeEl('section');
+      const mod = mountContracts(root as unknown as HTMLElement, { store, actions: { refresh: () => mod.update(), keepCards: () => {} } as never });
+      mod.update();
+      expect(root.hidden).toBe(false);
+      expect(root.textContent).toContain('Fast Haul');
+      expect(root.textContent).not.toContain('Wrong Key');
+      expect(root.queryAll((e) => e.classList.contains('ct-bar'))[0]?.queryAll((e) => e.classList.contains('on'))).toHaveLength(2);
+      expect(root.queryAll((e) => e.getAttribute('data-role') === 'replacement-offer')).toHaveLength(1);
+
+      store.applyDelta({
+        type: 'delta',
+        t: w.t + 1,
+        vehicles: [],
+        events: [],
+        hands: { 'client-abc': { ...myHand, cards: [{ ...myHand.cards[0]!, progress: 4, status: 'done' }], offer: null, pick: null } as never },
+      });
+      mod.update();
+      expect(root.textContent).toContain('✓ Fast Haul');
+      expect(root.queryAll((e) => e.getAttribute('data-role') === 'replacement-offer')).toHaveLength(0);
+
+      // Empty delta.hands clears stale own hand while preserving AI hands.
+      store.applyDelta({ type: 'delta', t: w.t + 2, vehicles: [], events: [], hands: {} });
+      expect(store.myHand()).toBeNull();
+      expect(store.world.cards['ai-1']).toBeDefined();
+    }));
+
+  it('renders and updates collapsible HUD panels, floor KPI strip, and run capsule', () =>
+    withFakeDom(async () => {
+      const { createPanel, AUTO_COLLAPSE_WIDTH, panelStorageKey } = await import('../src/ui/panel.js');
+      const { mountFloorView } = await import('../src/ui/floorView.js');
+      const { mountRunCapsule } = await import('../src/ui/runCapsule.js');
+      const { ClientStore } = await import('../src/state.js');
+
+      const mem = new Map<string, string>();
+      const storage = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v) };
+      let width = 1600;
+      const panel = createPanel(
+        { id: 'testHud', title: 'Fleet', zone: 'left', defaultState: 'open', hotkey: 'B', summary: () => '12 active', storage, viewportWidth: () => width },
+        new FakeEl('div') as unknown as HTMLElement,
+      );
+      expect(panel.isOpen()).toBe(true);
+      expect(panel.header.getAttribute('aria-expanded')).toBe('true');
+
+      width = AUTO_COLLAPSE_WIDTH - 10;
+      panel.onViewportResize();
+      expect(panel.state()).toBe('collapsed');
+      expect(panel.root.queryAll((e) => e.classList.contains('panel-summary'))[0]?.textContent).toBe('12 active');
+
+      panel.toggle(true); // user override persists and ignores future auto-collapse
+      expect(JSON.parse(mem.get(panelStorageKey('testHud'))!)).toEqual({ state: 'open', user: true });
+      panel.onViewportResize();
+      expect(panel.isOpen()).toBe(true);
+
+      const store = new ClientStore();
+      const w = createWorld({ seed: 9, siteId: 'den-1' });
+      const v = spawnPlayerVehicle(w, 'p-hud', 'HudDriver')!;
+      Object.assign(v, { runMode: 'blitz', runStartedAt: 0, runEndsAt: 180, runPts: 85, streak: 3 });
+      store.applyWelcome({ type: 'welcome', you: { clientId: 'p-hud', name: 'HudDriver', vid: v.id, role: 'driver', siteId: 'den-1' }, snapshot: serialize(w) as never });
+      store.setConn('open');
+
+      const [kpis, banner, feed, runEl] = ['div', 'div', 'div', 'div'].map((t) => new FakeEl(t));
+      const ctx = { store, actions: { driveFromFloor: () => {}, panTo: () => {}, select: () => {}, follow: () => {}, setRunMode: () => {} } as never };
+      const floorView = mountFloorView(kpis as unknown as HTMLElement, banner as unknown as HTMLElement, feed as unknown as HTMLElement, ctx);
+      const runCap = mountRunCapsule(runEl as unknown as HTMLElement, ctx);
+
+      floorView.update();
+      runCap.update();
+      expect(kpis.hidden).toBe(true);
+      expect(runEl.hidden).toBe(false);
+      expect(runEl.textContent).toContain('03:00');
+      expect(runEl.textContent).toContain('85');
+      expect(runEl.textContent).toContain('🔥3');
+
+      store.world.vehicles = store.world.vehicles.map((x) => (x.id === v.id ? { ...x, human: false } : x));
+      store.world.t = 75;
+      store.world.day.shipped = 7;
+      store.world.day.onTime = 7;
+      floorView.update();
+      runCap.update();
+      expect(runEl.hidden).toBe(true);
+      expect(kpis.hidden).toBe(false);
+      expect(kpis.queryAll((e) => e.classList.contains('clock'))[0]?.textContent).toBe('Day 1 · 07:15 · Shift A');
+      expect(kpis.textContent).toContain('100%');
+    }));
+
+  it('orders incoming events newest-first in store, Events drawer tab, and live floor feed', () =>
+    withFakeDom(async () => {
+      const { ClientStore, EVENT_CAP } = await import('../src/state.js');
+      const { mountDrawer } = await import('../src/ui/drawer.js');
+      const { mountFloorView, FEED_MAX } = await import('../src/ui/floorView.js');
+
+      const w = createWorld({ seed: 12, siteId: 'den-1' });
+      const store = new ClientStore();
+      store.applyWelcome({ type: 'welcome', you: { clientId: 'spec-1', name: 'Watcher', vid: null, role: 'spectator', siteId: 'den-1' }, snapshot: serialize(w) as never });
+
+      const [drawerEl, kpis, banner, feed] = ['aside', 'div', 'div', 'div'].map((t) => new FakeEl(t));
+      const ctx = { store, actions: { setDrawer: () => {}, showLeaderboardModal: () => {}, select: () => {}, panTo: () => {}, follow: () => {}, driveFromFloor: () => {} } as never };
+      const drawer = mountDrawer(drawerEl as unknown as HTMLElement, ctx);
+      const floorView = mountFloorView(kpis as unknown as HTMLElement, banner as unknown as HTMLElement, feed as unknown as HTMLElement, ctx);
+      floorView.update();
+
+      store.ui.drawerOpen = true;
+      store.ui.drawerTab = 'events';
+      store.applyDelta({
+        type: 'delta',
+        t: w.t + 10,
+        vehicles: [],
+        events: [
+          { t: 10, type: 'truck', text: 'Truck #1 arrived' },
+          { t: 20, type: 'deliver', text: 'Pallet delivered' },
+          { t: 30, type: 'incident', text: 'Aisle bump' },
+          { t: 40, type: 'rush', text: 'Rush wave started' },
+          { t: 45, type: 'decision', text: 'Internal AI choice' },
+        ] as never,
+      });
+      drawer.update();
+      floorView.update();
+
+      expect(store.events.slice(0, 5).map((e) => e.text)).toEqual([
+        'Internal AI choice', 'Rush wave started', 'Aisle bump', 'Pallet delivered', 'Truck #1 arrived',
+      ]);
+      expect(drawerEl.queryAll((e) => e.classList.contains('log-row')).slice(0, 2).map((r) => r.textContent)).toEqual([
+        '06:45 ● Internal AI choice',
+        '06:40 ● Rush wave started',
+      ]);
+
+      const feedItems = feed.queryAll((e) => e.getAttribute('data-role') === 'feed-item');
+      expect(feedItems).toHaveLength(FEED_MAX);
+      expect(feedItems.map((b) => b.textContent)).toEqual(['Rush wave started', 'Aisle bump', 'Pallet delivered']);
+
+      const flood = Array.from({ length: EVENT_CAP + 20 }, (_, i) => ({ t: 100 + i, type: 'truck', text: `Bulk-${i}` }));
+      store.applyDelta({ type: 'delta', t: 300, vehicles: [], events: flood as never });
+      expect(store.events).toHaveLength(EVENT_CAP);
+      expect(store.events[0]?.text).toBe(`Bulk-${EVENT_CAP + 19}`);
+    }));
 });
 
 
