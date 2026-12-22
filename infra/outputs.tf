@@ -32,6 +32,8 @@ output "ai_quotas_and_caps" {
     agent_daily_budget_usd              = var.agent_daily_budget_usd
     nl_command_daily_budget_usd         = var.nl_command_daily_budget_usd
     brain_max_rpm_per_site              = var.brain_max_rpm_per_site
+    brain_standby_max_rpm_per_site      = var.brain_standby_max_rpm_per_site
+    spectator_idle_ms                   = var.spectator_idle_ms
     max_concurrent_brain_calls          = var.max_concurrent_brain_calls
     vertex_daily_input_token_quota      = var.vertex_daily_input_token_quota
     vertex_per_minute_input_token_quota = var.vertex_per_minute_input_token_quota
@@ -43,10 +45,5 @@ output "ai_quotas_and_caps" {
 output "tfstate_bucket" {
   description = "GCS bucket storing the remote Terraform state"
   value       = var.suffix == "" ? "gs://${google_storage_bucket.tfstate[0].name}/terraform/state" : "gs://${var.project_id}-tfstate/terraform/state"
-}
-
-output "decisions_api_secret_id" {
-  description = "Secret Manager secret ID for the temporary Gemini Decisions API key exception (retired once daily ADC check turns green)"
-  value       = google_secret_manager_secret.gemini_decisions_api_key.secret_id
 }
 

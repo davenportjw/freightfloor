@@ -85,7 +85,7 @@ variable "enable_dispatchers_call" {
 variable "agent_daily_budget_usd" {
   description = "Daily USD cap across all site shards for autonomous Gemini shift brains and Dispatcher's Call"
   type        = number
-  default     = 10
+  default     = 3
 }
 
 variable "nl_command_daily_budget_usd" {
@@ -98,6 +98,18 @@ variable "brain_max_rpm_per_site" {
   description = "Maximum Gemini brain calls per minute per regional site shard"
   type        = number
   default     = 120
+}
+
+variable "brain_standby_max_rpm_per_site" {
+  description = "Maximum per-minute calls while on unbatched Vertex generative standby failover"
+  type        = number
+  default     = 30
+}
+
+variable "spectator_idle_ms" {
+  description = "Real ms an inactive spectator socket may remain connected before idle disconnect (4009)"
+  type        = number
+  default     = 300000
 }
 
 variable "max_concurrent_brain_calls" {

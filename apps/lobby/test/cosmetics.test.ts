@@ -42,6 +42,21 @@ describe('GET /api/profile/cosmetics', () => {
     expect(
       (await app.inject({ method: 'GET', url: '/api/profile/cosmetics?clientId=' })).statusCode,
     ).toBe(400);
+    for (const malicious of [
+      '../../../../etc/protocols',
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+      'http://169.254.169.254/latest/meta-data/',
+      '<?xml version="1.0"?><!DOCTYPE p><p/>',
+    ]) {
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/api/profile/cosmetics?clientId=${encodeURIComponent(malicious)}`,
+          })
+        ).statusCode,
+      ).toBe(400);
+    }
     await app.close();
   });
 

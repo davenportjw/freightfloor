@@ -238,46 +238,9 @@ resource "google_secret_manager_secret_iam_member" "lobby_secret_accessor" {
   member    = "serviceAccount:${google_service_account.lobby.email}"
 }
 
-# 4b. Legacy Secret Manager Fallback: Gemini Decisions API Key
-# `@warehouse/site` now calls `gemini-decision-2` natively over Google Cloud Vertex AI ADC
-# (`POST /v1beta1/projects/<project>/locations/global/decisions`). Kept as an inactive hot-fallback secret
-# so rolling image updates before/during IAM role propagation never drop Decisions coverage.
-resource "google_apikeys_key" "gemini_decisions" {
-  project      = var.project_id
-  name         = "warehouse-decisions-key${var.suffix}"
-  display_name = "Warehouse Gemini Decisions API Key (${var.suffix == "" ? "prod" : var.suffix})"
-
-  restrictions {
-    api_targets {
-      service = "generativelanguage.googleapis.com"
-    }
-  }
-
-  depends_on = [google_project_service.apis]
-}
-
-resource "google_secret_manager_secret" "gemini_decisions_api_key" {
-  project   = var.project_id
-  secret_id = "gemini-decisions-api-key${var.suffix}"
-
-  replication {
-    auto {}
-  }
-
-  depends_on = [google_project_service.apis]
-}
-
-resource "google_secret_manager_secret_version" "gemini_decisions_api_key" {
-  secret      = google_secret_manager_secret.gemini_decisions_api_key.id
-  secret_data = google_apikeys_key.gemini_decisions.key_string
-}
-
-resource "google_secret_manager_secret_iam_member" "site_decisions_secret_accessor" {
-  project   = var.project_id
-  secret_id = google_secret_manager_secret.gemini_decisions_api_key.secret_id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${google_service_account.site.email}"
-}
+# 4b. Gemini Decisions API (`gemini-decision-2`) runs natively over Google Cloud Vertex AI ADC
+# (`POST /v1/projects/<project>/locations/global/decisions`) via `roles/aiplatform.user` on
+# `warehouse-site`, so no prepaid AI Studio API key or Secret Manager secret is required.
 
 # 5. Firestore Native Database & TTL Policy on `journal` collection group (`expireAt` field)
 resource "google_firestore_database" "default" {
@@ -547,6 +510,14 @@ resource "google_cloud_run_v2_service" "site" {
         value = tostring(var.brain_max_rpm_per_site)
       }
       env {
+        name  = "BRAIN_STANDBY_MAX_RPM"
+        value = tostring(var.brain_standby_max_rpm_per_site)
+      }
+      env {
+        name  = "SPECTATOR_IDLE_MS"
+        value = tostring(var.spectator_idle_ms)
+      }
+      env {
         name  = "MAX_CONCURRENT_BRAIN_CALLS"
         value = tostring(var.max_concurrent_brain_calls)
       }
@@ -584,15 +555,6 @@ resource "google_cloud_run_v2_service" "site" {
           }
         }
       }
-      env {
-        name = "GEMINI_DECISIONS_API_KEY"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.gemini_decisions_api_key.secret_id
-            version = "latest"
-          }
-        }
-      }
 
       # Snapshot restore + Firestore/Pub/Sub init can take ~15-25s on a cold
       # instance; allow up to ~60s before the revision is marked unhealthy.
@@ -611,8 +573,6 @@ resource "google_cloud_run_v2_service" "site" {
     google_project_service.apis,
     google_secret_manager_secret_version.ticket_hmac_key,
     google_secret_manager_secret_iam_member.site_secret_accessor,
-    google_secret_manager_secret_version.gemini_decisions_api_key,
-    google_secret_manager_secret_iam_member.site_decisions_secret_accessor,
     google_project_iam_member.site_roles,
     google_pubsub_topic_iam_member.site_transfers_publisher,
     google_model_armor_template.warehouse_orders,

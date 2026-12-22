@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   backoffDelay,
+  HIDDEN_TAB_DISCONNECT_MS,
+  IDLE_DISCONNECT_CLOSE_CODE,
   isStaleJoin,
   NetClient,
   POLICY_CLOSE_RETRY_MS,
@@ -204,6 +206,73 @@ describe('NetClient site moves, join races and reconnect policy', () => {
     const r2 = statuses.at(-1)!;
     expect(r2.kind === 'retrying' && r2.inMs).toBeGreaterThanOrEqual(POLICY_CLOSE_RETRY_MS);
     expect(r2.kind === 'retrying' && r2.reason).toMatch(/Connection rejected: Ticket consumed/);
+    net.stop();
+  });
+
+  it('4009 (idle spectator disconnect) pauses without auto-reconnecting until resume() is called', async () => {
+    const statuses: NetStatus[] = [];
+    const net = makeNet(statuses);
+    await net.join('den-1');
+    const sock = TestSocket.instances[0]!;
+    sock.accept();
+    sock.welcome();
+    sock.serverClose(IDLE_DISCONNECT_CLOSE_CODE, 'Idle spectator disconnected; reconnect to resume');
+
+    expect(net.isPaused).toBe(true);
+    expect(statuses.at(-1)).toEqual({
+      kind: 'paused',
+      reason: 'Idle spectator disconnected; reconnect to resume',
+    });
+
+    // Even after a long idle period, no background reconnects occur.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(TestSocket.instances).toHaveLength(1);
+
+    // Explicit resume reconnects cleanly.
+    net.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(TestSocket.instances).toHaveLength(2);
+    expect(net.isPaused).toBe(false);
+    net.stop();
+  });
+
+  it('pauses non-driving sockets after HIDDEN_TAB_DISCONNECT_MS in background and resumes when visible', async () => {
+    const statuses: NetStatus[] = [];
+    let driving = false;
+    const net = new NetClient(() => ({ clientId: 'c' }), {
+      onStatus: (s) => statuses.push(s),
+      onMessage: () => {},
+      shouldPauseWhenHidden: () => !driving,
+    });
+    await net.join('den-1');
+    const sock1 = TestSocket.instances[0]!;
+    sock1.accept();
+    sock1.welcome();
+
+    // Backgrounding while actively driving keeps the socket alive.
+    driving = true;
+    net.onVisibilityChange(true);
+    await vi.advanceTimersByTimeAsync(HIDDEN_TAB_DISCONNECT_MS + 1_000);
+    expect(sock1.readyState).toBe(TestSocket.OPEN);
+    net.onVisibilityChange(false);
+
+    // Backgrounding as a spectator/non-driver pauses after HIDDEN_TAB_DISCONNECT_MS.
+    driving = false;
+    net.onVisibilityChange(true);
+    await vi.advanceTimersByTimeAsync(HIDDEN_TAB_DISCONNECT_MS + 100);
+    expect(sock1.readyState).toBe(TestSocket.CLOSED);
+    expect(net.isPaused).toBe(true);
+    expect(statuses.at(-1)?.kind).toBe('paused');
+
+    // No reconnects happen while hidden.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(TestSocket.instances).toHaveLength(1);
+
+    // Returning to the tab automatically reconnects.
+    net.onVisibilityChange(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(TestSocket.instances).toHaveLength(2);
+    expect(net.isPaused).toBe(false);
     net.stop();
   });
 });

@@ -213,6 +213,8 @@ export {
   AgentModelSchema,
   AgentRegisterRequestSchema,
   AgentRegisterResponseSchema,
+  CLIENT_ID_PATTERN,
+  ClientIdSchema,
   DailyBoardResponseSchema,
   DailyBoardRowSchema,
   DailyInfoSchema,

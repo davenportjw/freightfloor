@@ -130,6 +130,11 @@ export const MAX_CONCURRENT_BRAIN_CALLS =
 /** Maximum Gemini brain calls per minute per shard (sliding 60 s window). */
 export const BRAIN_MAX_CALLS_PER_MIN =
   Number(process.env.BRAIN_MAX_RPM) > 0 ? Number(process.env.BRAIN_MAX_RPM) : 120;
+/** Lower per-minute cap while on unbatched Vertex generative standby (prevents failover call spikes). */
+export const BRAIN_STANDBY_MAX_CALLS_PER_MIN =
+  Number(process.env.BRAIN_STANDBY_MAX_RPM) > 0
+    ? Number(process.env.BRAIN_STANDBY_MAX_RPM)
+    : 30;
 /** Total model attempts per decision (1 initial + 1 retry). */
 export const BRAIN_MAX_ATTEMPTS = 2;
 export const BRAIN_ERROR_BACKOFF_MS = 3000;
@@ -613,6 +618,8 @@ export interface AgentBrainSchedulerOptions {
   modelName?: string;
   maxConcurrent?: number;
   maxCallsPerMin?: number;
+  /** Per-minute cap applied while on unbatched Vertex generative standby (defaults to min(maxCallsPerMin, BRAIN_STANDBY_MAX_CALLS_PER_MIN)). */
+  standbyMaxCallsPerMin?: number;
   retryDelayMs?: number;
   getArmorBlocks1h?: (nowMs: number) => number;
   onDecisionBroadcast?: (msg: BrainDecisionBroadcast) => void;
@@ -632,6 +639,7 @@ export class AgentBrainScheduler {
   public readonly plannerModelName: string;
   private readonly maxConcurrent: number;
   private readonly maxCallsPerMin: number;
+  private readonly standbyMaxCallsPerMin: number;
   private readonly retryDelayMs: number;
   private readonly getArmorBlocks1h?: (nowMs: number) => number;
   private readonly onDecisionBroadcast?: (msg: BrainDecisionBroadcast) => void;
@@ -710,6 +718,10 @@ export class AgentBrainScheduler {
     this.persistence = opts.persistence;
     this.maxConcurrent = opts.maxConcurrent ?? MAX_CONCURRENT_BRAIN_CALLS;
     this.maxCallsPerMin = opts.maxCallsPerMin ?? BRAIN_MAX_CALLS_PER_MIN;
+    this.standbyMaxCallsPerMin =
+      opts.standbyMaxCallsPerMin !== undefined
+        ? Math.max(1, opts.standbyMaxCallsPerMin)
+        : Math.min(this.maxCallsPerMin, BRAIN_STANDBY_MAX_CALLS_PER_MIN);
     this.retryDelayMs = opts.retryDelayMs ?? 120;
     this.getArmorBlocks1h = opts.getArmorBlocks1h;
     this.onDecisionBroadcast = opts.onDecisionBroadcast;
@@ -894,9 +906,11 @@ export class AgentBrainScheduler {
 
     this.pruneSamples(nowMs);
 
+    const recentAttempts1m = this.callSamples.length + this.errorSamples.length;
+
     // Tick-batched path for `decisions-batch` and `hybrid` variants when not on Vertex standby.
     if ((this.batchClient || this.hybridClient) && !this.isStandbyActive(nowMs) && candidates.length > 0) {
-      if (this.inFlightReqIds.size < this.maxConcurrent && this.callSamples.length < this.maxCallsPerMin) {
+      if (this.inFlightReqIds.size < this.maxConcurrent && recentAttempts1m < this.maxCallsPerMin) {
         const batchSlice = candidates.slice(0, Math.max(1, this.maxConcurrent * 2));
         for (const r of batchSlice) this.inFlightReqIds.add(r.id);
         const batchPromise = this.executeBatchRequests(world, batchSlice, nowMs, extraUntrustedStrings)
@@ -915,13 +929,15 @@ export class AgentBrainScheduler {
       return;
     }
 
-    const activeClientOverride = this.isStandbyActive(nowMs) ? this.standbyClient : undefined;
+    const onStandby = this.isStandbyActive(nowMs);
+    const activeClientOverride = onStandby ? this.standbyClient : undefined;
+    const effectiveMaxCallsPerMin = onStandby ? this.standbyMaxCallsPerMin : this.maxCallsPerMin;
     const dispatched: Promise<void>[] = [];
     for (const req of candidates) {
       if (this.inFlightReqIds.size >= this.maxConcurrent) {
         break;
       }
-      if (this.callSamples.length + this.inFlightReqIds.size >= this.maxCallsPerMin) {
+      if (recentAttempts1m + this.inFlightReqIds.size >= effectiveMaxCallsPerMin) {
         break;
       }
       dispatched.push(this.dispatchOne(world, req, nowMs, extraUntrustedStrings, activeClientOverride));
@@ -1022,7 +1038,11 @@ export class AgentBrainScheduler {
       const errMsg = err instanceof Error ? err.message : String(err);
       if (this.standbyClient && isDecisionsProviderUnavailableError(err)) {
         this.enterStandby(errMsg, nowMs);
-        const fallbackSlice = requests.slice(0, this.maxConcurrent);
+        this.pruneSamples(nowMs);
+        const recentAttempts = this.callSamples.length + this.errorSamples.length;
+        const standbyHeadroom = Math.max(0, this.standbyMaxCallsPerMin - recentAttempts);
+        const fallbackCap = Math.min(this.maxConcurrent, standbyHeadroom);
+        const fallbackSlice = requests.slice(0, fallbackCap);
         await Promise.all(
           fallbackSlice.map((req) =>
             this.executeRequest(world, req, nowMs, extraUntrustedStrings, this.standbyClient),

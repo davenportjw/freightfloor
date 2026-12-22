@@ -47,6 +47,10 @@ export const RECONNECT_JITTER = 0.3;
 export const POLICY_CLOSE_RETRY_MS = 15_000;
 /** Site close codes that must not be hammered with fast retries. */
 export const SLOW_RETRY_CLOSE_CODES: ReadonlySet<number> = new Set([4003, 4008]);
+/** Site close code sent when disconnecting an idle spectator; client pauses instead of reconnecting. */
+export const IDLE_DISCONNECT_CLOSE_CODE = 4009;
+/** Time a backgrounded non-driving tab stays connected before pausing to let idle shards sleep. */
+export const HIDDEN_TAB_DISCONNECT_MS = 90_000;
 
 /**
  * Exponential backoff with ±30% jitter so a fleet of clients dropped together does not reconnect
@@ -91,7 +95,8 @@ export type NetStatus =
   | { kind: 'joining' }
   | { kind: 'connecting'; siteId: SiteId }
   | { kind: 'open'; siteId: SiteId }
-  | { kind: 'retrying'; inMs: number; reason: string };
+  | { kind: 'retrying'; inMs: number; reason: string }
+  | { kind: 'paused'; reason: string };
 
 export interface JoinOptions {
   requeue?: boolean;
@@ -118,6 +123,8 @@ export interface NetHandlers {
    * once a queue request succeeds again. Polling keeps retrying; nothing is faked meanwhile.
    */
   onQueueError?(message: string | null): void;
+  /** Returns whether an open socket may pause after `HIDDEN_TAB_DISCONNECT_MS` in a hidden tab (default true). */
+  shouldPauseWhenHidden?(): boolean;
 }
 
 async function readError(res: Response): Promise<string> {
@@ -134,10 +141,14 @@ export class NetClient {
   private ws: WebSocket | null = null;
   private attempts = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private queuePollTimer: ReturnType<typeof setInterval> | null = null;
   private claimingSeat = false;
   private joining = false;
   private stopped = false;
+  private pausedForIdle = false;
+  private reconnectWhenVisible = false;
+  private tabHidden = false;
   /** Monotonic join sequence: responses from a superseded join are dropped. */
   private joinSeq = 0;
   private joinAbort: AbortController | null = null;
@@ -161,6 +172,74 @@ export class NetClient {
 
   get isOpen(): boolean {
     return !!this.ws && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  get isPaused(): boolean {
+    return this.pausedForIdle || this.reconnectWhenVisible;
+  }
+
+  private isDocumentHidden(): boolean {
+    return this.tabHidden || (typeof document !== 'undefined' && Boolean(document.hidden));
+  }
+
+  private clearHiddenDisconnectTimer(): void {
+    if (!this.hiddenDisconnectTimer) return;
+    clearTimeout(this.hiddenDisconnectTimer);
+    this.hiddenDisconnectTimer = null;
+  }
+
+  /** Pause background reconnect loops when the tab is hidden; resume cleanly on return. */
+  onVisibilityChange(
+    hidden: boolean = typeof document !== 'undefined' && Boolean(document.hidden),
+  ): void {
+    this.tabHidden = hidden;
+    if (this.stopped) return;
+    if (hidden) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+        this.reconnectWhenVisible = true;
+        this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+      }
+      if (this.isOpen && !this.hiddenDisconnectTimer) {
+        const scheduleHiddenCheck = (): void => {
+          this.hiddenDisconnectTimer = setTimeout(() => {
+            this.hiddenDisconnectTimer = null;
+            if (this.stopped || !this.isOpen || !this.isDocumentHidden()) return;
+            const mayPause = this.handlers.shouldPauseWhenHidden
+              ? this.handlers.shouldPauseWhenHidden()
+              : true;
+            if (!mayPause) {
+              scheduleHiddenCheck();
+              return;
+            }
+            this.stopQueuePolling();
+            this.closeSocket();
+            this.reconnectWhenVisible = true;
+            this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+          }, HIDDEN_TAB_DISCONNECT_MS);
+        };
+        scheduleHiddenCheck();
+      }
+      return;
+    }
+
+    this.clearHiddenDisconnectTimer();
+    if (this.reconnectWhenVisible && !this.pausedForIdle && !this.isOpen && !this.joining) {
+      this.reconnectWhenVisible = false;
+      void this.connect(this.siteId ?? undefined);
+    }
+  }
+
+  /** Resume a socket that was paused due to inactivity or background tab visibility. */
+  resume(): void {
+    if (this.stopped) return;
+    if (!this.pausedForIdle && !this.reconnectWhenVisible) return;
+    this.pausedForIdle = false;
+    this.reconnectWhenVisible = false;
+    if (!this.isOpen && !this.joining) {
+      void this.connect(this.siteId ?? undefined);
+    }
   }
 
   private isAutoClaimEnabled(): boolean {
@@ -192,6 +271,9 @@ export class NetClient {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.clearHiddenDisconnectTimer();
+    this.pausedForIdle = false;
+    this.reconnectWhenVisible = false;
     const opts: JoinOptions =
       typeof resumeOrOptions === 'object' && resumeOrOptions !== null
         ? { ...resumeOrOptions, ...(extraOptions ?? {}) }
@@ -392,6 +474,9 @@ export class NetClient {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.clearHiddenDisconnectTimer();
+    this.pausedForIdle = false;
+    this.reconnectWhenVisible = false;
     this.supersedeJoins();
     this.stopped = false;
     this.siteId = siteId;
@@ -467,8 +552,11 @@ export class NetClient {
   stop(): void {
     this.supersedeJoins();
     this.stopped = true;
+    this.pausedForIdle = false;
+    this.reconnectWhenVisible = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.clearHiddenDisconnectTimer();
     this.stopQueuePolling();
     this.closeSocket();
     this.handlers.onStatus({ kind: 'idle' });
@@ -539,7 +627,24 @@ export class NetClient {
       if (this.ws !== socket) return;
       this.ws = null;
       this.socketSiteId = null;
+      this.clearHiddenDisconnectTimer();
       if (this.stopped) return;
+      if (ev.code === IDLE_DISCONNECT_CLOSE_CODE) {
+        this.stopQueuePolling();
+        this.pausedForIdle = true;
+        this.reconnectWhenVisible = false;
+        this.handlers.onStatus({
+          kind: 'paused',
+          reason: ev.reason || 'Paused after inactivity — click to reconnect',
+        });
+        return;
+      }
+      if (this.isDocumentHidden()) {
+        this.stopQueuePolling();
+        this.reconnectWhenVisible = true;
+        this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+        return;
+      }
       if (SLOW_RETRY_CLOSE_CODES.has(ev.code)) {
         // Policy close (auth rejected / site full): surface the server's reason and slow down.
         this.nextRetryFloorMs = POLICY_CLOSE_RETRY_MS;
@@ -556,6 +661,11 @@ export class NetClient {
 
   private scheduleReconnect(reason: string): void {
     if (this.timer || this.stopped) return;
+    if (this.isDocumentHidden()) {
+      this.reconnectWhenVisible = true;
+      this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+      return;
+    }
     const delay = Math.max(this.nextRetryFloorMs, backoffDelay(this.attempts++));
     this.nextRetryFloorMs = 0;
     this.handlers.onStatus({ kind: 'retrying', inMs: delay, reason });

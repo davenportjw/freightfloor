@@ -176,7 +176,7 @@ async function connectWsClient(
 function makeTicket(
   clientId: string,
   name: string,
-  opts?: { siteId?: SiteId; expOffsetMs?: number; isBot?: boolean },
+  opts?: { siteId?: SiteId; expOffsetMs?: number; isBot?: boolean; role?: 'driver' | 'spectator' },
 ): string {
   const now = Date.now();
   return signTicket(
@@ -186,6 +186,7 @@ function makeTicket(
       name,
       exp: now + (opts?.expOffsetMs ?? 60_000),
       isBot: opts?.isBot ?? false,
+      ...(opts?.role ? { role: opts.role } : {}),
     },
     DEFAULT_TICKET_SECRET,
   );
@@ -1111,7 +1112,7 @@ describe('M2 & M3: @warehouse/site server, brain scheduler, governance, and armo
       'gemini-3.5-flash-lite',
       'gemini-4-argon',
     ]);
-    expect(AGENT_DAILY_BUDGET_USD).toBe(10);
+    expect(AGENT_DAILY_BUDGET_USD).toBe(3);
     expect(NL_COMMAND_DAILY_BUDGET_USD).toBe(1.5);
     expect(BRAIN_MAX_CALLS_PER_MIN).toBe(120);
     // Vertex list price for gemini-3.5-flash-lite: $0.30 / 1M input + $2.50 / 1M output.
@@ -1984,6 +1985,37 @@ describe('M2 & M3: @warehouse/site server, brain scheduler, governance, and armo
     expect(evicted.pts).toBe(165);
     expect(evicted.shipped).toBe(6);
     expect(evicted.runMode).toBe('blitz');
+  });
+
+  it('34. disconnects idle spectators with close code 4009 and lets the shard enter break phase', async () => {
+    const { server, wsUrl } = await bootServer({
+      spectatorIdleMs: 5_000,
+      idleBreakThresholdMs: 1_000,
+      windDownMaxMs: 500,
+    });
+    const t0 = Date.now();
+    const ticket = makeTicket('idle-spectator-01', 'QuietWatcher', { role: 'spectator' });
+    const client = await connectWsClient(`${wsUrl}?ticket=${encodeURIComponent(ticket)}`);
+    activeClients.push(client);
+    const welcome = await client.waitForType('welcome');
+    expect(welcome.you.role).toBe('spectator');
+    expect(welcome.you.vid).toBeNull();
+
+    // While within spectatorIdleMs, socket stays open and shard stays running.
+    await server.stepTick(t0 + 2_500);
+    expect(server.world.phase).toBe('running');
+
+    // Past spectatorIdleMs, the server closes the idle spectator with 4009 and begins winding down.
+    const closePromise = client.waitForClose();
+    await server.stepTick(t0 + 6_000);
+    const closed = await closePromise;
+    expect(closed.code).toBe(4009);
+    expect(closed.reason).toContain('Idle spectator');
+    expect(server.world.phase).toBe('winding_down');
+
+    // Once windDownMaxMs elapses with no active clients, the shard enters break phase.
+    await server.checkFactoryBreakPhase(t0 + 7_500);
+    expect(server.world.phase).toBe('break');
   });
 });
 

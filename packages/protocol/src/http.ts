@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { DayKeySchema } from './calendar.js';
-import { PhaseSchema, RunModeSchema } from './constants.js';
+import { CLIENT_ID_PATTERN, ClientIdSchema, PhaseSchema, RunModeSchema } from './constants.js';
 import {
   CosmeticCatalogItemSchema,
   CosmeticLoadoutSchema,
@@ -36,9 +36,11 @@ export const QueueStatusSchema = z.object({
 });
 export type QueueStatus = z.infer<typeof QueueStatusSchema>;
 
+export { CLIENT_ID_PATTERN, ClientIdSchema };
+
 export const JoinRequestSchema = z.object({
   name: z.string().min(1).max(64).optional(),
-  clientId: z.string().min(1).max(128),
+  clientId: ClientIdSchema,
   prefer: SiteIdSchema.optional(),
   resume: z.string().min(2).max(64).optional(),
   mode: RunModeSchema.optional(),
@@ -102,7 +104,7 @@ export const JoinResponseSchema = z.object({
   ticket: z.string().min(1),
   expiresAt: z.number().int().nonnegative(),
   name: z.string().min(2).max(20).optional(),
-  clientId: z.string().min(1).max(128).optional(),
+  clientId: ClientIdSchema.optional(),
   role: z.enum(['driver', 'spectator']).optional(),
   isBot: z.boolean().optional(),
   /** True when this seat belongs to a BYO external agent (`POST /api/agents/join`). */
@@ -383,7 +385,7 @@ export const TrialGhostTrackSchema = z
 export const TrialRunSubmitSchema = z
   .object({
     /** Browser-local raw clientId (bearer credential; never echoed back). */
-    clientId: z.string().min(1).max(128),
+    clientId: ClientIdSchema,
     /** Level rules revision the run was driven on (`trialRev(level)`). */
     rev: z.number().int().min(1).max(1000),
     /** Level time in seconds (multiple of 0.1). */

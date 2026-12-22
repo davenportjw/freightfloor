@@ -68,6 +68,7 @@ import {
 } from '../cosmetics.js';
 import { parseDispatchersCallActionId } from '../dispatchersCall.js';
 import {
+  IDLE_SPECTATOR_CLOSE_CODE,
   MAX_DRIVERS,
   MAX_DRIVERS_PER_CLIENT,
   MAX_SOCKETS,
@@ -117,6 +118,7 @@ export function createWsHandler(
     enableRackLiftMinigame,
     inputLeaseMs,
     idleEvictionMs,
+    spectatorIdleMs,
     evictOnRunComplete,
     world,
     app,
@@ -318,6 +320,9 @@ export function createWsHandler(
       c.vid = null;
       c.role = 'spectator';
       c.evictedReason = reason;
+      // Grant a fresh spectator grace window so players finishing or idling out of a run can
+      // read the summary modal before the idle-spectator disconnect (4009) fires.
+      c.lastHumanActivityAt = nowMs;
       sendTo(c.socket, {
         type: 'runEvicted',
         vid: evictedVid,
@@ -337,8 +342,36 @@ export function createWsHandler(
 
   function checkInputLeases(nowMs: number): void {
     let releasedAny = false;
-    for (const c of clients) {
-      if (!c.authenticated || !c.vid) continue;
+    for (const c of [...clients]) {
+      if (!c.authenticated) continue;
+      if (!c.vid) {
+        if (
+          c.role === 'spectator' &&
+          !c.externalAgent &&
+          !hasActiveCommanderRun(c.clientId) &&
+          nowMs - c.lastHumanActivityAt > spectatorIdleMs
+        ) {
+          let siblingActive = false;
+          for (const other of clients) {
+            if (
+              other !== c &&
+              other.authenticated &&
+              other.clientId === c.clientId &&
+              (Boolean(other.vid) || nowMs - other.lastHumanActivityAt <= spectatorIdleMs)
+            ) {
+              siblingActive = true;
+              break;
+            }
+          }
+          if (!siblingActive && c.socket.readyState === WebSocket.OPEN) {
+            c.socket.close(
+              IDLE_SPECTATOR_CLOSE_CODE,
+              'Idle spectator disconnected; reconnect to resume',
+            );
+          }
+        }
+        continue;
+      }
       if (c.role === 'driver' && nowMs - c.lastHumanActivityAt > idleEvictionMs) {
         const v = world.vehicles.find((x) => x.id === c.vid);
         if (v?.autopilot && !v.runFinished) continue;

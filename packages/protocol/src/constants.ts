@@ -209,6 +209,16 @@ export const FLOOR_CRISIS_KINDS = [
 export const FloorCrisisKindSchema = z.enum(FLOOR_CRISIS_KINDS);
 export type FloorCrisisKind = z.infer<typeof FloorCrisisKindSchema>;
 
+/** Safe character set for `clientId` (UUIDs, agent ids, public ids; rejects path/URL/XML payloads). */
+export const CLIENT_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export const ClientIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(CLIENT_ID_PATTERN, 'clientId contains invalid characters')
+  .refine((v) => v !== '.' && !v.includes('..'), 'clientId must not contain path traversal segments');
+
 export const ActiveCrisisSchema = z.object({
   kind: FloorCrisisKindSchema,
   label: z.string(),
