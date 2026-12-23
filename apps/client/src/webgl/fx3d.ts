@@ -50,7 +50,7 @@ export const SPOTLIGHT_MAX_INTENSITY = 28;
 export const MAX_POOL_POINT_LIGHTS = 3;
 export const POINT_LIGHT_MIN_NIGHT_FACTOR = 0.2;
 export const POINT_LIGHT_DISTANCE_M = 10.5;
-export const POINT_LIGHT_MAX_INTENSITY = 14;
+export const POINT_LIGHT_MAX_INTENSITY = 11;
 export const MAX_SHIFT_WEAR = 420;
 
 export interface Fx3DUpdateOptions {
@@ -1124,7 +1124,7 @@ export class PointLightPool3D {
         const bx = heroPose.x + Math.cos(heroPose.a) * bxOff;
         const by = heroPose.y + Math.sin(heroPose.a) * bxOff;
         const pulse = reducedMotion ? 0.86 : 0.66 + 0.34 * Math.sin(nowMs * 0.0078);
-        l0.position.set(bx * TILE_M, 2.35, by * TILE_M);
+        l0.position.set(bx * TILE_M, 2.65, by * TILE_M);
         l0.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
         l0.intensity = baseIntensity * pulse;
         l0.visible = true;
@@ -1238,7 +1238,7 @@ export class PointLightPool3D {
         const bx = bestRivalPose.x + Math.cos(bestRivalPose.a) * bxOff;
         const by = bestRivalPose.y + Math.sin(bestRivalPose.a) * bxOff;
         const pulse = reducedMotion ? 0.76 : 0.6 + 0.4 * Math.sin(nowMs * 0.0074 + 2.1);
-        l2.position.set(bx * TILE_M, 2.35, by * TILE_M);
+        l2.position.set(bx * TILE_M, 2.65, by * TILE_M);
         l2.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
         l2.intensity = baseIntensity * 0.76 * pulse;
         l2.visible = true;

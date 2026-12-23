@@ -99,37 +99,37 @@ interface SiteSunbeamProfile {
 }
 
 const SITE_SUNBEAM_PROFILES: Readonly<Record<BaseSiteId, SiteSunbeamProfile>> = {
-  // Crisp alpine daylight shafts
+  // Crisp alpine daylight shafts (restrained to stay strictly below AgX selective bloom threshold)
   'den-1': {
     tint: 0xf0f7ff,
     tintMix: 0.28,
-    baseOpacity: 0.13,
-    widthM: 4.8,
-    lengthM: 15.8,
+    baseOpacity: 0.068,
+    widthM: 4.4,
+    lengthM: 12.2,
   },
   // Botanical warm greenhouse shafts
   'slc-2': {
     tint: 0xfef3c7,
     tintMix: 0.36,
-    baseOpacity: 0.15,
-    widthM: 5.2,
-    lengthM: 16.4,
+    baseOpacity: 0.082,
+    widthM: 4.8,
+    lengthM: 12.6,
   },
   // Cool cleanroom skylight columns
   'phx-3': {
     tint: 0xd8f3ff,
     tintMix: 0.38,
-    baseOpacity: 0.11,
-    widthM: 4.4,
-    lengthM: 15.2,
+    baseOpacity: 0.06,
+    widthM: 4.2,
+    lengthM: 11.8,
   },
   // Warm desert terracotta sunbeams
   'abq-4': {
     tint: 0xffd79e,
     tintMix: 0.44,
-    baseOpacity: 0.17,
-    widthM: 5.0,
-    lengthM: 16.8,
+    baseOpacity: 0.105,
+    widthM: 4.6,
+    lengthM: 13.0,
   },
 };
 
@@ -271,13 +271,13 @@ function createSunbeamTexture(): THREE.CanvasTexture | null {
   if (g) {
     g.clearRect(0, 0, W, H);
 
-    // Vertical shaft intensity profile (top window entry -> long soft decay toward floor).
+    // Vertical shaft intensity profile (top window entry -> airy taper before hitting bright floor).
     const vGrad = g.createLinearGradient(0, 0, 0, H);
     vGrad.addColorStop(0.0, 'rgba(255,255,255,0.0)');
-    vGrad.addColorStop(0.08, 'rgba(255,255,255,0.88)');
-    vGrad.addColorStop(0.24, 'rgba(255,255,255,0.72)');
-    vGrad.addColorStop(0.58, 'rgba(255,255,255,0.30)');
-    vGrad.addColorStop(0.84, 'rgba(255,255,255,0.08)');
+    vGrad.addColorStop(0.10, 'rgba(255,255,255,0.68)');
+    vGrad.addColorStop(0.28, 'rgba(255,255,255,0.46)');
+    vGrad.addColorStop(0.56, 'rgba(255,255,255,0.16)');
+    vGrad.addColorStop(0.80, 'rgba(255,255,255,0.03)');
     vGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
     g.fillStyle = vGrad;
     g.fillRect(0, 0, W, H);
