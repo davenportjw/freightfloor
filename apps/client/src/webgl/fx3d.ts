@@ -20,7 +20,16 @@
  */
 import * as THREE from 'three';
 import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
-import { getSiteTheme, type Vehicle, type WorldMap } from '@warehouse/sim';
+import {
+  DRIFT_BOOST_MIN_CHARGE,
+  getSiteTheme,
+  getVehicleDriftCharge,
+  isDraftingBehindTruck,
+  isVehicleHydroplaning,
+  type Vehicle,
+  type World,
+  type WorldMap,
+} from '@warehouse/sim';
 import { objectYaw } from '../fpv/cabMath.js';
 import { parseColor } from '../fpv/boxSink.js';
 import { TILE_M } from '../render/liftGeometry.js';
@@ -30,25 +39,60 @@ import type { Particle, SkidMark } from '../render/types.js';
 import { modelOf } from '../render/vehicles.js';
 
 export const SKID_Y_M = 0.008;
+export const PERSISTENT_SKID_Y_M = SKID_Y_M - 0.002;
 export const HEADLIGHT_Y_M = 0.015;
 export const BEACON_GLOW_Y_M = 0.016;
+export const DRIFT_ARC_Y_M = 0.017;
+export const BOOST_RIBBON_Y_M = 0.16;
 export const MAX_POOL_SPOTLIGHTS = 3;
 export const SPOTLIGHT_MIN_NIGHT_FACTOR = 0.05;
 export const SPOTLIGHT_MAX_INTENSITY = 28;
+export const MAX_POOL_POINT_LIGHTS = 3;
+export const POINT_LIGHT_MIN_NIGHT_FACTOR = 0.2;
+export const POINT_LIGHT_DISTANCE_M = 10.5;
+export const POINT_LIGHT_DECAY = 1.6;
+export const POINT_LIGHT_MAX_INTENSITY = 8.5;
+export const POINT_LIGHT_BEACON_Y_M = 3.55;
+export const MAX_SHIFT_WEAR = 420;
 
 export interface Fx3DUpdateOptions {
   /** Map charger pad coordinates (tiles) so busy chargers emit warm floor glow halos. */
   chargers?: readonly { x: number; y: number }[];
   /** Frame timestamp (ms) used for beacon sweep rotation & pulse (steady under `reducedMotion`). */
   nowMs?: number;
+  /** Optional world snapshot for live drafting & hydroplaning 3D FX cues. */
+  world?: World;
   /** Optional world time (game-min) for stun gating on moving headlights & spotlights. */
   worldT?: number;
   /** Optional explicit headlight opacity override (e.g. crisp beams in dark trials). */
   headlightOpacityOverride?: number;
-  /** Hero forklift vehicle id prioritized for slot 0 of `SpotLightPool3D`. */
+  /** Hero forklift vehicle id prioritized for slot 0 of `SpotLightPool3D` & `PointLightPool3D`. */
   myVid?: string | null;
   /** Optional explicit toggle for `SpotLightPool3D` (defaults to `true`). */
   spotLightsEnabled?: boolean;
+  /** Optional explicit toggle for `PointLightPool3D` (defaults to `spotLightsEnabled ?? true`). */
+  pointLightsEnabled?: boolean;
+  /** Optional site id for regional FX harmonization. */
+  siteId?: string;
+  /** True during Act 2 brownout or Co-Op blackout_2x so dynamic point lights bounce off racks. */
+  isBrownout?: boolean;
+  /** Frame delta (ms) used for angular cornering drift detection (defaults to `16.67` ms). */
+  dtMs?: number;
+  /** Optional active camera for billboarding soft radial smoke/dust puffs cleanly in Chase/Cab/Iso. */
+  camera?: THREE.Camera;
+  /** Optional active crisis target bay coordinates (tiles) for crimson strobe bounce light. */
+  crisisBays?: readonly { x: number; y: number; kind?: string }[];
+}
+
+export interface PointLightPoolUpdateOptions {
+  myVid?: string | null;
+  chargers?: readonly { x: number; y: number }[];
+  crisisBays?: readonly { x: number; y: number; kind?: string }[];
+  isBrownout?: boolean;
+  nowMs?: number;
+  worldT?: number;
+  reducedMotion?: boolean;
+  enabled?: boolean;
 }
 
 export interface SpotLightPoolUpdateOptions {
@@ -89,6 +133,26 @@ export function computeSpotLightIntensity(nightFactor: number): number {
   if (nf <= SPOTLIGHT_MIN_NIGHT_FACTOR) return 0;
   const u = (nf - SPOTLIGHT_MIN_NIGHT_FACTOR) / (1 - SPOTLIGHT_MIN_NIGHT_FACTOR);
   return u * (0.45 + 0.55 * u) * SPOTLIGHT_MAX_INTENSITY;
+}
+
+/**
+ * Compute dynamic bounce `THREE.PointLight` intensity from `nightFactor` and `isBrownout`:
+ * - Bright midday (`nightFactor < 0.2` and `!isBrownout`): strictly `0` (lights off & hidden)
+ * - Twilight/dusk (`nightFactor >= 0.2`), brownouts, and dark trials: smooth ramp up to `14`
+ */
+export function computePointLightIntensity(nightFactor: number, isBrownout = false): number {
+  const nf = clamp01(nightFactor);
+  if (!isBrownout && nf < POINT_LIGHT_MIN_NIGHT_FACTOR) return 0;
+  const eff = isBrownout ? Math.max(nf, 0.68) : nf;
+  const u = clamp01((eff - 0.15) / 0.85);
+  return (0.14 + 0.86 * u * u) * POINT_LIGHT_MAX_INTENSITY;
+}
+
+function shortestAngleDelta(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  else if (d < -Math.PI) d += Math.PI * 2;
+  return d;
 }
 
 /** Patch a `MeshBasicMaterial` to read per-instance float `instanceAlpha`. */
@@ -253,19 +317,139 @@ function createDualConeBeaconTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
+/** Procedural 128×64 soft crescent slip-arc texture for rear-wheel floor drift energy glow. */
+function createDriftArcTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const W = 128;
+  const H = 64;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const g = cv.getContext('2d');
+  if (g) {
+    g.clearRect(0, 0, W, H);
+    const grad = g.createRadialGradient(W * 0.62, H * 0.5, 4, W * 0.5, H * 0.5, W * 0.5);
+    grad.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    grad.addColorStop(0.32, 'rgba(255,255,255,0.88)');
+    grad.addColorStop(0.62, 'rgba(255,255,255,0.45)');
+    grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, W, H);
+
+    // Mask softly on all edges so quads never expose a seam.
+    g.globalCompositeOperation = 'destination-in';
+    const hMask = g.createLinearGradient(0, 0, W, 0);
+    hMask.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    hMask.addColorStop(0.25, 'rgba(255,255,255,0.9)');
+    hMask.addColorStop(0.75, 'rgba(255,255,255,0.95)');
+    hMask.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = hMask;
+    g.fillRect(0, 0, W, H);
+
+    const vMask = g.createLinearGradient(0, 0, 0, H);
+    vMask.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    vMask.addColorStop(0.22, 'rgba(255,255,255,1.0)');
+    vMask.addColorStop(0.78, 'rgba(255,255,255,1.0)');
+    vMask.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = vMask;
+    g.fillRect(0, 0, W, H);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Procedural 128×32 sleek tapered velocity ribbon texture (+X = bright head near wheel, -X = tail fade). */
+function createVelocityRibbonTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const W = 128;
+  const H = 32;
+  const cv = document.createElement('canvas');
+  cv.width = W;
+  cv.height = H;
+  const g = cv.getContext('2d');
+  if (g) {
+    g.clearRect(0, 0, W, H);
+    const hGrad = g.createLinearGradient(0, 0, W, 0);
+    hGrad.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    hGrad.addColorStop(0.35, 'rgba(255,255,255,0.28)');
+    hGrad.addColorStop(0.78, 'rgba(255,255,255,0.88)');
+    hGrad.addColorStop(0.94, 'rgba(255,255,255,0.96)');
+    hGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = hGrad;
+    g.fillRect(0, 0, W, H);
+
+    g.globalCompositeOperation = 'destination-in';
+    const vMask = g.createLinearGradient(0, 0, 0, H);
+    vMask.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+    vMask.addColorStop(0.3, 'rgba(255,255,255,0.95)');
+    vMask.addColorStop(0.5, 'rgba(255,255,255,1.0)');
+    vMask.addColorStop(0.7, 'rgba(255,255,255,0.95)');
+    vMask.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = vMask;
+    g.fillRect(0, 0, W, H);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Procedural 64×64 soft multi-lobe cloud puff texture for tire smoke, boost dust, and dock exhaust. */
+function createSoftSmokeTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const N = 64;
+  const cv = document.createElement('canvas');
+  cv.width = N;
+  cv.height = N;
+  const g = cv.getContext('2d');
+  if (g) {
+    g.clearRect(0, 0, N, N);
+    const lobes: ReadonlyArray<[number, number, number, number]> = [
+      [N * 0.5, N * 0.5, N * 0.44, 0.72],
+      [N * 0.38, N * 0.46, N * 0.30, 0.48],
+      [N * 0.62, N * 0.48, N * 0.28, 0.45],
+      [N * 0.5, N * 0.38, N * 0.26, 0.40],
+    ];
+    for (const [cx, cy, r, a] of lobes) {
+      const grad = g.createRadialGradient(cx, cy, 0, cx, cy, r);
+      grad.addColorStop(0.0, `rgba(255,255,255,${a})`);
+      grad.addColorStop(0.45, `rgba(255,255,255,${(a * 0.52).toFixed(3)})`);
+      grad.addColorStop(0.78, `rgba(255,255,255,${(a * 0.14).toFixed(3)})`);
+      grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, N, N);
+    }
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
- * GPU-instanced 3D particle batch (octahedron particles with per-instance colour & alpha).
+ * GPU-instanced 3D particle batch combining:
+ * - `mesh`: crisp 3D octahedrons for sparks, confetti, and splash droplets
+ * - `puffMesh`: soft radial-cloud billboard quads for tire smoke, boost dust, and dock exhaust
  * Matches `ParticleSystem` snapshots (`MAX_PARTICLES` cap).
  */
 export class ParticleBatch3D {
   readonly mesh: THREE.InstancedMesh;
+  readonly puffMesh: THREE.InstancedMesh;
+  readonly puffTex: THREE.CanvasTexture | null;
   private readonly geo: THREE.BufferGeometry;
   private readonly mat: THREE.MeshBasicMaterial;
   private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private readonly puffGeo: THREE.BufferGeometry;
+  private readonly puffMat: THREE.MeshBasicMaterial;
+  private readonly puffAlphaAttr: THREE.InstancedBufferAttribute;
   private readonly cap: number;
 
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
+  private readonly qSpin = new THREE.Quaternion();
+  private readonly zAxis = new THREE.Vector3(0, 0, 1);
   private readonly e = new THREE.Euler();
   private readonly p = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
@@ -294,10 +478,41 @@ export class ParticleBatch3D {
     this.mesh.count = 0;
     this.mesh.visible = false;
     parent.add(this.mesh);
+
+    this.puffGeo = new THREE.PlaneGeometry(1, 1);
+    this.puffAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.puffAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.puffGeo.setAttribute('instanceAlpha', this.puffAlphaAttr);
+
+    this.puffTex = createSoftSmokeTexture();
+    this.puffMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      map: this.puffTex,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    patchInstanceAlphaMaterial(this.puffMat, 'ff-fx-puff-alpha');
+
+    this.puffMesh = new THREE.InstancedMesh(this.puffGeo, this.puffMat, this.cap);
+    this.puffMesh.name = 'particle-soft-puffs';
+    this.puffMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.puffMesh.frustumCulled = false;
+    this.puffMesh.renderOrder = 3;
+    this.puffMesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.puffMesh.count = 0;
+    this.puffMesh.visible = false;
+    parent.add(this.puffMesh);
   }
 
-  update(particles: readonly Particle[]): void {
+  refreshTextures(): void {
+    if (this.puffTex) this.puffTex.needsUpdate = true;
+  }
+
+  update(particles: readonly Particle[], camera?: THREE.Camera): void {
     let n = 0;
+    let pn = 0;
     const limit = Math.min(particles.length, this.cap);
     for (let i = 0; i < limit; i++) {
       const pt = particles[i]!;
@@ -308,33 +523,52 @@ export class ParticleBatch3D {
       if (a <= 0.005) continue;
 
       const diam = Math.max(0.03, pt.size * TILE_M * 2);
-      this.p.set(pt.x * TILE_M, Math.max(0.03, pt.z), pt.y * TILE_M);
+      this.p.set(pt.x * TILE_M, Math.max(0.04, pt.z), pt.y * TILE_M);
 
-      if (pt.kind === 'confetti') {
-        const spin = pt.ageMs * 0.009 + i * 0.7;
-        this.e.set(spin * 0.8, spin, spin * 0.45);
-        this.q.setFromEuler(this.e);
-        this.s.set(diam * 1.15, diam * 0.32, diam * 0.85);
-      } else if (pt.kind === 'spark') {
-        const yaw = objectYaw(Math.atan2(pt.vy, pt.vx));
-        this.e.set(0, yaw, 0);
-        this.q.setFromEuler(this.e);
-        this.s.set(diam * 1.35, diam * 0.72, diam * 0.72);
+      const isSoftPuff = pt.kind === 'dust' || pt.kind === 'exhaust' || pt.kind === 'puff';
+      if (isSoftPuff) {
+        if (camera) {
+          this.q.copy(camera.quaternion);
+        } else {
+          this.e.set(-Math.PI / 6, Math.PI / 4, 0, 'YXZ');
+          this.q.setFromEuler(this.e);
+        }
+        const spin = pt.ageMs * 0.0014 + i * 1.1;
+        this.q.multiply(this.qSpin.setFromAxisAngle(this.zAxis, spin));
+        const swell = 1.15 + u * 0.55;
+        this.s.set(diam * swell, diam * swell, 1);
+        this.m.compose(this.p, this.q, this.s);
+        this.puffMesh.setMatrixAt(pn, this.m);
+        const [r, g, b] = parseColor(pt.color);
+        this.puffMesh.setColorAt(pn, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+        this.puffAlphaAttr.setX(pn, a * 0.92);
+        pn++;
       } else {
-        // Dust, exhaust, puff, splash: soft volumetric octahedron rotating gently.
-        const spin = pt.ageMs * 0.002 + i * 1.1;
-        this.e.set(spin * 0.4, spin, 0);
-        this.q.setFromEuler(this.e);
-        const swell = pt.kind === 'dust' || pt.kind === 'exhaust' || pt.kind === 'puff' ? 1 + u * 0.35 : 1;
-        this.s.set(diam * swell, diam * swell * 0.82, diam * swell);
-      }
+        if (pt.kind === 'confetti') {
+          const spin = pt.ageMs * 0.009 + i * 0.7;
+          this.e.set(spin * 0.8, spin, spin * 0.45);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam * 1.15, diam * 0.32, diam * 0.85);
+        } else if (pt.kind === 'spark') {
+          const yaw = objectYaw(Math.atan2(pt.vy, pt.vx));
+          this.e.set(0, yaw, 0);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam * 1.35, diam * 0.72, diam * 0.72);
+        } else {
+          // Splash droplets: crisp 3D octahedrons.
+          const spin = pt.ageMs * 0.003 + i * 1.1;
+          this.e.set(spin * 0.4, spin, 0);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam, diam * 0.85, diam);
+        }
 
-      this.m.compose(this.p, this.q, this.s);
-      this.mesh.setMatrixAt(n, this.m);
-      const [r, g, b] = parseColor(pt.color);
-      this.mesh.setColorAt(n, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
-      this.alphaAttr.setX(n, a);
-      n++;
+        this.m.compose(this.p, this.q, this.s);
+        this.mesh.setMatrixAt(n, this.m);
+        const [r, g, b] = parseColor(pt.color);
+        this.mesh.setColorAt(n, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+        this.alphaAttr.setX(n, a);
+        n++;
+      }
     }
 
     this.mesh.count = n;
@@ -344,11 +578,21 @@ export class ParticleBatch3D {
       if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
       this.alphaAttr.needsUpdate = true;
     }
+
+    this.puffMesh.count = pn;
+    this.puffMesh.visible = pn > 0;
+    if (pn > 0) {
+      this.puffMesh.instanceMatrix.needsUpdate = true;
+      if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+      this.puffAlphaAttr.needsUpdate = true;
+    }
   }
 
   clear(): void {
     this.mesh.count = 0;
     this.mesh.visible = false;
+    this.puffMesh.count = 0;
+    this.puffMesh.visible = false;
   }
 
   dispose(): void {
@@ -356,6 +600,11 @@ export class ParticleBatch3D {
     this.geo.dispose();
     this.mat.dispose();
     this.mesh.dispose();
+    this.puffMesh.parent?.remove(this.puffMesh);
+    this.puffGeo.dispose();
+    this.puffMat.dispose();
+    this.puffTex?.dispose();
+    this.puffMesh.dispose();
   }
 }
 
@@ -885,6 +1134,658 @@ export class SpotLightPool3D {
   }
 }
 
+/**
+ * Pooled real 3D `THREE.PointLight`s (hard-capped at `MAX_POOL_POINT_LIGHTS = 3`, `decay = 2`,
+ * `distance = 10.5`) bouncing real warm amber / emerald / crimson light off nearby steel racks
+ * and chrome masts during twilight, dusk, dark trials, and brownouts (`nightFactor >= 0.2` or
+ * `isBrownout`):
+ * 1. Driven vehicle's rotating roof beacon (warm amber flash)
+ * 2. Nearest active crisis strobe (crimson) or busy/standby charger pad (amber / emerald)
+ * 3. Nearest moving rival vehicle's beacon (warm amber)
+ *
+ * Strictly `intensity = 0` and `visible = false` in bright midday or when disabled.
+ */
+export class PointLightPool3D {
+  readonly group = new THREE.Group();
+  readonly lights: readonly THREE.PointLight[];
+  readonly maxLights: number;
+
+  private active = 0;
+
+  constructor(parent: THREE.Object3D, maxLights = MAX_POOL_POINT_LIGHTS) {
+    this.group.name = 'pointlight-pool-3d';
+    this.maxLights = Math.max(1, Math.min(MAX_POOL_POINT_LIGHTS, Math.floor(maxLights)));
+
+    const list: THREE.PointLight[] = [];
+    for (let i = 0; i < this.maxLights; i++) {
+      // Keep every pooled PointLight permanently `visible = true` and modulate `intensity` to 0
+      // when inactive so Three.js NEVER recompiles lit material shaders mid-frame.
+      const light = new THREE.PointLight(0xf59e0b, 0, POINT_LIGHT_DISTANCE_M, POINT_LIGHT_DECAY);
+      light.castShadow = false;
+      light.visible = true;
+      light.name = `warehouse-point-${i}`;
+      this.group.add(light);
+      list.push(light);
+    }
+    this.lights = list;
+    parent.add(this.group);
+  }
+
+  /** Number of pooled point lights currently active (`0..maxLights`). */
+  activeCount(): number {
+    return this.active;
+  }
+
+  update(
+    vehicles: readonly Vehicle[],
+    poses: ReadonlyMap<string, Pose>,
+    nightFactor: number,
+    opts?: PointLightPoolUpdateOptions,
+  ): number {
+    const isBrownout = Boolean(opts?.isBrownout);
+    const baseIntensity =
+      opts?.enabled === false ? 0 : computePointLightIntensity(nightFactor, isBrownout);
+    if (baseIntensity <= 0.001) {
+      this.clear();
+      return 0;
+    }
+
+    const nowMs = opts?.nowMs ?? 0;
+    const worldT = opts?.worldT;
+    const reducedMotion = Boolean(opts?.reducedMotion);
+    const myVid = opts?.myVid ?? null;
+
+    let heroVeh: Vehicle | null = null;
+    let heroPose: Pose | undefined;
+    if (myVid) {
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i]!;
+        if (v.id === myVid && !v.wheelPaused) {
+          const p = poses.get(v.id);
+          if (p) {
+            heroVeh = v;
+            heroPose = p;
+          }
+          break;
+        }
+      }
+    }
+    if (!heroVeh) {
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i]!;
+        if (v.wheelPaused) continue;
+        const p = poses.get(v.id);
+        if (p && (Math.abs(v.speedNow ?? 0) > 0.15 || v.state !== 'parked')) {
+          heroVeh = v;
+          heroPose = p;
+          break;
+        }
+      }
+    }
+
+    const refX = heroPose ? heroPose.x : 0;
+    const refY = heroPose ? heroPose.y : 0;
+    let activeCount = 0;
+
+    // Slot 0: Driven vehicle's rotating roof beacon (warm amber flash).
+    const l0 = this.lights[0];
+    if (l0) {
+      if (heroVeh && heroPose) {
+        const stunned = worldT !== undefined && worldT < (heroVeh.stunnedUntil ?? 0);
+        const bxOff = modelOf(heroVeh.type) === 'agv' ? -0.3 : -0.22;
+        const bx = heroPose.x + Math.cos(heroPose.a) * bxOff;
+        const by = heroPose.y + Math.sin(heroPose.a) * bxOff;
+        const pulse = reducedMotion ? 0.86 : 0.66 + 0.34 * Math.sin(nowMs * 0.0078);
+        l0.position.set(bx * TILE_M, POINT_LIGHT_BEACON_Y_M, by * TILE_M);
+        l0.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
+        l0.intensity = baseIntensity * pulse;
+        activeCount++;
+      } else {
+        l0.intensity = 0;
+      }
+    }
+
+    // Slot 1: Nearest active crisis strobe (crimson) OR busy/standby charger pad (amber / emerald).
+    const l1 = this.lights[1];
+    if (l1) {
+      let placed = false;
+      const crisisBays = opts?.crisisBays;
+      if (crisisBays && crisisBays.length > 0) {
+        let best = crisisBays[0]!;
+        let bestDistSq = Infinity;
+        for (let i = 0; i < crisisBays.length; i++) {
+          const cb = crisisBays[i]!;
+          const d2 = (cb.x - refX) * (cb.x - refX) + (cb.y - refY) * (cb.y - refY);
+          if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            best = cb;
+          }
+        }
+        const strobe = reducedMotion ? 0.85 : 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(nowMs * 0.014));
+        l1.position.set((best.x + 0.5) * TILE_M, 2.85, (best.y + 0.5) * TILE_M);
+        l1.color.setHex(best.kind === 'brownout' ? 0xf59e0b : 0xef4444);
+        l1.intensity = baseIntensity * 0.92 * strobe;
+        activeCount++;
+        placed = true;
+      }
+
+      if (!placed && opts?.chargers && opts.chargers.length > 0) {
+        let bestBusy: { x: number; y: number } | null = null;
+        let bestBusyDistSq = Infinity;
+        let bestStandby: { x: number; y: number } | null = null;
+        let bestStandbyDistSq = Infinity;
+
+        for (let i = 0; i < opts.chargers.length; i++) {
+          const ch = opts.chargers[i]!;
+          const cx = ch.x + 0.5;
+          const cy = ch.y + 0.5;
+          const d2 = (cx - refX) * (cx - refX) + (cy - refY) * (cy - refY);
+          const busy = vehicles.some(
+            (v) =>
+              (v.state === 'charging' || Boolean(v.humanCharging)) &&
+              Math.hypot(v.px - cx, v.py - cy) < 1.1,
+          );
+          if (busy) {
+            if (d2 < bestBusyDistSq) {
+              bestBusyDistSq = d2;
+              bestBusy = ch;
+            }
+          } else if (d2 < bestStandbyDistSq) {
+            bestStandbyDistSq = d2;
+            bestStandby = ch;
+          }
+        }
+
+        const chosen = bestBusy ?? bestStandby;
+        if (chosen) {
+          const isBusy = Boolean(bestBusy);
+          const pulse = reducedMotion
+            ? 0.82
+            : 0.72 + 0.28 * Math.sin(nowMs * 0.0052 + 0.7);
+          l1.position.set((chosen.x + 0.5) * TILE_M, 1.85, (chosen.y + 0.5) * TILE_M);
+          l1.color.setHex(isBusy ? 0xfacc15 : 0x4ade80);
+          l1.intensity = baseIntensity * (isBusy ? 0.85 : 0.55) * pulse;
+          activeCount++;
+          placed = true;
+        }
+      }
+
+      if (!placed) {
+        l1.intensity = 0;
+      }
+    }
+
+    // Slot 2: Nearest moving rival vehicle's beacon.
+    const l2 = this.lights[2];
+    if (l2) {
+      let bestRival: Vehicle | null = null;
+      let bestRivalPose: Pose | undefined;
+      let bestDistSq = Infinity;
+      const excludeId = heroVeh?.id ?? myVid;
+
+      for (let i = 0; i < vehicles.length; i++) {
+        const v = vehicles[i]!;
+        if (v.wheelPaused || v.id === excludeId) continue;
+        const pose = poses.get(v.id);
+        if (!pose) continue;
+        const absSpeed = Math.abs(v.speedNow ?? 0);
+        if (absSpeed <= 0.15 && v.state === 'parked') continue;
+
+        const d2 = (pose.x - refX) * (pose.x - refX) + (pose.y - refY) * (pose.y - refY);
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          bestRival = v;
+          bestRivalPose = pose;
+        }
+      }
+
+      if (bestRival && bestRivalPose) {
+        const stunned = worldT !== undefined && worldT < (bestRival.stunnedUntil ?? 0);
+        const bxOff = modelOf(bestRival.type) === 'agv' ? -0.3 : -0.22;
+        const bx = bestRivalPose.x + Math.cos(bestRivalPose.a) * bxOff;
+        const by = bestRivalPose.y + Math.sin(bestRivalPose.a) * bxOff;
+        const pulse = reducedMotion ? 0.76 : 0.6 + 0.4 * Math.sin(nowMs * 0.0074 + 2.1);
+        l2.position.set(bx * TILE_M, POINT_LIGHT_BEACON_Y_M, by * TILE_M);
+        l2.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
+        l2.intensity = baseIntensity * 0.74 * pulse;
+        activeCount++;
+      } else {
+        l2.intensity = 0;
+      }
+    }
+
+    this.active = activeCount;
+    return activeCount;
+  }
+
+  clear(): void {
+    this.active = 0;
+    for (let i = 0; i < this.lights.length; i++) {
+      const light = this.lights[i]!;
+      light.intensity = 0;
+    }
+  }
+
+  dispose(): void {
+    this.clear();
+    for (let i = 0; i < this.lights.length; i++) {
+      this.lights[i]!.dispose();
+    }
+    this.group.parent?.remove(this.group);
+  }
+}
+
+/**
+ * Capped persistent shift rubber-wear accumulator (`MAX_SHIFT_WEAR = 420`) rendered cleanly at
+ * `y = SKID_Y_M - 0.002` with `polygonOffset` so high-traffic intersections and bay corners
+ * build up subtle low-alpha (`0.11–0.15`) tire rubber wear across a 3-minute Blitz shift.
+ */
+export class PersistentSkidBatch3D {
+  readonly mesh: THREE.InstancedMesh;
+  readonly cap: number;
+
+  private readonly geo: THREE.BufferGeometry;
+  private readonly mat: THREE.MeshBasicMaterial;
+  private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private seen = new WeakSet<SkidMark>();
+  private cursor = 0;
+  private count = 0;
+
+  private readonly m = new THREE.Matrix4();
+  private readonly q = new THREE.Quaternion();
+  private readonly p = new THREE.Vector3();
+  private readonly s = new THREE.Vector3();
+  private readonly up = new THREE.Vector3(0, 1, 0);
+  private readonly c = new THREE.Color();
+
+  constructor(parent: THREE.Object3D, cap = MAX_SHIFT_WEAR) {
+    this.cap = Math.max(1, cap);
+    this.geo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.alphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.geo.setAttribute('instanceAlpha', this.alphaAttr);
+
+    this.mat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      side: THREE.DoubleSide,
+    });
+    patchInstanceAlphaMaterial(this.mat, 'ff-fx-persistent-skid-alpha');
+
+    this.mesh = new THREE.InstancedMesh(this.geo, this.mat, this.cap);
+    this.mesh.name = 'persistent-shift-skids';
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 1;
+    this.mesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+    parent.add(this.mesh);
+  }
+
+  /** Number of persistent tire-wear segments currently stored (`0..cap`). */
+  recordedCount(): number {
+    return this.count;
+  }
+
+  /** Read per-instance alpha at ring slot `index` (for deterministic tests). */
+  getInstanceAlpha(index: number): number {
+    if (index < 0 || index >= this.count) return 0;
+    return this.alphaAttr.getX(index);
+  }
+
+  /** Record any newly emitted strong braking/drift skid segments into the capped ring buffer. */
+  update(skids: readonly SkidMark[]): number {
+    let added = 0;
+    for (let i = 0; i < skids.length; i++) {
+      const sk = skids[i]!;
+      if (this.seen.has(sk)) continue;
+      this.seen.add(sk);
+
+      // Record strong dark rubber braking/drift marks only (skip faint streaks and evaporating wet puddle tracks).
+      if (sk.alpha < 0.2) continue;
+      const [r, g, b] = parseColor(sk.color);
+      if (Math.max(r, g, b) > 0.38) continue;
+
+      const dx = (sk.x1 - sk.x0) * TILE_M;
+      const dz = (sk.y1 - sk.y0) * TILE_M;
+      const len = Math.hypot(dx, dz);
+      if (!(len > 1e-3)) continue;
+
+      const mx = (sk.x0 + sk.x1) * 0.5 * TILE_M;
+      const mz = (sk.y0 + sk.y1) * 0.5 * TILE_M;
+      const heading = Math.atan2(dz, dx);
+      const wid = Math.max(0.035, sk.width * TILE_M * 1.06);
+
+      const slot = this.cursor;
+      this.cursor = (this.cursor + 1) % this.cap;
+      if (this.count < this.cap) this.count++;
+
+      this.p.set(mx, PERSISTENT_SKID_Y_M, mz);
+      this.q.setFromAxisAngle(this.up, objectYaw(heading));
+      this.s.set(len, 1, wid);
+      this.m.compose(this.p, this.q, this.s);
+      this.mesh.setMatrixAt(slot, this.m);
+
+      this.mesh.setColorAt(slot, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+      const wearAlpha = 0.11 + clamp01((sk.alpha - 0.2) / 0.45) * 0.04;
+      this.alphaAttr.setX(slot, wearAlpha);
+      added++;
+    }
+
+    if (added > 0) {
+      this.mesh.count = this.count;
+      this.mesh.visible = this.count > 0;
+      this.mesh.instanceMatrix.needsUpdate = true;
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+      this.alphaAttr.needsUpdate = true;
+    }
+    return added;
+  }
+
+  /** Clear all accumulated rubber wear (e.g. on map/site rebuild or reducedMotion). */
+  clearShiftWear(): void {
+    this.cursor = 0;
+    this.count = 0;
+    this.seen = new WeakSet<SkidMark>();
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+  }
+
+  clear(): void {
+    this.clearShiftWear();
+  }
+
+  dispose(): void {
+    this.mesh.parent?.remove(this.mesh);
+    this.geo.dispose();
+    this.mat.dispose();
+    this.mesh.dispose();
+  }
+}
+
+export interface DriftBoostUpdateOptions {
+  world?: World;
+  worldT?: number;
+}
+
+/**
+ * Lightweight GPU-instanced additive 3D cornering & speed FX:
+ * - Rear-wheel slip-arc floor glow under vehicles undergoing high lateral cornering
+ *   (`|yawRate| * |speed|` high or drifting)
+ * - Sleek translucent twin velocity ribbons trailing behind boosting/drafting trucks
+ *
+ * Strictly zero clutter and completely disabled under `reducedMotion` or `!visualFx`.
+ */
+export class DriftBoostFx3D {
+  readonly group = new THREE.Group();
+  readonly driftMesh: THREE.InstancedMesh;
+  readonly ribbonMesh: THREE.InstancedMesh;
+  readonly driftTex: THREE.CanvasTexture | null;
+  readonly ribbonTex: THREE.CanvasTexture | null;
+
+  private readonly driftGeo: THREE.BufferGeometry;
+  private readonly ribbonGeo: THREE.BufferGeometry;
+  private readonly driftMat: THREE.MeshBasicMaterial;
+  private readonly ribbonMat: THREE.MeshBasicMaterial;
+  private readonly driftAlphaAttr: THREE.InstancedBufferAttribute;
+  private readonly ribbonAlphaAttr: THREE.InstancedBufferAttribute;
+  private readonly driftCap: number;
+  private readonly ribbonCap: number;
+  private readonly prevAngles = new Map<string, number>();
+
+  private readonly m = new THREE.Matrix4();
+  private readonly q = new THREE.Quaternion();
+  private readonly p = new THREE.Vector3();
+  private readonly s = new THREE.Vector3();
+  private readonly up = new THREE.Vector3(0, 1, 0);
+  private readonly c = new THREE.Color();
+
+  constructor(parent: THREE.Object3D, driftCap = 64, ribbonCap = 128) {
+    this.group.name = 'drift-boost-fx-3d';
+    this.driftCap = Math.max(1, driftCap);
+    this.ribbonCap = Math.max(2, ribbonCap);
+
+    this.driftGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.driftAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.driftCap), 1);
+    this.driftAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.driftGeo.setAttribute('instanceAlpha', this.driftAlphaAttr);
+
+    this.driftTex = createDriftArcTexture();
+    this.driftMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      map: this.driftTex,
+      transparent: true,
+      opacity: 1,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      side: THREE.DoubleSide,
+    });
+    patchInstanceAlphaMaterial(this.driftMat, 'ff-fx-drift-arc-alpha');
+
+    this.driftMesh = new THREE.InstancedMesh(this.driftGeo, this.driftMat, this.driftCap);
+    this.driftMesh.name = 'drift-slip-arcs';
+    this.driftMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.driftMesh.frustumCulled = false;
+    this.driftMesh.renderOrder = 2;
+    this.driftMesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.driftMesh.count = 0;
+    this.driftMesh.visible = false;
+    this.group.add(this.driftMesh);
+
+    this.ribbonGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.ribbonAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.ribbonCap), 1);
+    this.ribbonAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.ribbonGeo.setAttribute('instanceAlpha', this.ribbonAlphaAttr);
+
+    this.ribbonTex = createVelocityRibbonTexture();
+    this.ribbonMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      map: this.ribbonTex,
+      transparent: true,
+      opacity: 1,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    patchInstanceAlphaMaterial(this.ribbonMat, 'ff-fx-boost-ribbon-alpha');
+
+    this.ribbonMesh = new THREE.InstancedMesh(this.ribbonGeo, this.ribbonMat, this.ribbonCap);
+    this.ribbonMesh.name = 'boost-velocity-ribbons';
+    this.ribbonMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.ribbonMesh.frustumCulled = false;
+    this.ribbonMesh.renderOrder = 3;
+    this.ribbonMesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.ribbonMesh.count = 0;
+    this.ribbonMesh.visible = false;
+    this.group.add(this.ribbonMesh);
+
+    parent.add(this.group);
+  }
+
+  driftCount(): number {
+    return this.driftMesh.count;
+  }
+
+  ribbonCount(): number {
+    return this.ribbonMesh.count;
+  }
+
+  update(
+    vehicles: readonly Vehicle[],
+    poses: ReadonlyMap<string, Pose>,
+    dtMs: number,
+    reducedMotion: boolean,
+    opts?: DriftBoostUpdateOptions,
+  ): void {
+    if (reducedMotion) {
+      this.clear();
+      return;
+    }
+
+    const dtSec = Math.max(0.004, Math.min(0.1, (Number.isFinite(dtMs) ? dtMs : 16.67) / 1000));
+    const worldT = opts?.worldT;
+    let driftN = 0;
+    let ribbonN = 0;
+
+    for (let i = 0; i < vehicles.length; i++) {
+      const v = vehicles[i]!;
+      if (v.wheelPaused) continue;
+      const pose = poses.get(v.id);
+      if (!pose) continue;
+
+      const stunned = worldT !== undefined && worldT < (v.stunnedUntil ?? 0);
+      const prevA = this.prevAngles.get(v.id);
+      this.prevAngles.set(v.id, pose.a);
+      if (stunned) continue;
+
+      const speed = v.speedNow ?? 0;
+      const absSpeed = Math.abs(speed);
+      const yawRate = prevA !== undefined ? shortestAngleDelta(prevA, pose.a) / dtSec : 0;
+      const cornerEnergy = Math.abs(yawRate) * absSpeed;
+
+      const ext = v as Vehicle & { driftFactor?: number; drafting?: boolean };
+      const explicitDrift =
+        typeof ext.driftFactor === 'number' && Number.isFinite(ext.driftFactor)
+          ? clamp01(ext.driftFactor)
+          : 0;
+      const simDriftCharge = clamp01(getVehicleDriftCharge(v));
+      const hydroplaning = opts?.world ? isVehicleHydroplaning(opts.world, v) : false;
+      const computedDrift = clamp01((cornerEnergy - 2.2) / 9.8);
+      const driftIntensity = Math.max(
+        computedDrift,
+        explicitDrift,
+        simDriftCharge,
+        hydroplaning ? 0.85 : 0,
+      );
+
+      const ca = Math.cos(pose.a);
+      const sa = Math.sin(pose.a);
+      const rx = -sa; // right-hand lateral axis in grid plane
+      const ry = ca;
+      const surging = Boolean(worldT !== undefined && v.liftBoostUntil && worldT < v.liftBoostUntil);
+      const boosting = Boolean(v.input?.boost) || surging || absSpeed > 4.6;
+      const drafting =
+        Boolean(ext.drafting) ||
+        Boolean(opts?.world && v.human && absSpeed > 1.2 && isDraftingBehindTruck(opts.world, v));
+
+      // 1. Rear-wheel slip-arc floor glow under high lateral cornering / drifting / hydroplaning.
+      if (driftIntensity > 0.05 && absSpeed > 0.6 && driftN < this.driftCap) {
+        const turnSign = yawRate === 0 ? 1 : yawRate > 0 ? 1 : -1;
+        // Outside of the rear axle swings opposite the turn direction.
+        const gx = pose.x - ca * 0.42 - rx * turnSign * 0.14;
+        const gy = pose.y - sa * 0.42 - ry * turnSign * 0.14;
+        const arcLen = (0.72 + driftIntensity * 0.48) * TILE_M;
+        const arcWid = (0.58 + driftIntensity * 0.32) * TILE_M;
+
+        this.p.set(gx * TILE_M, DRIFT_ARC_Y_M, gy * TILE_M);
+        this.q.setFromAxisAngle(this.up, objectYaw(pose.a - turnSign * 0.22));
+        this.s.set(arcLen, 1, arcWid);
+        this.m.compose(this.p, this.q, this.s);
+        this.driftMesh.setMatrixAt(driftN, this.m);
+
+        const hex =
+          hydroplaning || boosting
+            ? '#38BDF8'
+            : simDriftCharge >= DRIFT_BOOST_MIN_CHARGE || driftIntensity > 0.62
+              ? '#FDE047'
+              : '#F59E0B';
+        const [r, g, b] = parseColor(hex);
+        this.driftMesh.setColorAt(driftN, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+        this.driftAlphaAttr.setX(driftN, 0.14 + driftIntensity * 0.28);
+        driftN++;
+      }
+
+      // 2. Twin translucent velocity wake ribbons trailing behind boosting / drafting trucks.
+      if ((boosting || drafting) && absSpeed > 1.2 && ribbonN + 1 < this.ribbonCap) {
+        const speedNorm = clamp01((absSpeed - 1.2) / 5.0);
+        const dir = speed >= 0 ? 1 : -1;
+        const travelHeading = dir > 0 ? pose.a : pose.a + Math.PI;
+        const tCa = Math.cos(travelHeading);
+        const tSa = Math.sin(travelHeading);
+        const ribbonLenTiles = 0.68 + speedNorm * 1.15;
+        const rearOffsetTiles = 0.46 + ribbonLenTiles * 0.5;
+        const lateralTiles = 0.26;
+        const ribbonHex = boosting ? (speedNorm > 0.72 ? '#FBBF24' : '#38BDF8') : '#7DD3FC';
+        const ribbonAlpha = (boosting ? 0.24 : 0.16) + speedNorm * 0.2;
+        const [r, g, b] = parseColor(ribbonHex);
+
+        for (const side of [-1, 1]) {
+          const gx = pose.x - tCa * rearOffsetTiles + rx * side * lateralTiles;
+          const gy = pose.y - tSa * rearOffsetTiles + ry * side * lateralTiles;
+          this.p.set(gx * TILE_M, BOOST_RIBBON_Y_M, gy * TILE_M);
+          this.q.setFromAxisAngle(this.up, objectYaw(travelHeading));
+          this.s.set(ribbonLenTiles * TILE_M, 1, 0.12 * TILE_M);
+          this.m.compose(this.p, this.q, this.s);
+          this.ribbonMesh.setMatrixAt(ribbonN, this.m);
+          this.ribbonMesh.setColorAt(ribbonN, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+          this.ribbonAlphaAttr.setX(ribbonN, ribbonAlpha);
+          ribbonN++;
+        }
+      }
+    }
+
+    if (this.prevAngles.size > vehicles.length + 16) {
+      const alive = new Set(vehicles.map((v) => v.id));
+      for (const id of this.prevAngles.keys()) {
+        if (!alive.has(id)) this.prevAngles.delete(id);
+      }
+    }
+
+    this.driftMesh.count = driftN;
+    this.driftMesh.visible = driftN > 0;
+    if (driftN > 0) {
+      this.driftMesh.instanceMatrix.needsUpdate = true;
+      if (this.driftMesh.instanceColor) this.driftMesh.instanceColor.needsUpdate = true;
+      this.driftAlphaAttr.needsUpdate = true;
+    }
+
+    this.ribbonMesh.count = ribbonN;
+    this.ribbonMesh.visible = ribbonN > 0;
+    if (ribbonN > 0) {
+      this.ribbonMesh.instanceMatrix.needsUpdate = true;
+      if (this.ribbonMesh.instanceColor) this.ribbonMesh.instanceColor.needsUpdate = true;
+      this.ribbonAlphaAttr.needsUpdate = true;
+    }
+  }
+
+  refreshTextures(): void {
+    if (this.driftTex) this.driftTex.needsUpdate = true;
+    if (this.ribbonTex) this.ribbonTex.needsUpdate = true;
+  }
+
+  clear(): void {
+    this.prevAngles.clear();
+    this.driftMesh.count = 0;
+    this.driftMesh.visible = false;
+    this.ribbonMesh.count = 0;
+    this.ribbonMesh.visible = false;
+  }
+
+  dispose(): void {
+    this.clear();
+    this.driftMesh.parent?.remove(this.driftMesh);
+    this.ribbonMesh.parent?.remove(this.ribbonMesh);
+    this.group.parent?.remove(this.group);
+    this.driftGeo.dispose();
+    this.ribbonGeo.dispose();
+    this.driftTex?.dispose();
+    this.ribbonTex?.dispose();
+    this.driftMat.dispose();
+    this.ribbonMat.dispose();
+    this.driftMesh.dispose();
+    this.ribbonMesh.dispose();
+  }
+}
+
 function ambientHash(a: number, b: number, salt: number): number {
   let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263) + Math.imul(salt | 0, 1442695041)) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
@@ -1069,25 +1970,48 @@ export function emitSiteAmbientParticles(
 }
 
 /**
- * Unified GPU-instanced 3D effects layer combining particles, tyre skids, floor headlight beams,
- * rotating amber beacon / charger floor glow halos, and pooled 3D rack-illuminating spotlights.
+ * Unified GPU-instanced 3D effects layer combining particles, transient & persistent shift tyre
+ * skids, floor headlight beams, rotating amber beacon / charger floor glow halos, drift slip-arcs
+ * & boost velocity ribbons, pooled 3D rack-illuminating spotlights, and dynamic bounce point lights.
  */
 export class Fx3DLayer {
   readonly group = new THREE.Group();
   readonly particles: ParticleBatch3D;
   readonly skids: SkidDecalBatch3D;
+  readonly persistentSkids: PersistentSkidBatch3D;
   readonly headlights: HeadlightBatch3D;
   readonly beacons: BeaconGlowBatch3D;
+  readonly driftBoost: DriftBoostFx3D;
   readonly spotlights: SpotLightPool3D;
+  readonly pointLights: PointLightPool3D;
 
   constructor(scene?: THREE.Scene) {
     this.group.name = 'fx-3d-layer';
     this.particles = new ParticleBatch3D(this.group, MAX_PARTICLES);
     this.skids = new SkidDecalBatch3D(this.group, MAX_SKIDS);
+    this.persistentSkids = new PersistentSkidBatch3D(this.group, MAX_SHIFT_WEAR);
     this.headlights = new HeadlightBatch3D(this.group, 128);
     this.beacons = new BeaconGlowBatch3D(this.group, 256);
+    this.driftBoost = new DriftBoostFx3D(this.group, 64, 128);
     this.spotlights = new SpotLightPool3D(this.group, MAX_POOL_SPOTLIGHTS);
+    this.pointLights = new PointLightPool3D(this.group, MAX_POOL_POINT_LIGHTS);
     scene?.add(this.group);
+  }
+
+  /** Clear persistent shift rubber-wear accumulation (e.g. on map/site rebuild). */
+  clearShiftWear(): void {
+    this.persistentSkids.clearShiftWear();
+  }
+
+  /** Mark procedural canvas textures dirty after a WebGL context restore. */
+  refreshTextures(): void {
+    const hlMat = this.headlights.mesh.material as THREE.MeshBasicMaterial;
+    if (hlMat.map) hlMat.map.needsUpdate = true;
+    const bcMat = this.beacons.mesh.material as THREE.MeshBasicMaterial;
+    if (bcMat.map) bcMat.map.needsUpdate = true;
+    if (this.beacons.radialTex) this.beacons.radialTex.needsUpdate = true;
+    this.particles.refreshTextures();
+    this.driftBoost.refreshTextures();
   }
 
   update(
@@ -1100,21 +2024,26 @@ export class Fx3DLayer {
     opts?: Fx3DUpdateOptions,
   ): void {
     const nf = clamp01(nightFactor);
+    const worldT = opts?.worldT;
+    const nowMs = opts?.nowMs ?? 0;
+    const dtMs = opts?.dtMs ?? 16.67;
 
     if (reducedMotion) {
       this.particles.clear();
       this.skids.clear();
+      this.persistentSkids.clearShiftWear();
+      this.driftBoost.clear();
     } else {
-      this.particles.update(particles);
+      this.particles.update(particles, opts?.camera);
       this.skids.update(skids);
+      this.persistentSkids.update(skids);
+      this.driftBoost.update(vehicles, poses, dtMs, false, { world: opts?.world, worldT });
     }
 
     const baseBeamAlpha =
       opts?.headlightOpacityOverride !== undefined
         ? clamp01(opts.headlightOpacityOverride)
         : computeHeadlightOpacity(nf);
-    const worldT = opts?.worldT;
-    const nowMs = opts?.nowMs ?? 0;
 
     this.headlights.begin();
     this.beacons.setReducedMotion(reducedMotion);
@@ -1198,14 +2127,27 @@ export class Fx3DLayer {
       worldT,
       enabled: opts?.spotLightsEnabled,
     });
+    this.pointLights.update(vehicles, poses, nf, {
+      myVid: opts?.myVid,
+      chargers,
+      crisisBays: opts?.crisisBays,
+      isBrownout: opts?.isBrownout,
+      nowMs,
+      worldT,
+      reducedMotion,
+      enabled: opts?.pointLightsEnabled ?? opts?.spotLightsEnabled,
+    });
   }
 
   dispose(): void {
     this.particles.dispose();
     this.skids.dispose();
+    this.persistentSkids.dispose();
     this.headlights.dispose();
     this.beacons.dispose();
+    this.driftBoost.dispose();
     this.spotlights.dispose();
+    this.pointLights.dispose();
     this.group.parent?.remove(this.group);
   }
 }

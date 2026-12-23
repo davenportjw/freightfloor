@@ -17,6 +17,7 @@ import { cardsOnCrash, cardsOnStackDrop } from './cards.js';
 import { resetCombo } from './fare.js';
 import { emitHazardRequestIfNeeded } from './brainSeams.js';
 import { onCommanderIncident } from './commander.js';
+import { triggerHydroplane } from './humanStep.js';
 
 // ---------- Incidents ----------
 function bump(
@@ -401,21 +402,25 @@ export function hazardStep(w: World, dt: number): void {
     if (here && !v.hzSeen.has(here.id) && isManualHuman(v)) {
       v.hzSeen.add(here.id);
       if (Math.abs(v.speedNow) > 1.2) {
-        v.stunnedUntil = w.t + 3;
-        v.speedNow = 0;
-        addPts(v, -5);
-        v.skids = (v.skids ?? 0) + 1;
-        w.totals.skids = (w.totals.skids ?? 0) + 1;
-        resetCombo(w, v, 'skid');
-        if (v.isCommanderSquad && v.commanderId) {
-          onCommanderIncident(w, v);
+        if (v.ownerClientId === 'trial') {
+          v.stunnedUntil = w.t + 3;
+          v.speedNow = 0;
+          addPts(v, -5);
+          v.skids = (v.skids ?? 0) + 1;
+          w.totals.skids = (w.totals.skids ?? 0) + 1;
+          resetCombo(w, v, 'skid');
+          if (v.isCommanderSquad && v.commanderId) {
+            onCommanderIncident(w, v);
+          }
+          emit(
+            w,
+            'hazard',
+            `${v.id} skidded on a spill and lost 5 pts. Slow down near yellow patches.`,
+            { vid: v.id },
+          );
+        } else {
+          triggerHydroplane(w, v, here);
         }
-        emit(
-          w,
-          'hazard',
-          `${v.id} skidded on a spill and lost 5 pts. Slow down near yellow patches.`,
-          { vid: v.id },
-        );
       }
     }
     if (isManualHuman(v)) continue;

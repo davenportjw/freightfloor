@@ -7,7 +7,15 @@
  * `visualSettings`). Strictly clock-safe: NEVER mutates `world`, `world.t`, or any sim /
  * prediction clock, and NEVER calls `performance.now()` directly.
  */
-import { BOOST_COLLISION_SPEED, type Order, type SimEvent, type World } from '@warehouse/sim';
+import {
+  BOOST_COLLISION_SPEED,
+  getVehicleDriftCharge,
+  isDraftingBehindTruck,
+  isVehicleHydroplaning,
+  type Order,
+  type SimEvent,
+  type World,
+} from '@warehouse/sim';
 import {
   BUBBLE_MS,
   CALLOUT_MS,
@@ -36,9 +44,16 @@ import {
 import { cargoOffset, CARGO_TIER_Z, type CargoLean } from './vehicles.js';
 import { WheelOdometer, type WheelMotion } from './wheels.js';
 import { emitSiteAmbientParticles } from '../webgl/fx3d.js';
+import { puddleTintForSite } from '../webgl/puddleShader.js';
 
 /** Minimum interval (ms) between boost-dust puffs per vehicle. */
 const BOOST_DUST_INTERVAL_MS = 55;
+/** Minimum interval (ms) between rear-tyre drift smoke puffs per vehicle. */
+const DRIFT_SMOKE_INTERVAL_MS = 65;
+/** Minimum interval (ms) between aerodynamic slipstream ribbon streaks per vehicle. */
+const DRAFT_RIBBON_INTERVAL_MS = 70;
+/** How long tyres stay wet and leave site-tinted tracks after exiting a spill puddle (ms). */
+const WET_TIRES_DURATION_MS = 2500;
 /** Minimum interval (ms) between diesel exhaust puffs per active dock rig. */
 const DOCK_EXHAUST_INTERVAL_MS = 165;
 /** Ignore pose jumps larger than this when deriving skid / speed FX (tiles). */
@@ -168,6 +183,12 @@ interface PrevMotion {
   y: number;
   a: number;
   dustMs: number;
+  driftSmokeMs: number;
+  draftRibbonMs: number;
+  wetUntilMs: number;
+  wetColor: string;
+  wetSheen: string;
+  inSpillId: number | null;
 }
 
 /**
@@ -408,6 +429,12 @@ export class PresentationState {
     const isMyEvent = Boolean(myVid && vid === myVid);
     const isMyVictim = Boolean(myVid && victim === myVid);
 
+    if (ev.type === 'bump' && vid) {
+      this.wheels.kickSuspension(vid, -1.1);
+    } else if (ev.type === 'scrape' && vid) {
+      this.wheels.kickSuspension(vid, -0.7);
+    }
+
     if (ev.type === 'crisis_start') {
       this.kickShake(2.6, nowMs, 0, 1);
     } else if (ev.type === 'incident') {
@@ -431,6 +458,24 @@ export class PresentationState {
         case 'near_miss_boost':
           this.kickShake(2.8, nowMs, dirX, dirY);
           break;
+        case 'drift_boost':
+          this.kickShake(3.0, nowMs, dirX, dirY);
+          break;
+        case 'hydroplane':
+          this.kickShake(3.8, nowMs, -dirY, dirX);
+          break;
+        case 'hydroplane_save':
+          this.kickShake(2.2, nowMs, dirX, dirY);
+          break;
+        case 'stack_save':
+          this.kickShake(2.0, nowMs, dirX, dirY);
+          break;
+        case 'bump': {
+          const intensity =
+            typeof ev.intensity === 'number' && Number.isFinite(ev.intensity) ? ev.intensity : 0.6;
+          this.kickShake(1.8 + intensity * 2.2, nowMs, -dirX, -dirY);
+          break;
+        }
         case 'scrape':
           this.kickShake(3.2, nowMs, -dirY, dirX);
           break;
@@ -466,7 +511,49 @@ export class PresentationState {
         this.particles.emitBurst('combo', gx, gy, 1.0);
         break;
       case 'near_miss_boost':
-        this.particles.emitBurst('delivery', gx, gy, 0.75, { color: '#38BDF8', scale: 0.9 });
+        this.particles.emitNearMissArc(gx, gy, heading, {
+          color: '#38BDF8',
+          accentColor: '#FDE047',
+          scale: 1.0,
+        });
+        break;
+      case 'drift_boost': {
+        const charge =
+          typeof ev.charge === 'number' && Number.isFinite(ev.charge) ? ev.charge : 0.75;
+        this.particles.emitNearMissArc(gx, gy, heading, {
+          color: '#F59E0B',
+          accentColor: '#FDE047',
+          scale: 0.85 + charge * 0.35,
+        });
+        this.particles.emitDriftSmoke(gx, gy, heading, {
+          count: 4,
+          color: '#FDE68A',
+          intensity: 1.25,
+        });
+        break;
+      }
+      case 'hydroplane': {
+        const tint = puddleTintForSite(world.siteId);
+        this.particles.emitWetSplash(gx, gy, heading, {
+          count: 10,
+          color: tint.baseHex,
+          sheenColor: tint.sheenHex,
+          intensity: 1.2,
+        });
+        break;
+      }
+      case 'hydroplane_save':
+        this.particles.emitBurst('perfect-lift', gx, gy, 0.75, { color: '#38BDF8', scale: 0.9 });
+        break;
+      case 'stack_save':
+        this.particles.emitBurst('perfect-lift', gx, gy, 1.05, { color: '#34D399', scale: 0.85 });
+        break;
+      case 'bump':
+        this.particles.emitBoostDust(gx + dirX * 0.45, gy + dirY * 0.45, heading + Math.PI, {
+          count: 3,
+          color: '#CBD5E1',
+          intensity: 0.75,
+        });
         break;
       case 'honk':
         this.particles.emitBurst('delivery', gx, gy, 1.35, { color: '#FACC15', scale: 0.65 });
@@ -481,7 +568,7 @@ export class PresentationState {
         break;
       }
       case 'scrape':
-        this.particles.emitBurst('spill', gx, gy, 0.55, { color: '#F59E0B', scale: 0.75 });
+        this.particles.emitScrapeSparks(gx, gy, heading, { count: 10 });
         break;
       case 'hazard':
       case 'spill':
@@ -535,16 +622,23 @@ export class PresentationState {
     const forks = new Map<string, number>();
     const wheelMotion = new Map<string, WheelMotion>();
     const cargoLean = new Map<string, CargoLean>();
+    const driftCharge = new Map<string, number>();
+    const hydroplaningIds = new Set<string>();
     const activeIds = new Set<string>();
 
     for (const v of world.vehicles) {
       activeIds.add(v.id);
       const p = poses.get(v.id);
       if (!p) continue;
-      forks.set(v.id, this.poseResolver.fork(v.id, v.fork));
+      const easedFork = this.poseResolver.fork(v.id, v.fork);
+      forks.set(v.id, easedFork);
 
-      const wm = this.wheels.update(v.id, p, nowMs);
+      const wm = this.wheels.update(v.id, p, nowMs, easedFork);
       if (!reducedMotion) wheelMotion.set(v.id, wm);
+
+      const dc = getVehicleDriftCharge(v);
+      if (dc > 0) driftCharge.set(v.id, dc);
+      if (isVehicleHydroplaning(world, v)) hydroplaningIds.add(v.id);
 
       const cargoCount = v.cargo?.length ?? 0;
       const hasActiveServerSway =
@@ -712,6 +806,8 @@ export class PresentationState {
       floorPalletPops,
       tumbles,
       hiddenTumbleOrderIds,
+      driftCharge,
+      hydroplaningIds,
     };
     this._frame = frame;
     return frame;
@@ -732,6 +828,7 @@ export class PresentationState {
 
     if (currCargo.length > prev.length) {
       this.activeTweens.set(v.id, { kind: 'pick', bornMs: nowMs });
+      this.wheels.kickSuspension(v.id, -1.4);
       return;
     }
 
@@ -739,6 +836,7 @@ export class PresentationState {
       const currIds = new Set(currCargo.map((o) => o.id));
       const dropped = prev.filter((o) => !currIds.has(o.id));
       if (dropped.length === 0) return;
+      this.wheels.kickSuspension(v.id, 0.9);
 
       const ca = Math.cos(p.a);
       const sa = Math.sin(p.a);
@@ -832,7 +930,18 @@ export class PresentationState {
   ): void {
     const prev = this.prevMotion.get(v.id);
     if (!prev) {
-      this.prevMotion.set(v.id, { x: p.x, y: p.y, a: p.a, dustMs: -Infinity });
+      this.prevMotion.set(v.id, {
+        x: p.x,
+        y: p.y,
+        a: p.a,
+        dustMs: -Infinity,
+        driftSmokeMs: -Infinity,
+        draftRibbonMs: -Infinity,
+        wetUntilMs: -Infinity,
+        wetColor: '#D97706',
+        wetSheen: '#FDE68A',
+        inSpillId: null,
+      });
       return;
     }
     const dx = p.x - prev.x;
@@ -845,32 +954,86 @@ export class PresentationState {
       const along = dx * ca + dy * sa;
       const speed = along / dtSec;
       const absSpeed = Math.abs(speed);
-      const yawRate = Math.abs(wrapAngle(p.a - prev.a)) / dtSec;
+      const dYaw = wrapAngle(p.a - prev.a);
+      const yawRate = Math.abs(dYaw) / dtSec;
       const stunned = world.t < (v.stunnedUntil ?? 0);
+      const hydroplaning = isVehicleHydroplaning(world, v);
+      const driftCharge = getVehicleDriftCharge(v);
       const boosting =
         (Boolean(v.input?.boost) || (v.human && Math.abs(v.speedNow ?? speed) > BOOST_COLLISION_SPEED)) &&
         !stunned;
 
-      // Rubber skid segments on hard braking, sharp high-speed cornering, or stunned slides.
+      // Wet tyre tracking when crossing any active spill puddle tile.
+      const tx = Math.floor(p.x);
+      const ty = Math.floor(p.y);
+      const spillHere = world.spills.find((h) => h.x === tx && h.y === ty);
+      if (spillHere) {
+        const tint = puddleTintForSite(world.siteId);
+        prev.wetColor = tint.baseHex;
+        prev.wetSheen = tint.sheenHex;
+        prev.wetUntilMs = nowMs + WET_TIRES_DURATION_MS;
+        if (prev.inSpillId !== spillHere.id) {
+          this.particles.emitWetSplash(p.x, p.y, p.a, {
+            count: 8,
+            color: tint.baseHex,
+            sheenColor: tint.sheenHex,
+            intensity: Math.max(0.7, Math.min(1.4, absSpeed / 3.5)),
+          });
+        }
+        prev.inSpillId = spillHere.id;
+      } else {
+        prev.inSpillId = null;
+      }
+
+      // Rubber skid segments (or site-tinted wet tyre tracks for ~2.5s after exiting a puddle).
+      const wetActive = nowMs < prev.wetUntilMs && dist > 0.025;
       const skidding =
         dist > 0.025 &&
         ((Boolean(v.braking) && absSpeed > 1.1) ||
           yawRate * absSpeed > 5.5 ||
+          hydroplaning ||
           (stunned && absSpeed > 0.8));
-      if (skidding) {
+      if (skidding || wetActive) {
         const pca = Math.cos(prev.a);
         const psa = Math.sin(prev.a);
         const rear = -0.26;
         const halfTrack = 0.21;
+        const wetFrac = wetActive
+          ? Math.max(0.15, (prev.wetUntilMs - nowMs) / WET_TIRES_DURATION_MS)
+          : 0;
         for (const side of [-1, 1] as const) {
           const x0 = prev.x + pca * rear - psa * (side * halfTrack);
           const y0 = prev.y + psa * rear + pca * (side * halfTrack);
           const x1 = p.x + ca * rear - sa * (side * halfTrack);
           const y1 = p.y + sa * rear + ca * (side * halfTrack);
-          this.particles.emitSkid(x0, y0, x1, y1, {
-            alpha: Boolean(v.braking) ? 0.36 : 0.26,
-          });
+          if (wetActive) {
+            this.particles.emitSkid(x0, y0, x1, y1, {
+              color: prev.wetColor,
+              alpha: (skidding ? 0.42 : 0.34) * wetFrac,
+              width: 0.08,
+              lifeMs: 4200,
+            });
+          } else {
+            this.particles.emitSkid(x0, y0, x1, y1, {
+              alpha: Boolean(v.braking) ? 0.36 : 0.26,
+            });
+          }
         }
+      }
+
+      // Rear steer-wheel drift smoke on hard lateral cornering, active drift charge, or hydroplaning.
+      const hardCorner =
+        !stunned &&
+        absSpeed > 1.6 &&
+        (yawRate * absSpeed > 4.2 || driftCharge > 0.15 || hydroplaning);
+      if (hardCorner && nowMs - prev.driftSmokeMs >= DRIFT_SMOKE_INTERVAL_MS) {
+        this.particles.emitDriftSmoke(p.x, p.y, p.a, {
+          count: driftCharge >= 0.45 ? 3 : 2,
+          color: driftCharge >= 0.45 ? '#FDE68A' : '#E2E8F0',
+          intensity: Math.min(1.4, 0.65 + driftCharge * 0.75),
+          sideSign: -(Math.sign(dYaw) || 1),
+        });
+        prev.driftSmokeMs = nowMs;
       }
 
       // Boost dust trail behind fast / boosting forklifts.
@@ -880,6 +1043,22 @@ export class PresentationState {
           count: 2,
         });
         prev.dustMs = nowMs;
+      }
+
+      // Aerodynamic slipstream ribbons while boosting, surging, or drafting behind a truck.
+      const surgeActive = Boolean(v.liftBoostUntil && world.t < v.liftBoostUntil);
+      const drafting = !stunned && Boolean(v.human) && absSpeed > 1.2 && isDraftingBehindTruck(world, v);
+      if (
+        (boosting || surgeActive || drafting) &&
+        absSpeed > 1.2 &&
+        nowMs - prev.draftRibbonMs >= DRAFT_RIBBON_INTERVAL_MS
+      ) {
+        this.particles.emitDraftRibbon(p.x, p.y, p.a, {
+          count: boosting || surgeActive ? 2 : 1,
+          color: surgeActive ? '#FDE68A' : '#BAE6FD',
+          intensity: boosting || surgeActive ? 1.2 : 0.85,
+        });
+        prev.draftRibbonMs = nowMs;
       }
     }
     prev.x = p.x;

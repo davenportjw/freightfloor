@@ -56,6 +56,10 @@ export const CHASE_POS_TAU_MS = 65;
 export const BOOST_FOV_KICK_DEG = 5;
 /** Relative zoom reduction (`-6%`) while boosting in Iso view. */
 export const ISO_BOOST_ZOOM_DROP = 0.06;
+/** Maximum subtle Chase camera horizon bank angle (~2.2°) during fast cornering/drifting. */
+export const MAX_CHASE_BANK_RAD = 0.038;
+/** Maximum forward Iso follow look-ahead offset (grid tiles) while boosting down highways. */
+export const ISO_LOOK_AHEAD_MAX_TILES = 1.25;
 
 /** Clamped orthographic shadow frustum half-extent bounds (m). */
 export const SHADOW_MIN_HALF_M = 18;
@@ -79,6 +83,8 @@ export interface ChasePoseOptions {
   heightM?: number;
   /** Optional obstacle predicate in integer grid tiles to pull the Chase boom clear of racks/walls. */
   isBlockedTile?: (gx: number, gy: number) => boolean;
+  /** Optional subtle camera horizon bank roll (rad, default `0`). */
+  roll?: number;
 }
 
 export interface ChaseRigStepOptions {
@@ -103,6 +109,8 @@ export interface CabEyePose {
   z: number;
   yaw: number;
   pitch: number;
+  /** Optional camera roll around the forward view axis (rad, default `0`). */
+  roll?: number;
 }
 
 const SQRT3 = Math.sqrt(3);
@@ -137,6 +145,37 @@ export function computeBoostIsoZoom(baseZoom: number, boostFactor: number, reduc
   const safeBase = Number.isFinite(baseZoom) && baseZoom > 1e-4 ? baseZoom : 1;
   if (reducedMotion || !Number.isFinite(boostFactor)) return safeBase;
   return safeBase * (1 - clamp01(boostFactor) * ISO_BOOST_ZOOM_DROP);
+}
+
+/**
+ * Smooth forward camera look-ahead offset (grid tiles) for the Iso follow camera:
+ * extends up to `ISO_LOOK_AHEAD_MAX_TILES` (~1.25 tiles) while boosting down highways,
+ * and returns `{ dx: 0, dy: 0 }` when slow/stopped or under `reducedMotion`.
+ */
+export function computeIsoLookAhead(
+  pose: { a: number },
+  speed: number,
+  boostVisual: number,
+  reducedMotion: boolean,
+): { dx: number; dy: number } {
+  if (reducedMotion || !Number.isFinite(pose.a) || !Number.isFinite(speed)) {
+    return { dx: 0, dy: 0 };
+  }
+  const absSpeed = Math.abs(speed);
+  if (absSpeed <= 0.35) return { dx: 0, dy: 0 };
+
+  const speedNorm = clamp01((absSpeed - 0.35) / 4.25);
+  const boost = clamp01(boostVisual);
+  const dirScale = speed >= 0 ? 1 : 0.45;
+  const dist = Math.min(
+    ISO_LOOK_AHEAD_MAX_TILES,
+    (speedNorm * 0.72 + speedNorm * boost * 0.53) * dirScale,
+  );
+  const signedDist = speed >= 0 ? dist : -dist;
+  return {
+    dx: Math.cos(pose.a) * signedDist,
+    dy: Math.sin(pose.a) * signedDist,
+  };
 }
 
 const _projVec = new THREE.Vector3();
@@ -373,13 +412,14 @@ export function evalChasePose(
   const yaw = Math.atan2(-dx, -dz);
   const basePitch = Math.atan2(dy, horiz);
   const pitch = Math.max(-1.05, Math.min(0.45, basePitch + orbitPitch));
+  const roll = opts.roll !== undefined && Number.isFinite(opts.roll) ? opts.roll : 0;
 
-  return { x: cx, y: cy, z: cz, yaw, pitch };
+  return { x: cx, y: cy, z: cz, yaw, pitch, roll };
 }
 
 /**
- * Pure spring-damped Chase camera rig with gentle yaw lag so turning/drifting feels juicy
- * while snapping instantaneously under `reducedMotion` or teleport jumps.
+ * Pure spring-damped Chase camera rig with gentle yaw lag and velocity-damped horizon banking
+ * so turning/drifting feels juicy while snapping instantaneously under `reducedMotion` or teleport jumps.
  */
 export class ChaseCameraRig {
   private initialized = false;
@@ -387,11 +427,15 @@ export class ChaseCameraRig {
   private followY = 0;
   private followHeading = 0;
   private headingVel = 0;
+  private prevPoseA = 0;
+  private bankRad = 0;
   private currentBackM = CHASE_BACK_M;
 
   reset(): void {
     this.initialized = false;
     this.headingVel = 0;
+    this.prevPoseA = 0;
+    this.bankRad = 0;
     this.currentBackM = CHASE_BACK_M;
   }
 
@@ -414,6 +458,8 @@ export class ChaseCameraRig {
       this.followY = pose.y;
       this.followHeading = pose.a;
       this.headingVel = 0;
+      this.prevPoseA = pose.a;
+      this.bankRad = 0;
     } else {
       const clampedDt = Math.min(100, dtMs);
       const posAlpha = 1 - Math.exp(-clampedDt / CHASE_POS_TAU_MS);
@@ -427,6 +473,25 @@ export class ChaseCameraRig {
       const accel = omega * omega * err - 2 * omega * this.headingVel;
       this.headingVel += accel * dtSec;
       this.followHeading += this.headingVel * dtSec;
+
+      // Subtle velocity-damped horizon bank driven by smoothed yaw rate × speed (0 when straight or reducedMotion).
+      const instantYawRate = Math.max(
+        -8,
+        Math.min(8, shortestAngleDelta(this.prevPoseA, pose.a) / Math.max(0.004, dtSec)),
+      );
+      this.prevPoseA = pose.a;
+      const smoothedYawRate = this.headingVel * 0.65 + instantYawRate * 0.35;
+      const absSpeed = opts.speed !== undefined && Number.isFinite(opts.speed) ? Math.abs(opts.speed) : 0;
+      const speedNorm = clamp01((absSpeed - 0.25) / 3.75);
+      const targetBank = Math.max(
+        -MAX_CHASE_BANK_RAD,
+        Math.min(MAX_CHASE_BANK_RAD, -smoothedYawRate * speedNorm * 0.018),
+      );
+      const bankAlpha = 1 - Math.exp(-clampedDt / 115);
+      this.bankRad += (targetBank - this.bankRad) * bankAlpha;
+      if (Math.abs(targetBank) < 1e-5 && Math.abs(this.bankRad) < 1e-5) {
+        this.bankRad = 0;
+      }
     }
 
     const orbitYaw = opts.orbitYaw !== undefined && Number.isFinite(opts.orbitYaw) ? opts.orbitYaw : 0;
@@ -459,6 +524,7 @@ export class ChaseCameraRig {
         speed: opts.speed,
         backM: this.currentBackM,
         heightM: baseHeightM + pullRatio * CHASE_PULLIN_HEIGHT_BOOST_M,
+        roll: reduced ? 0 : this.bankRad,
       },
     );
   }
@@ -573,6 +639,7 @@ interface PerspectiveEndpoint {
   z: number;
   yaw: number;
   pitch: number;
+  roll: number;
   fov: number;
   near: number;
   far: number;
@@ -592,6 +659,7 @@ function isoTelephotoEndpoint(isoCam: Camera, viewW: number, viewH: number): Per
     z: target.z + COS_ELEV * Math.cos(isoYaw) * distIso,
     yaw: isoYaw,
     pitch: -ISO_ELEVATION_RAD,
+    roll: 0,
     fov: ISO_MORPH_FOV_DEG,
     near: Math.max(0.5, Math.min(20, (distIso - halfH * 2) * 0.25)),
     far: Math.max(CAB_FAR_M, distIso + halfH * SQRT3 * 2 + 80),
@@ -627,6 +695,7 @@ export function evalCameraPairMorph(
     if (mode === 'chase') {
       return {
         ...poses.chasePose,
+        roll: Number.isFinite(poses.chasePose.roll) ? poses.chasePose.roll! : 0,
         fov: CHASE_FOV + boostFov,
         near: CHASE_NEAR_M,
         far: CHASE_FAR_M,
@@ -634,6 +703,7 @@ export function evalCameraPairMorph(
     }
     return {
       ...poses.cabPose,
+      roll: Number.isFinite(poses.cabPose.roll) ? poses.cabPose.roll! : 0,
       fov: CAB_FOV + boostFov,
       near: CAB_NEAR_M,
       far: CAB_FAR_M,
@@ -658,6 +728,7 @@ export function evalCameraPairMorph(
 
   const yaw = u === 0 ? a.yaw : u === 1 ? b.yaw : a.yaw + shortestAngleDelta(a.yaw, b.yaw) * u;
   const pitch = u === 0 ? a.pitch : u === 1 ? b.pitch : a.pitch + (b.pitch - a.pitch) * u;
+  const roll = u === 0 ? a.roll : u === 1 ? b.roll : a.roll + (b.roll - a.roll) * u;
 
   out.fov = fov;
   out.aspect = safeW / safeH;
@@ -667,7 +738,7 @@ export function evalCameraPairMorph(
 
   out.position.set(px, py, pz);
   out.rotation.order = 'YXZ';
-  out.rotation.set(pitch, yaw, 0);
+  out.rotation.set(pitch, yaw, roll);
   out.updateProjectionMatrix();
   out.updateMatrixWorld();
 }

@@ -6,18 +6,28 @@ import {
   computeOrderFreshness,
   createWorld,
   deliver,
+  DRIFT_BOOST_COOLDOWN_MIN,
+  DRIFT_BOOST_MIN_CHARGE,
+  DRIFT_BOOST_MIN_YAW_RAD,
   DRIFT_CAPACITOR_BATTERY,
   dropPalletOnCollision,
   FRAGILE_LIVE_SWAY_CAP,
+  getVehicleDriftCharge,
+  getVehicleSlipVel,
+  hazardStep,
   humanInteract,
   isDraftingBehindTruck,
+  isVehicleHydroplaning,
   NEAR_MISS_BATTERY_BONUS,
   NEAR_MISS_COOLDOWN_MIN,
   postOrder,
   setDriverChassis,
   SKILLS,
+  SLIPSTREAM_BASE_SPEED_MUL,
+  spawnHazard,
   spawnPlayerVehicle,
   stepHuman,
+  triggerHydroplane,
   vehicleReach,
   type Card,
   type Order,
@@ -426,5 +436,371 @@ describe('4 Rule-Bending Skill Cards', () => {
     expect(mateNear.claimant).toBe(v.id);
     expect(v.orders).toContain(mateNear);
     expect(mateOtherBay.claimant).toBeNull();
+  });
+});
+
+describe('Pack A: Arcade-Lite Driving & Weight physics', () => {
+  it('Corner-Exit Drift Surge ("Apex Kick"): requires sustained >=45deg turn & clean straight exit, enforces cooldown, never farms battery on slalom, and stays pure under predictOnly', () => {
+    const runCorner = (chassis: 'counterbalance' | 'reach' | 'speedster', steps: number) => {
+      const { w, v } = freshHuman(8301);
+      setDriverChassis(w, v, chassis);
+      const y = BASE_HWY_Y[1]!;
+      v.px = 25.5;
+      v.py = y + 0.5;
+      v.tile = { x: 25, y };
+      v.angle = 0;
+      v.speedNow = 3.2;
+      v.battery = 80;
+      for (let i = 0; i < steps; i++) {
+        v.px = 25.5;
+        v.py = y + 0.5;
+        v.tile = { x: 25, y };
+        stepHuman(w, v, { up: true, down: false, left: false, right: true }, 0.05);
+        w.t = Math.round((w.t + 0.05) * 100) / 100;
+      }
+      return { w, v, charge: getVehicleDriftCharge(v) };
+    };
+
+    const cb = runCorner('counterbalance', 10);
+    const sp = runCorner('speedster', 10);
+    const rc = runCorner('reach', 10);
+    expect(cb.charge).toBeGreaterThan(DRIFT_BOOST_MIN_CHARGE);
+    expect(sp.charge).toBeGreaterThan(cb.charge);
+    expect(rc.charge).toBeGreaterThan(sp.charge);
+
+    // Straightening out after a sustained >= 45deg turn fires Apex Kick torque surge (no free battery handout).
+    const boosts = collect(cb.w, 'drift_boost');
+    const batBefore = cb.v.battery;
+    stepHuman(cb.w, cb.v, { up: true, down: false, left: false, right: false }, 0.05);
+    expect(getVehicleDriftCharge(cb.v)).toBe(0);
+    expect(boosts).toHaveLength(1);
+    expect(boosts[0]).toMatchObject({ kind: 'drift_boost', vid: cb.v.id });
+    expect((boosts[0] as SimEvent & { charge: number }).charge).toBeGreaterThanOrEqual(DRIFT_BOOST_MIN_CHARGE);
+    expect(cb.v.liftBoostUntil).toBeGreaterThanOrEqual(cb.w.t + 0.35);
+    expect(cb.v.battery).toBeLessThanOrEqual(batBefore);
+
+    // Cooldown prevents re-charging immediately after a kick.
+    for (let i = 0; i < 10; i++) {
+      cb.v.px = 25.5;
+      cb.v.py = BASE_HWY_Y[1]! + 0.5;
+      stepHuman(cb.w, cb.v, { up: true, down: false, left: false, right: true }, 0.05);
+      cb.w.t = Math.round((cb.w.t + 0.05) * 100) / 100;
+    }
+    expect(getVehicleDriftCharge(cb.v)).toBe(0);
+
+    // Snapping straight into the opposite direction (slalom flip) clears drift charge without firing a kick.
+    const counterBoosts = collect(rc.w, 'drift_boost');
+    stepHuman(rc.w, rc.v, { up: true, down: false, left: true, right: false }, 0.05);
+    expect(counterBoosts).toHaveLength(0);
+    expect(getVehicleDriftCharge(rc.v)).toBe(0);
+
+    // predictOnly NEVER mutates battery/liftBoostUntil or emits events on drift exit.
+    const predBoosts = collect(sp.w, 'drift_boost');
+    const predBat = sp.v.battery;
+    const predLift = sp.v.liftBoostUntil;
+    stepHuman(sp.w, sp.v, { up: true, down: false, left: false, right: false }, 0.05, undefined, {
+      predictOnly: true,
+    });
+    expect(predBoosts).toHaveLength(0);
+    expect(sp.v.liftBoostUntil).toBe(predLift);
+    expect(sp.v.battery).toBeLessThanOrEqual(predBat);
+    expect(DRIFT_BOOST_COOLDOWN_MIN).toBeGreaterThanOrEqual(2.5);
+    expect(DRIFT_BOOST_MIN_YAW_RAD).toBeGreaterThanOrEqual(0.75);
+  });
+
+  it('Anti-slalom regression: 60s of continuous weaving drains battery strictly below start across all 3 chassis', () => {
+    for (const chassis of ['counterbalance', 'reach', 'speedster'] as const) {
+      const { w, v } = freshHuman(8390);
+      setDriverChassis(w, v, chassis);
+      const y = BASE_HWY_Y[1]!;
+      v.px = 25.5;
+      v.py = y + 0.5;
+      v.tile = { x: 25, y };
+      v.angle = 0;
+      v.speedNow = 3.2;
+      v.battery = 50;
+      const kicks = collect(w, 'drift_boost');
+
+      for (let step = 0; step < 1200; step++) {
+        // Alternate A/D every 0.6s (12 steps at 0.05s) while pinned on highway
+        const right = Math.floor(step / 12) % 2 === 0;
+        v.px = 25.5;
+        v.py = y + 0.5;
+        v.tile = { x: 25, y };
+        stepHuman(w, v, { up: true, down: false, left: !right, right }, 0.05);
+        w.t = Math.round((w.t + 0.05) * 100) / 100;
+      }
+      expect(v.battery).toBeLessThan(45);
+      expect(kicks.length).toBeLessThanOrEqual(2);
+    }
+
+    // Free-moving 30s slalom on the real den-1 map also ends strictly below starting battery.
+    const { w: wf, v: vf } = freshHuman(8391);
+    const hy = BASE_HWY_Y[1]!;
+    vf.px = 12.5;
+    vf.py = hy + 0.5;
+    vf.tile = { x: 12, y: hy };
+    vf.angle = 0;
+    vf.battery = 50;
+    const freeKicks = collect(wf, 'drift_boost');
+    for (let step = 0; step < 600; step++) {
+      const phase = step % 14;
+      const left = phase < 6;
+      const right = phase >= 7 && phase < 13;
+      stepHuman(wf, vf, { up: true, down: false, left, right }, 0.05);
+      wf.t = Math.round((wf.t + 0.05) * 100) / 100;
+    }
+    expect(vf.battery).toBeLessThan(50);
+    expect(freeKicks.length).toBeLessThanOrEqual(5);
+  });
+
+  it('Client prediction mirrors spill hydroplane grip/slip cleanly without mutating skids or emitting server events', () => {
+    const { w, v } = freshHuman(8392);
+    const y = BASE_HWY_Y[1]!;
+    const h = spawnHazard(w, { x: 20, y })!;
+    expect(h).toBeTruthy();
+    v.px = 19.9;
+    v.py = y + 0.5;
+    v.tile = { x: 19, y };
+    v.angle = 0;
+    v.speedNow = 3.2;
+    const hydros = collect(w, 'hydroplane');
+
+    stepHuman(w, v, { up: true, down: false, left: false, right: false }, 0.05, undefined, {
+      predictOnly: true,
+    });
+    expect(isVehicleHydroplaning(w, v)).toBe(true);
+    expect(Math.abs(getVehicleSlipVel(v))).toBeGreaterThan(1.0);
+    expect(v.skids ?? 0).toBe(0);
+    expect(v.hzSeen.has(h.id)).toBe(false);
+    expect(hydros).toHaveLength(0);
+  });
+
+  it('Recoverable Spill Hydroplaning: retains speed + slip kick, emits hydroplane_save on clean recovery, penalizes wall crash, and leaves Trials unchanged', () => {
+    // 1. Clean recovery ("NICE SAVE!")
+    const { w, v } = freshHuman(8302);
+    const y = BASE_HWY_Y[1]!;
+    const h = spawnHazard(w, { x: 18, y })!;
+    expect(h).toBeTruthy();
+    v.px = 18.5;
+    v.py = y + 0.5;
+    v.tile = { x: 18, y };
+    v.angle = 0;
+    v.speedNow = 3.0;
+    v.battery = 75;
+    const hydros = collect(w, 'hydroplane');
+    const saves = collect(w, 'hydroplane_save');
+
+    hazardStep(w, 0.1);
+    expect(hydros).toHaveLength(1);
+    expect(hydros[0]).toMatchObject({ kind: 'hydroplane', vid: v.id, x: 18, y });
+    expect(isVehicleHydroplaning(w, v)).toBe(true);
+    expect(v.speedNow).toBeCloseTo(3.0 * 0.78, 4);
+    expect(Math.abs(getVehicleSlipVel(v))).toBeCloseTo(1.45, 4);
+    expect(v.stunnedUntil).toBeLessThanOrEqual(w.t);
+    expect(v.skids).toBe(1);
+
+    // Braking grip is reduced during hydroplaning (0.55x decel).
+    const speedMidHydro = v.speedNow;
+    stepHuman(w, v, { up: false, down: true, left: false, right: false }, 0.05);
+    const hydroBrakeDrop = speedMidHydro - v.speedNow;
+    expect(hydroBrakeDrop).toBeLessThan(9.5 * 0.05 * 0.75);
+
+    // Survive smoothly past w.t + 1.2 without crashing -> NICE SAVE! (+2% battery)
+    const batBeforeSave = v.battery;
+    w.t += 1.25;
+    v.px = 24.5;
+    v.py = y + 0.5;
+    v.tile = { x: 24, y };
+    stepHuman(w, v, { up: true, down: false, left: false, right: false }, 0.05);
+    expect(isVehicleHydroplaning(w, v)).toBe(false);
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toMatchObject({ kind: 'hydroplane_save', vid: v.id });
+    expect(v.battery).toBeGreaterThan(batBeforeSave + 1.8);
+
+    // 2. Wall slam mid-hydroplane triggers spill-skid penalty (-5 pts, combo reset, 2-min stun, hazard event).
+    const { w: w2, v: v2 } = freshHuman(8303);
+    const h2 = spawnHazard(w2, { x: 20, y: 2 })!;
+    v2.px = 20.5;
+    v2.py = 1.35;
+    v2.tile = { x: 20, y: 1 };
+    v2.angle = -Math.PI / 2;
+    v2.speedNow = 3.0;
+    v2.runPts = 20;
+    v2.sPts = 20;
+    v2.comboStep = 2;
+    v2.combo = 1.5;
+    const ptsBefore = v2.runPts;
+    const hazards = collect(w2, 'hazard');
+    const saves2 = collect(w2, 'hydroplane_save');
+    triggerHydroplane(w2, v2, h2);
+    expect(isVehicleHydroplaning(w2, v2)).toBe(true);
+    v2.angle = -Math.PI / 2; // straight into y=0 wall
+    stepHuman(w2, v2, { up: true, down: false, left: false, right: false }, 0.05);
+    expect(isVehicleHydroplaning(w2, v2)).toBe(false);
+    expect(v2.stunnedUntil).toBeGreaterThanOrEqual(w2.t + 2.0);
+    expect(v2.runPts).toBe(ptsBefore - 5);
+    expect(v2.combo).toBe(1.0);
+    expect(hazards.some((e) => e.vid === v2.id)).toBe(true);
+    expect(saves2).toHaveLength(0);
+
+    // 3. Floor Trials preserve legacy instant spill freeze & -5 penalty.
+    const { w: wt, v: vt } = freshHuman(8304);
+    vt.ownerClientId = 'trial';
+    const ht = spawnHazard(wt, { x: 18, y })!;
+    expect(ht).toBeTruthy();
+    vt.px = 18.5;
+    vt.py = y + 0.5;
+    vt.tile = { x: 18, y };
+    vt.speedNow = 2.5;
+    const trialHazards = collect(wt, 'hazard');
+    hazardStep(wt, 0.1);
+    expect(vt.speedNow).toBe(0);
+    expect(vt.stunnedUntil).toBeCloseTo(wt.t + 3, 4);
+    expect(isVehicleHydroplaning(wt, vt)).toBe(false);
+    expect(trialHazards.some((e) => e.vid === vt.id)).toBe(true);
+  });
+
+  it('Soft Rubber-Bumper Rebound: recoils on wall/low-speed vehicle contact with cooldown and settles cleanly at 0 when holding throttle', () => {
+    const { w, v } = freshHuman(8305);
+    const bumps = collect(w, 'bump');
+    v.px = 20.5;
+    v.py = 1.35;
+    v.tile = { x: 20, y: 1 };
+    v.angle = -Math.PI / 2;
+    v.speedNow = 2.6;
+
+    stepHuman(w, v, { up: true, down: false, left: false, right: false }, 0.05);
+    expect(bumps).toHaveLength(1);
+    expect(bumps[0]).toMatchObject({ kind: 'bump', vid: v.id });
+    expect(v.speedNow).toBeLessThan(0);
+    expect(v.speedNow).toBeGreaterThanOrEqual(-0.85);
+
+    // Continuing to hold W settles cleanly at 0 within cooldown without emitting duplicate bumps.
+    for (let i = 0; i < 40; i++) {
+      stepHuman(w, v, { up: true, down: false, left: false, right: false }, 1 / 60);
+    }
+    expect(v.speedNow).toBe(0);
+    expect(bumps).toHaveLength(1);
+
+    // Low-speed vehicle-vehicle tap recoils gently (-0.2x) without triggering an incident.
+    const { w: wv, v: v1 } = freshHuman(8306);
+    const v2 = spawnPlayerVehicle(wv, 'other-bump', 'OtherBump', 'freerange')!;
+    const y = BASE_HWY_Y[1]!;
+    v1.px = 14.65;
+    v1.py = y + 0.5;
+    v1.tile = { x: 14, y };
+    v1.angle = 0;
+    v1.speedNow = 1.1; // below COLLISION_SPEED (1.65)
+    v2.px = 15.25;
+    v2.py = y + 0.5;
+    v2.tile = { x: 15, y };
+    v2.speedNow = 0;
+    const vBumps = collect(wv, 'bump');
+    const vIncidents = collect(wv, 'incident');
+    stepHuman(wv, v1, { up: true, down: false, left: false, right: false }, 0.02);
+    expect(vIncidents).toHaveLength(0);
+    expect(vBumps).toHaveLength(1);
+    expect(v1.speedNow).toBeLessThan(0);
+  });
+
+  it('Always-on baseline drafting (+6%), Stack Saved (+2% battery), regenerative braking, and raised-fork sway amplification', () => {
+    // 1. Always-on subtle drafting (+6% over open highway without Slipstream card).
+    const measureCruise = (withLead: boolean) => {
+      const { w, v } = freshHuman(8307);
+      const y = BASE_HWY_Y[1]!;
+      v.px = 12.5;
+      v.py = y + 0.5;
+      v.tile = { x: 12, y };
+      v.angle = 0;
+      v.speedNow = 3.0;
+      const lead = withLead ? spawnPlayerVehicle(w, 'draft-lead', 'Lead', 'freerange')! : null;
+      if (lead) {
+        lead.px = 14.5;
+        lead.py = y + 0.5;
+        lead.tile = { x: 14, y };
+        lead.angle = 0;
+        lead.speedNow = 3.0;
+      }
+      for (let i = 0; i < 20; i++) {
+        if (lead) {
+          lead.px = v.px + 2.0;
+          lead.tile = { x: Math.floor(lead.px), y };
+        }
+        stepHuman(w, v, { up: true, down: false, left: false, right: false }, 0.05);
+      }
+      return v.speedNow;
+    };
+    const openSpeed = measureCruise(false);
+    const draftSpeed = measureCruise(true);
+    expect(SLIPSTREAM_BASE_SPEED_MUL).toBe(1.06);
+    expect(draftSpeed / openSpeed).toBeCloseTo(SLIPSTREAM_BASE_SPEED_MUL, 2);
+
+    // 2. "STACK SAVED!" on recovering from swayWarn >= 0.78 down to <= 0.25.
+    const { w: ws, v: vs } = freshHuman(8308);
+    const y = BASE_HWY_Y[1]!;
+    loadOrder(ws, vs, { trait: 'standard' });
+    loadOrder(ws, vs, { trait: 'standard' });
+    vs.px = 20.5;
+    vs.py = y + 0.5;
+    vs.tile = { x: 20, y };
+    vs.angle = 0;
+    vs.speedNow = 2.0;
+    vs.sway = 0.84; // swayWarn = 0.84 >= 0.78, safely below 1.0 topple cap
+    vs.swayVel = 0;
+    vs.battery = 70;
+    const stackSaves = collect(ws, 'stack_save');
+    for (let i = 0; i < 25; i++) {
+      vs.px = 20.5;
+      vs.py = y + 0.5;
+      vs.tile = { x: 20, y };
+      stepHuman(ws, vs, { up: true, down: false, left: false, right: false }, 0.05);
+    }
+    expect(vs.cargo).toHaveLength(2);
+    expect(stackSaves).toHaveLength(1);
+    expect(stackSaves[0]).toMatchObject({ kind: 'stack_save', vid: vs.id });
+    expect(vs.battery).toBeGreaterThan(71.5);
+
+    // 3. Regenerative braking trickles battery back on hard braking from high speed (not in predictOnly).
+    const { w: wr, v: vr } = freshHuman(8309);
+    vr.px = 18.5;
+    vr.py = y + 0.5;
+    vr.tile = { x: 18, y };
+    vr.angle = 0;
+    vr.speedNow = 3.5;
+    vr.battery = 60;
+    stepHuman(wr, vr, { up: false, down: true, left: false, right: false }, 0.05);
+    expect(vr.battery).toBeGreaterThan(60.02);
+
+    const batPredBefore = vr.battery;
+    vr.speedNow = 3.5;
+    stepHuman(wr, vr, { up: false, down: true, left: false, right: false }, 0.05, undefined, {
+      predictOnly: true,
+    });
+    expect(vr.battery).toBeLessThanOrEqual(batPredBefore);
+
+    // 4. Fork-height sway amplification: raised forks (> 0.35) lean more than lowered forks.
+    const measureSway = (fork: number) => {
+      const { w, v } = freshHuman(8310);
+      loadOrder(w, v, { trait: 'standard' });
+      loadOrder(w, v, { trait: 'standard' });
+      v.px = 24.5;
+      v.py = y + 0.5;
+      v.tile = { x: 24, y };
+      v.angle = 0;
+      v.speedNow = 3.1;
+      v.fork = fork;
+      v.forkTarget = fork;
+      for (let i = 0; i < 8; i++) {
+        v.px = 24.5;
+        v.py = y + 0.5;
+        v.tile = { x: 24, y };
+        stepHuman(w, v, { up: true, down: false, left: true, right: false }, 0.05);
+      }
+      return Math.abs(v.sway ?? 0);
+    };
+    const lowSway = measureSway(0.15);
+    const highSway = measureSway(0.95);
+    expect(highSway).toBeGreaterThan(lowSway * 1.15);
   });
 });

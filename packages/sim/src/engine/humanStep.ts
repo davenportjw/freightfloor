@@ -1,6 +1,7 @@
 import {
   type DistrictKind,
   type DriverInput,
+  type Hazard,
   MAX_HUMAN_STEP_DT,
   type Order,
   type Point,
@@ -45,7 +46,8 @@ import {
   xdockOpen,
 } from './putaway.js';
 import { cardsOnPrecisionStop } from './cards.js';
-import { stampParLoaded, startBlitzClock } from './fare.js';
+import { resetCombo, stampParLoaded, startBlitzClock } from './fare.js';
+import { onCommanderIncident } from './commander.js';
 import {
   BOOST_COLLISION_SPEED,
   BOOST_SPEED_MUL,
@@ -61,6 +63,17 @@ import { chosenOrderOf, scoreOrdersFor } from './fareChoice.js';
 interface DrivingFeelState {
   slipVel: number;
   lastScrapeAt: number;
+  driftCharge: number;
+  driftSign: number;
+  driftAccumYaw: number;
+  driftCooldownUntil: number;
+  hydroplaneUntil: number;
+  hydroplaneHazardId: number | null;
+  hydroplaneDropsAtStart: number;
+  hydroplaneIncidentsAtStart: number;
+  predictedHydroplaneIds: Set<number>;
+  swayPeak: number;
+  lastBumpAt: number;
 }
 
 const drivingFeelByVehicle = new WeakMap<Vehicle, DrivingFeelState>();
@@ -68,7 +81,21 @@ const drivingFeelByVehicle = new WeakMap<Vehicle, DrivingFeelState>();
 function feelStateOf(v: Vehicle): DrivingFeelState {
   let st = drivingFeelByVehicle.get(v);
   if (!st) {
-    st = { slipVel: 0, lastScrapeAt: -Infinity };
+    st = {
+      slipVel: 0,
+      lastScrapeAt: -Infinity,
+      driftCharge: 0,
+      driftSign: 0,
+      driftAccumYaw: 0,
+      driftCooldownUntil: -Infinity,
+      hydroplaneUntil: -Infinity,
+      hydroplaneHazardId: null,
+      hydroplaneDropsAtStart: 0,
+      hydroplaneIncidentsAtStart: 0,
+      predictedHydroplaneIds: new Set<number>(),
+      swayPeak: 0,
+      lastBumpAt: -Infinity,
+    };
     drivingFeelByVehicle.set(v, st);
   }
   return st;
@@ -85,6 +112,83 @@ export function setVehicleSlipVel(v: Vehicle, slipVel: number): void {
   const st = drivingFeelByVehicle.get(v);
   if (!st && clean === 0) return;
   feelStateOf(v).slipVel = clean;
+}
+
+/** Read transient corner-exit drift charge (`0..1`). */
+export function getVehicleDriftCharge(v: Vehicle): number {
+  return drivingFeelByVehicle.get(v)?.driftCharge ?? 0;
+}
+
+/** True while `v` is actively hydroplaning from a recent spill hit. */
+export function isVehicleHydroplaning(w: Pick<World, 't'>, v: Vehicle): boolean;
+export function isVehicleHydroplaning(v: Vehicle, nowT?: number): boolean;
+export function isVehicleHydroplaning(
+  wOrV: Pick<World, 't'> | Vehicle,
+  maybeVOrT?: Vehicle | number,
+): boolean {
+  if ('t' in wOrV && typeof wOrV.t === 'number') {
+    const v = maybeVOrT as Vehicle | undefined;
+    if (!v) return false;
+    const st = drivingFeelByVehicle.get(v);
+    return Boolean(st && Number.isFinite(st.hydroplaneUntil) && wOrV.t < st.hydroplaneUntil);
+  }
+  const st = drivingFeelByVehicle.get(wOrV as Vehicle);
+  if (!st || !Number.isFinite(st.hydroplaneUntil)) return false;
+  return typeof maybeVOrT === 'number' ? maybeVOrT < st.hydroplaneUntil : true;
+}
+
+/** Clear client-predicted hydroplane state when an authoritative ack confirms the vehicle stopped cleanly. */
+export function clearVehicleHydroplaneIfStopped(v: Vehicle): void {
+  const st = drivingFeelByVehicle.get(v);
+  if (!st) return;
+  st.hydroplaneUntil = -Infinity;
+  st.hydroplaneHazardId = null;
+}
+
+/**
+ * Trigger recoverable spill hydroplaning for a manual human vehicle instead of an instant freeze:
+ * retains 78% speed, injects lateral slip & mild yaw/sway kicks, increments skid counts, and emits `'hydroplane'`.
+ * When `predictOnly` is true, mirrors only the physics impulse/window for client prediction parity.
+ */
+export function triggerHydroplane(w: World, v: Vehicle, h: Hazard, predictOnly = false): void {
+  if (isTrialVehicle(v)) return;
+  const feel = feelStateOf(v);
+  const side =
+    Math.abs(feel.slipVel) > 0.05
+      ? Math.sign(feel.slipVel)
+      : (h.id + v.tile.x + v.tile.y) % 2 === 0
+        ? 1
+        : -1;
+  feel.hydroplaneUntil = w.t + 1.2;
+  feel.hydroplaneHazardId = h.id;
+  feel.hydroplaneDropsAtStart = v.palletDrops ?? 0;
+  feel.hydroplaneIncidentsAtStart = v.incidents ?? 0;
+  feel.driftCharge = 0;
+  feel.driftSign = 0;
+  feel.driftAccumYaw = 0;
+  v.speedNow = v.speedNow * 0.78;
+  feel.slipVel = side * 1.45;
+  v.angle = wrapAngleRad(v.angle + side * 0.14);
+  if (v.cargo.length > 0) {
+    v.swayVel = (v.swayVel ?? 0) + side * 0.65;
+  }
+  if (predictOnly) {
+    feel.predictedHydroplaneIds.add(h.id);
+    if (feel.predictedHydroplaneIds.size > 32) {
+      for (const id of feel.predictedHydroplaneIds) {
+        if (!w.spills.some((sp) => sp.id === id)) feel.predictedHydroplaneIds.delete(id);
+      }
+    }
+    return;
+  }
+  v.skids = (v.skids ?? 0) + 1;
+  w.totals.skids = (w.totals.skids ?? 0) + 1;
+  emit(
+    w,
+    'hydroplane',
+    `${v.driver || v.id} hit a spill and is hydroplaning — steer smooth to recover!`,
+    { kind: 'hydroplane', vid: v.id, hazardId: h.id, x: v.tile.x, y: v.tile.y },
+  );
 }
 
 /** Floor Trials run their own sway & wall physics in `trials.ts`; preserve bit-for-bit replay. */
@@ -108,7 +212,13 @@ export const NEAR_MISS_SURGE_MIN = 0.5;
 export const LIVE_SWAY_CAP = 1.0;
 export const FRAGILE_LIVE_SWAY_CAP = 0.65;
 export const SLIPSTREAM_DIST = 2.5;
+export const SLIPSTREAM_BASE_SPEED_MUL = 1.06;
 export const SLIPSTREAM_SPEED_MUL = 1.18;
+export const DRIFT_BOOST_MIN_CHARGE = 0.45;
+/** Minimum sustained single-direction corner yaw (rad, ~45°) required to earn an Apex Kick. */
+export const DRIFT_BOOST_MIN_YAW_RAD = 0.78;
+/** Minimum cooldown (game-min ≈ real seconds) between Apex Kick corner-exit surges. */
+export const DRIFT_BOOST_COOLDOWN_MIN = 2.8;
 
 /**
  * Stack sway weight factor (bottom → top):
@@ -166,6 +276,7 @@ function stepLiveStackSway(
   scrapeJolt = 0,
   predictOnly = false,
 ): void {
+  const feel = isTrialVehicle(v) ? null : feelStateOf(v);
   const glassCannon = hasActiveGlassCannon(w, v);
   const hasFragile = v.cargo.some((o) => o.trait === 'fragile') || glassCannon;
   const active = v.cargo.length >= 2 || (v.cargo.length >= 1 && hasFragile);
@@ -173,11 +284,14 @@ function stepLiveStackSway(
     v.sway = 0;
     v.swayVel = 0;
     v.swayWarn = 0;
+    if (feel) feel.swayPeak = 0;
     return;
   }
 
   const limit = hasFragile ? FRAGILE_LIVE_SWAY_CAP : LIVE_SWAY_CAP;
-  const baseGain = v.cargo.length >= 3 ? 0.095 : v.cargo.length === 2 ? 0.07 : 0.055;
+  const rawBaseGain = v.cargo.length >= 3 ? 0.095 : v.cargo.length === 2 ? 0.07 : 0.055;
+  const forkHeightMul = v.fork > 0.35 ? 1 + (v.fork - 0.35) * 0.45 : 1;
+  const baseGain = rawBaseGain * forkHeightMul;
   const weightMul = cargoWeightSwayFactor(v.cargo);
   const absSpeed = Math.abs(v.speedNow);
   const cruiseSpeed = 3.15 * diffSpeed * 1.15;
@@ -200,8 +314,11 @@ function stepLiveStackSway(
   let sway = targetLean + decay * (x0 * cosD + B * sinD);
   let swayVel = decay * ((B * omegaD - alpha * x0) * cosD - (x0 * omegaD + alpha * B) * sinD);
 
+  let toppled = false;
   if (Math.abs(sway) >= limit) {
+    toppled = true;
     const leanSign = Math.sign(sway) || 1;
+    if (feel) feel.swayPeak = 0;
     if (predictOnly) {
       // Client prediction never mutates cargo/orders/incidents; server acks/deltas are authoritative.
       sway = leanSign * limit;
@@ -223,6 +340,26 @@ function stepLiveStackSway(
   v.sway = postActive ? Math.round(sway * 10000) / 10000 : 0;
   v.swayVel = postActive ? Math.round(swayVel * 10000) / 10000 : 0;
   v.swayWarn = postActive ? Math.max(0, Math.min(1, Math.abs(sway) / postLimit)) : 0;
+
+  if (feel) {
+    if (!postActive || toppled) {
+      feel.swayPeak = 0;
+    } else {
+      feel.swayPeak = Math.max(feel.swayPeak, v.swayWarn);
+      if (feel.swayPeak >= 0.78 && v.swayWarn <= 0.25) {
+        feel.swayPeak = 0;
+        if (!predictOnly) {
+          v.battery = Math.min(100, v.battery + 2);
+          emit(
+            w,
+            'stack_save',
+            `${v.driver || v.id} steadied a wobbling load — STACK SAVED! (+2% battery)`,
+            { kind: 'stack_save', vid: v.id, x: v.tile.x, y: v.tile.y },
+          );
+        }
+      }
+    }
+  }
 }
 
 function checkNearMissBoost(w: World, v: Vehicle): void {
@@ -461,14 +598,50 @@ function stepHumanSingle(
   const feel = trialMode ? null : feelStateOf(v);
   if (v.runFinished) {
     v.speedNow = 0;
-    if (feel) feel.slipVel = 0;
+    if (feel) {
+      feel.slipVel = 0;
+      feel.driftCharge = 0;
+      feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
+      feel.hydroplaneUntil = -Infinity;
+      feel.hydroplaneHazardId = null;
+      feel.swayPeak = 0;
+    }
     return;
   }
   if (w.t < v.stunnedUntil) {
     v.speedNow = 0;
-    if (feel) feel.slipVel = 0;
+    if (feel) {
+      feel.slipVel = 0;
+      feel.driftCharge = 0;
+      feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
+      feel.hydroplaneUntil = -Infinity;
+      feel.hydroplaneHazardId = null;
+      feel.swayPeak = 0;
+    }
     return;
   }
+
+  // Check hydroplane completion / clean recovery ("NICE SAVE!").
+  if (feel && Number.isFinite(feel.hydroplaneUntil) && w.t >= feel.hydroplaneUntil) {
+    const cleanSave =
+      (v.palletDrops ?? 0) <= feel.hydroplaneDropsAtStart &&
+      (v.incidents ?? 0) <= feel.hydroplaneIncidentsAtStart;
+    feel.hydroplaneUntil = -Infinity;
+    feel.hydroplaneHazardId = null;
+    if (!predictOnly && cleanSave) {
+      v.battery = Math.min(100, v.battery + 2);
+      emit(
+        w,
+        'hydroplane_save',
+        `${v.driver || v.id} recovered cleanly from a hydroplane — NICE SAVE! (+2% battery)`,
+        { kind: 'hydroplane_save', vid: v.id, x: v.tile.x, y: v.tile.y },
+      );
+    }
+  }
+  const hydroplaning = Boolean(feel && Number.isFinite(feel.hydroplaneUntil) && w.t < feel.hydroplaneUntil);
+
   const hasMoveAngle = typeof inp.moveAngle === 'number' && Number.isFinite(inp.moveAngle);
   if (inp.up || inp.down || inp.left || inp.right || hasMoveAngle) {
     startBlitzClock(w, v);
@@ -479,11 +652,12 @@ function stepHumanSingle(
   const chassis = trialMode ? chassisSpecOf('counterbalance') : chassisSpecOf(v);
   const siteRules = trialMode ? siteRulesOf('den-1') : siteRulesOf(w);
   const isBoosting = Boolean(inp.boost) && v.battery > 0;
+  const drafting = !trialMode && v.speedNow > 0.5 && isDraftingBehindTruck(w, v);
   const slipstreamActive =
-    !trialMode &&
-    v.speedNow > 0.5 &&
-    hasRuleCard(w, v, RULE_CARD_TITLES.slipstream, 'activeOrDone') &&
-    isDraftingBehindTruck(w, v);
+    drafting && hasRuleCard(w, v, RULE_CARD_TITLES.slipstream, 'activeOrDone');
+  const draftSpeedMul = drafting
+    ? SLIPSTREAM_BASE_SPEED_MUL * (slipstreamActive ? SLIPSTREAM_SPEED_MUL : 1)
+    : 1;
   const liftSpeedMul =
     v.liftBoostUntil && w.t < v.liftBoostUntil
       ? 1.2
@@ -497,7 +671,7 @@ function stepHumanSingle(
     mods.speedMul *
     chassis.speedMul *
     siteRules.speedMul *
-    (slipstreamActive ? SLIPSTREAM_SPEED_MUL : 1) *
+    draftSpeedMul *
     diffSpeed *
     (isBoosting ? BOOST_SPEED_MUL * chassis.boostMul : 1) *
     liftSpeedMul *
@@ -514,9 +688,10 @@ function stepHumanSingle(
     diffSpeed *
     liftAccMul *
     heavyAccMul *
-    (slipstreamActive ? SLIPSTREAM_SPEED_MUL : 1);
-  const brakeDecel = (isBoosting ? 14 : 9.5) * diffSpeed * siteRules.brakeDecelMul;
-  const coastRate = 4 * siteRules.coastDragMul;
+    draftSpeedMul;
+  const hydroGripMul = hydroplaning ? 0.55 : 1;
+  const brakeDecel = (isBoosting ? 14 : 9.5) * diffSpeed * siteRules.brakeDecelMul * hydroGripMul;
+  const coastRate = 4 * siteRules.coastDragMul * hydroGripMul;
 
   const prevAngle = v.angle;
   const speedBefore = v.speedNow;
@@ -585,19 +760,26 @@ function stepHumanSingle(
       }
     }
   }
+  // Regenerative braking: hard braking from high speed trickles battery back cleanly.
+  if (!trialMode && !predictOnly && v.braking && speedBefore > 2.2 && !hydroplaning) {
+    v.battery = Math.min(100, v.battery + 0.7 * dt);
+  }
   const yawRate = Math.max(-4.5, Math.min(4.5, wrapAngleRad(v.angle - prevAngle) / dt));
   // Rear-steer lateral slip (tail-swing on hard cornering or drift-braking into corners).
   // Exact exponential integration keeps 60 Hz client prediction and 20 Hz server slices in lockstep.
   if (feel) {
+    const hydroSlipMul = hydroplaning ? 1.45 : 1;
     if (Math.abs(v.speedNow) > 1.8 && Math.abs(yawRate) > 0.5) {
       const slipDrive =
         -Math.sign(yawRate) *
         Math.min(1.6, (Math.abs(v.speedNow) - 1.5) * Math.abs(yawRate) * 0.14) *
         (v.braking ? 1.45 : 1.0) *
-        siteRules.slipMul;
+        siteRules.slipMul *
+        hydroSlipMul;
       feel.slipVel += (slipDrive - feel.slipVel) * (1 - Math.exp(-8 * dt));
     } else {
-      feel.slipVel *= Math.exp(-10 * dt);
+      const decayRate = hydroplaning ? 3.2 : 10;
+      feel.slipVel *= Math.exp(-decayRate * dt);
       if (Math.abs(feel.slipVel) < 0.015) feel.slipVel = 0;
     }
   }
@@ -628,7 +810,14 @@ function stepHumanSingle(
     }
   }
   if (v.speedNow === 0) {
-    if (feel) feel.slipVel = 0;
+    if (feel) {
+      feel.slipVel = 0;
+      feel.driftCharge = Math.max(0, feel.driftCharge - dt * 1.8);
+      if (feel.driftCharge === 0) {
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
+      }
+    }
     if (!trialMode) stepLiveStackSway(w, v, dt, 0, diffSpeed, 0, predictOnly);
     return;
   }
@@ -836,14 +1025,70 @@ function stepHumanSingle(
       }
     }
     if (!slid) {
+      if (hydroplaning && feel) {
+        feel.hydroplaneUntil = -Infinity;
+        feel.hydroplaneHazardId = null;
+        feel.driftCharge = 0;
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
+        feel.swayPeak = 0;
+        if (!predictOnly) {
+          if (atBoostRisk && v.cargo.length > 0) {
+            dropPalletOnCollision(w, v, 'an obstacle');
+          }
+          addPts(v, -5);
+          resetCombo(w, v, 'skid');
+          if (v.isCommanderSquad && v.commanderId) {
+            onCommanderIncident(w, v);
+          }
+          v.stunnedUntil = Math.max(v.stunnedUntil, w.t + 2.0);
+          emit(
+            w,
+            'hazard',
+            `${v.driver || v.id} skidded into an obstacle while hydroplaning (-5 pts).`,
+            { vid: v.id, x: v.tile.x, y: v.tile.y },
+          );
+        }
+        feel.slipVel = 0;
+        v.brakeFrom = null;
+        v.speedNow = 0;
+        return;
+      }
       if (!predictOnly && atBoostRisk) {
         if (v.cargo.length > 0) {
           dropPalletOnCollision(w, v, 'an obstacle');
         }
         v.stunnedUntil = Math.max(v.stunnedUntil, w.t + 2.0);
       }
-      if (feel) feel.slipVel = 0;
+      if (feel) {
+        feel.slipVel = 0;
+        feel.driftCharge = 0;
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
+        feel.swayPeak = 0;
+      }
       v.brakeFrom = null; // stopping against a wall is not a Crazy Stop
+      if (
+        !trialMode &&
+        !atBoostRisk &&
+        feel &&
+        Math.abs(v.speedNow) > 1.35 &&
+        w.t - feel.lastBumpAt >= 0.65
+      ) {
+        const impactSpeed = v.speedNow;
+        v.speedNow = -Math.sign(impactSpeed) * Math.min(0.85, Math.abs(impactSpeed) * 0.26);
+        feel.lastBumpAt = w.t;
+        if (!predictOnly) {
+          const intensity = Math.round(Math.min(1, Math.abs(impactSpeed) / 3.5) * 100) / 100;
+          emit(
+            w,
+            'bump',
+            `${v.driver || v.id} bounced off the rubber bumper.`,
+            { kind: 'bump', vid: v.id, intensity, x: v.tile.x, y: v.tile.y },
+          );
+        }
+        return;
+      }
       v.speedNow = 0;
       return;
     }
@@ -907,10 +1152,42 @@ function stepHumanSingle(
     }
   }
   if (other) {
-    if (!predictOnly && (atBoostRisk || Math.abs(v.speedNow) > COLLISION_SPEED)) {
+    if (feel && hydroplaning) {
+      feel.hydroplaneUntil = -Infinity;
+      feel.hydroplaneHazardId = null;
+    }
+    const isCrash = atBoostRisk || Math.abs(v.speedNow) > COLLISION_SPEED;
+    if (!predictOnly && isCrash) {
       incident(w, v, other, ftx, fty, atBoostRisk);
     }
-    if (feel) feel.slipVel = 0;
+    if (feel) {
+      feel.slipVel = 0;
+      feel.driftCharge = 0;
+      feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
+      feel.swayPeak = 0;
+    }
+    if (
+      !isCrash &&
+      !trialMode &&
+      feel &&
+      Math.abs(v.speedNow) > 0.35 &&
+      w.t - feel.lastBumpAt >= 0.65
+    ) {
+      const impactSpeed = v.speedNow;
+      v.speedNow = -impactSpeed * 0.2;
+      feel.lastBumpAt = w.t;
+      if (!predictOnly) {
+        const intensity = Math.round(Math.min(1, Math.abs(impactSpeed) / 3.5) * 100) / 100;
+        emit(
+          w,
+          'bump',
+          `${v.driver || v.id} bumped bumpers with ${other.id}.`,
+          { kind: 'bump', vid: v.id, otherId: other.id, intensity, x: v.tile.x, y: v.tile.y },
+        );
+      }
+      return;
+    }
     v.speedNow = 0;
     return;
   }
@@ -930,6 +1207,87 @@ function stepHumanSingle(
     if (!occ.has(`${fx},${fy}`)) occ.set(`${fx},${fy}`, v);
   }
   if (!trialMode) {
+    // Mirror spill hydroplane impulse on client prediction so client/server grip stays aligned
+    // over the 1.2-min slippery window without mutating skids or emitting server events.
+    if (predictOnly && feel && !hydroplaning && s > 1.2 && w.spills.length > 0) {
+      const spillHere = w.spills.find(
+        (h) => h.x === ntx && h.y === nty && h.until > w.t,
+      );
+      if (
+        spillHere &&
+        !v.hzSeen.has(spillHere.id) &&
+        !feel.predictedHydroplaneIds.has(spillHere.id)
+      ) {
+        triggerHydroplane(w, v, spillHere, true);
+      }
+    }
+
+    // Corner-Exit Drift Surge ("Apex Kick"): requires a genuine sustained turn (>= 45°),
+    // clean straight exit (never snap counter-steer chains), and respects a 2.8s cooldown.
+    if (feel) {
+      const scraping = scrapeJolt !== 0 || Boolean(v.liftScrapeUntil && w.t < v.liftScrapeUntil);
+      const onCooldown = w.t < feel.driftCooldownUntil;
+      if (hydroplaning || scraping || onCooldown) {
+        feel.driftCharge = 0;
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
+      } else {
+        const straightening = Math.abs(yawRate) < 0.65;
+        const snappedOpposite =
+          feel.driftSign !== 0 && Math.abs(yawRate) >= 0.65 && Math.sign(yawRate) === -feel.driftSign;
+        if (snappedOpposite) {
+          // Slalom direction-flip clears accumulated drift and prevents immediate reverse-chain charging.
+          feel.driftCharge = 0;
+          feel.driftSign = 0;
+          feel.driftAccumYaw = 0;
+          feel.driftCooldownUntil = Math.max(feel.driftCooldownUntil, w.t + 0.6);
+        } else if (
+          feel.driftCharge >= DRIFT_BOOST_MIN_CHARGE &&
+          feel.driftAccumYaw >= DRIFT_BOOST_MIN_YAW_RAD &&
+          feel.driftSign !== 0 &&
+          straightening &&
+          s > 1.0
+        ) {
+          const charge = Math.min(1, feel.driftCharge);
+          feel.driftCharge = 0;
+          feel.driftSign = 0;
+          feel.driftAccumYaw = 0;
+          feel.driftCooldownUntil = Math.round((w.t + DRIFT_BOOST_COOLDOWN_MIN) * 100) / 100;
+          if (!predictOnly) {
+            const surgeDur = 0.35 + 0.2 * charge;
+            v.liftBoostUntil = Math.max(
+              v.liftBoostUntil ?? 0,
+              Math.round((w.t + surgeDur) * 100) / 100,
+            );
+            emit(
+              w,
+              'drift_boost',
+              `${v.driver || v.id} nailed an Apex Kick! (corner-exit torque surge)`,
+              {
+                kind: 'drift_boost',
+                vid: v.id,
+                charge: Math.round(charge * 1000) / 1000,
+                x: v.tile.x,
+                y: v.tile.y,
+              },
+            );
+          }
+        } else if (s > 1.8 && Math.abs(feel.slipVel) > 0.35 && Math.abs(yawRate) >= 0.7) {
+          const chassisDriftMul =
+            chassis.id === 'reach' ? 1.15 : chassis.id === 'speedster' ? 1.1 : 1.0;
+          const turnSign = Math.sign(yawRate);
+          feel.driftSign = turnSign;
+          feel.driftCharge = Math.min(1, feel.driftCharge + (dt / 0.75) * chassisDriftMul);
+          feel.driftAccumYaw += Math.abs(yawRate) * dt;
+        } else {
+          feel.driftCharge = Math.max(0, feel.driftCharge - dt * 1.4);
+          if (feel.driftCharge === 0) {
+            feel.driftSign = 0;
+            feel.driftAccumYaw = 0;
+          }
+        }
+      }
+    }
     if (!predictOnly) checkNearMissBoost(w, v);
     stepLiveStackSway(w, v, dt, yawRate, diffSpeed, scrapeJolt, predictOnly);
   }

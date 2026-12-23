@@ -15,13 +15,19 @@ import { forkHeightM, rackHeightM, TILE_M } from '../src/render/liftGeometry.js'
 import { CAB_FOV, cabEye, cabYaw, REST_PITCH } from '../src/fpv/cabMath.js';
 import {
   CameraMorph,
+  ChaseCameraRig,
+  computeIsoLookAhead,
   computeIsoShadowWindow,
   easeInOutCubic,
+  evalCameraPairMorph,
+  evalChasePose,
   evalMorphCamera,
   ISO_3D_PX_PER_M,
   ISO_ELEVATION_RAD,
+  ISO_LOOK_AHEAD_MAX_TILES,
   ISO_MORPH_FOV_DEG,
   isoCameraYaw,
+  MAX_CHASE_BANK_RAD,
   MORPH_DURATION_MS,
   projectWorld3D,
   SHADOW_MAX_HALF_M,
@@ -489,5 +495,107 @@ describe('isoCameraMath: computeIsoShadowWindow', () => {
     const texel = (wPos.halfM * 2) / shadowMapSize;
     expect(wPos.targetX).toBeCloseTo(Math.round((mapW * TILE_M) / texel) * texel, 9);
     expect(wPos.targetZ).toBeCloseTo(Math.round((mapH * TILE_M) / texel) * texel, 9);
+  });
+});
+
+describe('isoCameraMath: Pack B Chase camera banking and Iso velocity look-ahead', () => {
+  it('ChaseCameraRig banks smoothly during fast turns (bounded by MAX_CHASE_BANK_RAD), damps back when straight, and zeroes under reducedMotion', () => {
+    const rig = new ChaseCameraRig();
+    const p0 = rig.step({ x: 10, y: 10, a: 0 }, 16, { speed: 4, reducedMotion: false });
+    expect(p0.roll).toBe(0);
+
+    // Turning right (+a) at speed produces smooth non-zero horizon bank bounded within MAX_CHASE_BANK_RAD.
+    let heading = 0;
+    let rightBank = 0;
+    for (let i = 1; i <= 15; i++) {
+      heading += 0.045;
+      const pose = rig.step({ x: 10 + i * 0.08, y: 10 + i * 0.02, a: heading }, 16, {
+        speed: 4.2,
+        reducedMotion: false,
+      });
+      rightBank = pose.roll ?? 0;
+      expect(Math.abs(rightBank)).toBeLessThanOrEqual(MAX_CHASE_BANK_RAD + 1e-9);
+    }
+    expect(Math.abs(rightBank)).toBeGreaterThan(0.012);
+
+    // Straightening out damps bank cleanly back to 0.
+    let settled = rightBank;
+    for (let i = 0; i < 80; i++) {
+      const pose = rig.step({ x: 12 + i * 0.05, y: 10.3, a: heading }, 16, {
+        speed: 4.2,
+        reducedMotion: false,
+      });
+      settled = pose.roll ?? 0;
+    }
+    expect(Math.abs(settled)).toBeLessThan(0.002);
+
+    // Turning left (-a) banks with the opposite sign.
+    let leftBank = 0;
+    for (let i = 1; i <= 15; i++) {
+      heading -= 0.045;
+      const pose = rig.step({ x: 16 + i * 0.08, y: 10.3, a: heading }, 16, {
+        speed: 4.2,
+        reducedMotion: false,
+      });
+      leftBank = pose.roll ?? 0;
+    }
+    expect(Math.sign(leftBank)).toBe(-Math.sign(rightBank));
+    expect(Math.abs(leftBank)).toBeGreaterThan(0.012);
+
+    // Stationary turning (speed = 0) produces no bank.
+    const idleRig = new ChaseCameraRig();
+    idleRig.step({ x: 5, y: 5, a: 0 }, 16, { speed: 0, reducedMotion: false });
+    const idleTurn = idleRig.step({ x: 5, y: 5, a: 0.3 }, 16, { speed: 0, reducedMotion: false });
+    expect(idleTurn.roll).toBe(0);
+
+    // reducedMotion keeps roll strictly 0 even mid-turn at high speed.
+    const rmPose = rig.step({ x: 17.5, y: 10.3, a: heading - 0.1 }, 16, {
+      speed: 5.5,
+      reducedMotion: true,
+    });
+    expect(rmPose.roll).toBe(0);
+  });
+
+  it('evalCameraPairMorph smoothly blends chase roll toward zero when morphing to iso or cab', () => {
+    const out = new THREE.PerspectiveCamera();
+    const veh = { x: 15, y: 10, a: 0 };
+    const isoCam: Camera = { x: 640, y: 380, zoom: 1.1, rot: 0 };
+    const chasePose = evalChasePose(veh, { roll: 0.032 });
+    const cabPose: CabEyePose = { ...cabEye(veh), pitch: REST_PITCH, roll: 0 };
+
+    evalCameraPairMorph(out, 'chase', 'iso', 0, { isoCam, chasePose, cabPose }, 1280, 720);
+    expect(out.rotation.z).toBeCloseTo(0.032, 6);
+
+    evalCameraPairMorph(out, 'chase', 'iso', 0.5, { isoCam, chasePose, cabPose }, 1280, 720);
+    expect(out.rotation.z).toBeCloseTo(0.016, 6);
+
+    evalCameraPairMorph(out, 'chase', 'iso', 1, { isoCam, chasePose, cabPose }, 1280, 720);
+    expect(out.rotation.z).toBe(0);
+  });
+
+  it('computeIsoLookAhead returns forward offset up to ~1.25 tiles while boosting and 0 when slow/stopped or reducedMotion', () => {
+    // Stopped & slow crawl -> strictly {0, 0}
+    expect(computeIsoLookAhead({ a: 0 }, 0, 0, false)).toEqual({ dx: 0, dy: 0 });
+    expect(computeIsoLookAhead({ a: 0.8 }, 0.25, 1, false)).toEqual({ dx: 0, dy: 0 });
+
+    // Moderate cruise along +X
+    const cruise = computeIsoLookAhead({ a: 0 }, 2.8, 0, false);
+    expect(cruise.dx).toBeGreaterThan(0.2);
+    expect(cruise.dx).toBeLessThan(0.8);
+    expect(Math.abs(cruise.dy)).toBeLessThan(1e-9);
+
+    // High-speed boost along +X reaches ~1.25 tiles and never exceeds ISO_LOOK_AHEAD_MAX_TILES
+    const boost = computeIsoLookAhead({ a: 0 }, 6.0, 1, false);
+    expect(boost.dx).toBeCloseTo(ISO_LOOK_AHEAD_MAX_TILES, 6);
+    expect(boost.dx).toBeGreaterThan(cruise.dx);
+    expect(Math.abs(boost.dy)).toBeLessThan(1e-9);
+
+    // Aligns with arbitrary heading (e.g. +Y at a = π/2)
+    const south = computeIsoLookAhead({ a: Math.PI / 2 }, 5.5, 1, false);
+    expect(Math.abs(south.dx)).toBeLessThan(1e-6);
+    expect(south.dy).toBeCloseTo(ISO_LOOK_AHEAD_MAX_TILES, 4);
+
+    // reducedMotion returns strictly {0, 0}
+    expect(computeIsoLookAhead({ a: 0.5 }, 6.0, 1, true)).toEqual({ dx: 0, dy: 0 });
   });
 });

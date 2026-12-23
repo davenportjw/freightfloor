@@ -77,6 +77,11 @@ export type CueKind =
   | 'pick'
   | 'drop'
   | 'near_miss_boost'
+  | 'drift_boost'
+  | 'hydroplane'
+  | 'hydroplane_save'
+  | 'stack_save'
+  | 'bump'
   | 'scrape'
   | 'crisis_start'
   | 'crisis_end'
@@ -562,6 +567,127 @@ export function eventCue(ev: SimEvent | RackLiftGrade, myVid: string | null): Sy
           gain: 0.11,
         },
       };
+
+    case 'drift_boost': {
+      const charge =
+        typeof ev.charge === 'number' && Number.isFinite(ev.charge) ? clamp(ev.charge, 0.45, 1) : 0.75;
+      const pitchBoost = 1 + (charge - 0.45) * 0.22;
+      return {
+        kind: 'drift_boost',
+        tones: [
+          {
+            delaySec: 0,
+            durationSec: 0.13,
+            freqHz: Math.round(330 * pitchBoost),
+            endFreqHz: Math.round(660 * pitchBoost),
+            wave: 'sawtooth',
+            gain: 0.13,
+            attackSec: 0.005,
+            filterHz: 2400,
+          },
+          {
+            delaySec: 0.04,
+            durationSec: 0.18,
+            freqHz: Math.round(587.33 * pitchBoost),
+            endFreqHz: Math.round(880 * pitchBoost),
+            wave: 'triangle',
+            gain: 0.19,
+            attackSec: 0.005,
+            filterHz: 3200,
+          },
+          {
+            delaySec: 0.09,
+            durationSec: 0.24,
+            freqHz: Math.round(1174.66 * pitchBoost),
+            wave: 'sine',
+            gain: 0.18,
+            attackSec: 0.005,
+          },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.16,
+          filterHz: 2100,
+          filterType: 'bandpass',
+          q: 1.8,
+          gain: 0.12,
+        },
+      };
+    }
+
+    case 'hydroplane':
+      return {
+        kind: 'hydroplane',
+        tones: [
+          { delaySec: 0, durationSec: 0.24, freqHz: 360, endFreqHz: 155, wave: 'triangle', gain: 0.14, attackSec: 0.006, filterHz: 1100 },
+          { delaySec: 0.03, durationSec: 0.22, freqHz: 510, endFreqHz: 240, wave: 'sine', gain: 0.1, attackSec: 0.008 },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.28,
+          filterHz: 2600,
+          filterType: 'bandpass',
+          q: 1.4,
+          gain: 0.18,
+        },
+      };
+
+    case 'hydroplane_save':
+      return {
+        kind: 'hydroplane_save',
+        tones: [
+          { delaySec: 0, durationSec: 0.12, freqHz: 523.25, wave: 'triangle', gain: 0.16, attackSec: 0.005, filterHz: 2800 },
+          { delaySec: 0.055, durationSec: 0.14, freqHz: 659.25, wave: 'triangle', gain: 0.18, attackSec: 0.005, filterHz: 3000 },
+          { delaySec: 0.11, durationSec: 0.24, freqHz: 1046.5, wave: 'sine', gain: 0.21, attackSec: 0.005 },
+        ],
+      };
+
+    case 'stack_save':
+      return {
+        kind: 'stack_save',
+        tones: [
+          { delaySec: 0, durationSec: 0.11, freqHz: 587.33, wave: 'triangle', gain: 0.17, attackSec: 0.005, filterHz: 2600 },
+          { delaySec: 0.06, durationSec: 0.2, freqHz: 880.0, wave: 'sine', gain: 0.2, attackSec: 0.005 },
+          { delaySec: 0.06, durationSec: 0.16, freqHz: 1318.51, wave: 'sine', gain: 0.09, attackSec: 0.005 },
+        ],
+      };
+
+    case 'bump': {
+      const intensity =
+        typeof ev.intensity === 'number' && Number.isFinite(ev.intensity) ? clamp(ev.intensity, 0.25, 1) : 0.6;
+      return {
+        kind: 'bump',
+        tones: [
+          {
+            delaySec: 0,
+            durationSec: 0.11,
+            freqHz: 145,
+            endFreqHz: 62,
+            wave: 'triangle',
+            gain: Math.round(0.22 * intensity * 1000) / 1000,
+            attackSec: 0.003,
+            filterHz: 420,
+          },
+          {
+            delaySec: 0.025,
+            durationSec: 0.08,
+            freqHz: 112,
+            endFreqHz: 168,
+            wave: 'sine',
+            gain: Math.round(0.11 * intensity * 1000) / 1000,
+            attackSec: 0.004,
+          },
+        ],
+        noise: {
+          delaySec: 0,
+          durationSec: 0.06,
+          filterHz: 520,
+          filterType: 'lowpass',
+          q: 0.9,
+          gain: Math.round(0.12 * intensity * 1000) / 1000,
+        },
+      };
+    }
 
     case 'scrape':
       return {
