@@ -40,6 +40,9 @@ import { modelOf } from '../render/vehicles.js';
 
 export const SKID_Y_M = 0.008;
 export const PERSISTENT_SKID_Y_M = SKID_Y_M - 0.002;
+export const WET_TRAIL_Y_M = 0.0095;
+export const MAX_WET_TIRE_TRAILS = 180;
+export const WET_TRAIL_EVAP_MS = 7500;
 export const HEADLIGHT_Y_M = 0.015;
 export const BEACON_GLOW_Y_M = 0.016;
 export const DRIFT_ARC_Y_M = 0.017;
@@ -155,8 +158,8 @@ function shortestAngleDelta(from: number, to: number): number {
   return d;
 }
 
-/** Patch a `MeshBasicMaterial` to read per-instance float `instanceAlpha`. */
-function patchInstanceAlphaMaterial(mat: THREE.MeshBasicMaterial, cacheKey: string): void {
+/** Patch a `THREE.Material` to read per-instance float `instanceAlpha`. */
+function patchInstanceAlphaMaterial(mat: THREE.Material, cacheKey: string): void {
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
@@ -1970,15 +1973,219 @@ export function emitSiteAmbientParticles(
 }
 
 /**
+ * GPU-instanced glossy wet-tire sheen tracks (`WetTireTrailBatch3D`):
+ * Tracks per-vehicle tire wetness when rolling over a spill hazard and stamps paired left/right
+ * low-roughness wet specular floor tracks that smoothly evaporate over ~7.5 s.
+ */
+interface WetTrailEntry {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  ageMs: number;
+  lifeMs: number;
+  baseAlpha: number;
+  hex: string;
+}
+
+export class WetTireTrailBatch3D {
+  readonly mesh: THREE.InstancedMesh;
+  readonly material: THREE.MeshStandardMaterial;
+
+  private readonly geo: THREE.BufferGeometry;
+  private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private readonly cap: number;
+  private readonly entries: WetTrailEntry[] = [];
+  private readonly wetness = new Map<string, number>();
+  private readonly lastPos = new Map<string, { x: number; y: number }>();
+
+  private readonly m = new THREE.Matrix4();
+  private readonly q = new THREE.Quaternion();
+  private readonly p = new THREE.Vector3();
+  private readonly s = new THREE.Vector3();
+  private readonly up = new THREE.Vector3(0, 1, 0);
+  private readonly c = new THREE.Color();
+
+  constructor(parent: THREE.Object3D, cap = MAX_WET_TIRE_TRAILS) {
+    this.cap = Math.max(2, cap);
+    this.geo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.alphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.alphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.geo.setAttribute('instanceAlpha', this.alphaAttr);
+
+    this.material = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.08,
+      metalness: 0.22,
+      envMapIntensity: 1.75,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+    patchInstanceAlphaMaterial(this.material, 'ff-fx-wet-trail-std');
+
+    this.mesh = new THREE.InstancedMesh(this.geo, this.material, this.cap);
+    this.mesh.name = 'wet-tire-trails';
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 1;
+    this.mesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+    parent.add(this.mesh);
+  }
+
+  activeCount(): number {
+    return this.entries.length;
+  }
+
+  update(
+    vehicles: readonly Vehicle[],
+    poses: ReadonlyMap<string, Pose>,
+    hazards: ReadonlyArray<{ x: number; y: number }> | undefined,
+    siteId: string | undefined,
+    dtMs: number,
+    reducedMotion: boolean,
+  ): void {
+    if (reducedMotion) {
+      this.clear();
+      return;
+    }
+    const stepMs = Math.max(0, Math.min(200, Number.isFinite(dtMs) ? dtMs : 16.67));
+
+    // Age and evaporate existing wet tracks.
+    let write = 0;
+    for (let i = 0; i < this.entries.length; i++) {
+      const e = this.entries[i]!;
+      e.ageMs += stepMs;
+      if (e.ageMs < e.lifeMs) this.entries[write++] = e;
+    }
+    this.entries.length = write;
+
+    const baseSite = getCanonicalBaseSiteId(getSiteTheme(siteId ?? 'den-1').id);
+    const sheenHex =
+      baseSite === 'phx-3'
+        ? '#0e7490'
+        : baseSite === 'slc-2'
+          ? '#115e59'
+          : baseSite === 'abq-4'
+            ? '#7c2d12'
+            : '#334155';
+
+    // Soak tires on puddle contact and emit glossy left/right track pairs while drying out.
+    for (let i = 0; i < vehicles.length; i++) {
+      const v = vehicles[i]!;
+      const pose = poses.get(v.id);
+      if (!pose) continue;
+
+      let wet = this.wetness.get(v.id) ?? 0;
+      if (hazards && hazards.length > 0) {
+        for (let h = 0; h < hazards.length; h++) {
+          const hz = hazards[h]!;
+          const dx = pose.x - (hz.x + 0.5);
+          const dy = pose.y - (hz.y + 0.5);
+          if (dx * dx + dy * dy < 0.72) {
+            wet = 1;
+            break;
+          }
+        }
+      }
+
+      const prev = this.lastPos.get(v.id);
+      if (prev) {
+        const dist = Math.hypot(pose.x - prev.x, pose.y - prev.y);
+        if (wet > 0.06 && dist >= 0.14 && dist <= 2.2) {
+          const rx = -Math.sin(pose.a) * 0.21;
+          const ry = Math.cos(pose.a) * 0.21;
+          const alpha = 0.12 + wet * 0.32;
+          for (const side of [-1, 1]) {
+            if (this.entries.length >= this.cap) this.entries.shift();
+            this.entries.push({
+              x0: prev.x + rx * side,
+              y0: prev.y + ry * side,
+              x1: pose.x + rx * side,
+              y1: pose.y + ry * side,
+              ageMs: 0,
+              lifeMs: WET_TRAIL_EVAP_MS,
+              baseAlpha: alpha,
+              hex: sheenHex,
+            });
+          }
+          wet = Math.max(0, wet - dist * 0.11);
+          this.lastPos.set(v.id, { x: pose.x, y: pose.y });
+        } else if (dist >= 0.14) {
+          this.lastPos.set(v.id, { x: pose.x, y: pose.y });
+        }
+      } else {
+        this.lastPos.set(v.id, { x: pose.x, y: pose.y });
+      }
+
+      wet = Math.max(0, wet - (stepMs / 1000) * 0.04);
+      if (wet > 0.01) this.wetness.set(v.id, wet);
+      else this.wetness.delete(v.id);
+    }
+
+    // Upload active wet trail segments.
+    const count = Math.min(this.cap, this.entries.length);
+    for (let i = 0; i < count; i++) {
+      const e = this.entries[i]!;
+      const life = 1 - e.ageMs / Math.max(1, e.lifeMs);
+      const alpha = clamp01(e.baseAlpha * life * life);
+      const dx = (e.x1 - e.x0) * TILE_M;
+      const dz = (e.y1 - e.y0) * TILE_M;
+      const len = Math.max(0.08, Math.hypot(dx, dz));
+      const ang = Math.atan2(dz, dx);
+      this.p.set(((e.x0 + e.x1) * 0.5) * TILE_M, WET_TRAIL_Y_M, ((e.y0 + e.y1) * 0.5) * TILE_M);
+      this.q.setFromAxisAngle(this.up, objectYaw(ang));
+      this.s.set(len + 0.06, 1, 0.11 * TILE_M);
+      this.m.compose(this.p, this.q, this.s);
+      this.mesh.setMatrixAt(i, this.m);
+      const [r, g, b] = parseColor(e.hex);
+      this.mesh.setColorAt(i, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+      this.alphaAttr.setX(i, alpha);
+    }
+
+    this.mesh.count = count;
+    this.mesh.visible = count > 0;
+    if (count > 0) {
+      this.mesh.instanceMatrix.needsUpdate = true;
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+      this.alphaAttr.needsUpdate = true;
+    }
+  }
+
+  clear(): void {
+    this.entries.length = 0;
+    this.wetness.clear();
+    this.lastPos.clear();
+    this.mesh.count = 0;
+    this.mesh.visible = false;
+  }
+
+  dispose(): void {
+    this.clear();
+    this.mesh.parent?.remove(this.mesh);
+    this.geo.dispose();
+    this.material.dispose();
+    this.mesh.dispose();
+  }
+}
+
+/**
  * Unified GPU-instanced 3D effects layer combining particles, transient & persistent shift tyre
- * skids, floor headlight beams, rotating amber beacon / charger floor glow halos, drift slip-arcs
- * & boost velocity ribbons, pooled 3D rack-illuminating spotlights, and dynamic bounce point lights.
+ * skids, glossy evaporating wet-tire trails, floor headlight beams, rotating amber beacon /
+ * charger floor glow halos, drift slip-arcs & boost velocity ribbons, pooled 3D rack-illuminating
+ * spotlights, and dynamic bounce point lights.
  */
 export class Fx3DLayer {
   readonly group = new THREE.Group();
   readonly particles: ParticleBatch3D;
   readonly skids: SkidDecalBatch3D;
   readonly persistentSkids: PersistentSkidBatch3D;
+  readonly wetTrails: WetTireTrailBatch3D;
   readonly headlights: HeadlightBatch3D;
   readonly beacons: BeaconGlowBatch3D;
   readonly driftBoost: DriftBoostFx3D;
@@ -1990,6 +2197,7 @@ export class Fx3DLayer {
     this.particles = new ParticleBatch3D(this.group, MAX_PARTICLES);
     this.skids = new SkidDecalBatch3D(this.group, MAX_SKIDS);
     this.persistentSkids = new PersistentSkidBatch3D(this.group, MAX_SHIFT_WEAR);
+    this.wetTrails = new WetTireTrailBatch3D(this.group, MAX_WET_TIRE_TRAILS);
     this.headlights = new HeadlightBatch3D(this.group, 128);
     this.beacons = new BeaconGlowBatch3D(this.group, 256);
     this.driftBoost = new DriftBoostFx3D(this.group, 64, 128);
@@ -1998,9 +2206,10 @@ export class Fx3DLayer {
     scene?.add(this.group);
   }
 
-  /** Clear persistent shift rubber-wear accumulation (e.g. on map/site rebuild). */
+  /** Clear persistent shift rubber-wear & wet-trail accumulation (e.g. on map/site rebuild). */
   clearShiftWear(): void {
     this.persistentSkids.clearShiftWear();
+    this.wetTrails.clear();
   }
 
   /** Mark procedural canvas textures dirty after a WebGL context restore. */
@@ -2032,11 +2241,20 @@ export class Fx3DLayer {
       this.particles.clear();
       this.skids.clear();
       this.persistentSkids.clearShiftWear();
+      this.wetTrails.clear();
       this.driftBoost.clear();
     } else {
       this.particles.update(particles, opts?.camera);
       this.skids.update(skids);
       this.persistentSkids.update(skids);
+      this.wetTrails.update(
+        vehicles,
+        poses,
+        opts?.world?.hazards ?? opts?.world?.spills,
+        opts?.siteId,
+        dtMs,
+        false,
+      );
       this.driftBoost.update(vehicles, poses, dtMs, false, { world: opts?.world, worldT });
     }
 
@@ -2143,6 +2361,7 @@ export class Fx3DLayer {
     this.particles.dispose();
     this.skids.dispose();
     this.persistentSkids.dispose();
+    this.wetTrails.dispose();
     this.headlights.dispose();
     this.beacons.dispose();
     this.driftBoost.dispose();

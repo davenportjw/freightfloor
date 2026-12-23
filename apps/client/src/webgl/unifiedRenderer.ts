@@ -148,8 +148,11 @@ import {
   type CameraMorphMode,
 } from './isoCameraMath.js';
 import { MaterialSuite } from './materials.js';
+import { ExteriorYard3D } from './exteriorYard.js';
+import { InteriorOfficeLayer3D } from './interiorOffice.js';
+import { patchFloorWithPlanarReflection, PlanarReflectionPass } from './planarReflections.js';
 import { PostFxPipeline } from './postfx.js';
-import { PuddleBatch3D } from './puddleShader.js';
+import { PuddleBatch3D, type PuddleWakeSource } from './puddleShader.js';
 
 export type ViewMode = 'iso' | 'chase' | 'cab';
 
@@ -765,10 +768,14 @@ export class UnifiedWebGLRenderer {
   private readonly hemi: THREE.HemisphereLight;
   private readonly sun: THREE.DirectionalLight;
   private readonly backdrop: CabBackdrop;
+  private readonly exteriorYard: ExteriorYard3D;
+  private readonly interiorOffices: InteriorOfficeLayer3D;
+  private readonly planarReflections: PlanarReflectionPass;
   private readonly sunbeams: SunbeamLayer3D;
   private readonly stripCurtains: StripCurtainLayer3D;
   private readonly fx3d: Fx3DLayer;
   private readonly crisisBayPts: Array<{ x: number; y: number; kind?: string }> = [];
+  private readonly wakeSources: PuddleWakeSource[] = [];
   private readonly cabFog: THREE.Fog;
   private readonly bgColor = new THREE.Color(0xcbd5e1);
 
@@ -992,11 +999,15 @@ export class UnifiedWebGLRenderer {
     this.shadows.mesh.userData.noAo = true;
     this.rings = new FlatBatch(this.scene, new THREE.RingGeometry(0.82, 1, 40), 0.9);
     this.rings.mesh.userData.noAo = true;
+    this.planarReflections = new PlanarReflectionPass(1280, 720, 1);
     this.puddles = new PuddleBatch3D(this.scene, 64);
     this.puddles.mesh.userData.noAo = true;
+    this.puddles.bindPlanarReflection(this.planarReflections.uniforms);
 
     this.backdrop = new CabBackdrop(this.scene);
     this.backdrop.setVisible(this.viewMode === 'cab' || this.viewMode === 'chase');
+    this.exteriorYard = new ExteriorYard3D(this.scene);
+    this.interiorOffices = new InteriorOfficeLayer3D(this.scene);
     this.sunbeams = new SunbeamLayer3D(this.scene);
     this.sunbeams.group.userData.noAo = true;
     this.stripCurtains = new StripCurtainLayer3D(this.scene);
@@ -1004,13 +1015,13 @@ export class UnifiedWebGLRenderer {
     this.fx3d = new Fx3DLayer(this.scene);
     this.fx3d.group.userData.noAo = true;
 
-    // Surrounding yard plane & Cab-mode guidance/lift primitives.
+    // Surrounding far horizon plane beneath the textured exterior asphalt apron.
     this.ground = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
       new THREE.MeshBasicMaterial({ color: 0xcbd5e1 }),
     );
     this.ground.rotation.x = -Math.PI / 2;
-    this.ground.position.y = -0.02;
+    this.ground.position.y = -0.06;
     this.scene.add(this.ground);
 
     const beamMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.22, depthWrite: false });
@@ -1223,6 +1234,7 @@ export class UnifiedWebGLRenderer {
     this.perspCam.aspect = w / h;
     this.perspCam.updateProjectionMatrix();
     this.postfx.resize(w, h, glDpr);
+    this.planarReflections.resize(w, h, glDpr);
   }
 
   destroy(): void {
@@ -1242,7 +1254,10 @@ export class UnifiedWebGLRenderer {
     this.shadows.dispose();
     this.rings.dispose();
     this.puddles.dispose();
+    this.planarReflections.dispose();
     this.backdrop.dispose();
+    this.exteriorYard.dispose();
+    this.interiorOffices.dispose();
     this.sunbeams.dispose();
     this.stripCurtains.dispose();
     this.fx3d.dispose();
@@ -1305,10 +1320,12 @@ export class UnifiedWebGLRenderer {
     this.shadersWarmed = false;
     this.lastShadowHalfM = -1;
     this.shadows.refreshTexture();
+    this.exteriorYard.refreshTextures();
     this.fx3d.refreshTextures();
     this.sunbeams.refreshTexture();
     this.stripCurtains.refreshTexture();
     this.gl.shadowMap.needsUpdate = true;
+    this.planarReflections.rebuild();
     this.postfx.rebuild(this.scene, this.activeCamera);
     this.resize();
   }
@@ -1554,14 +1571,25 @@ export class UnifiedWebGLRenderer {
       this.scene.environment = this.envMap;
     }
     this.ground.scale.set(map.w * TILE_M * 8, map.h * TILE_M * 8, 1);
-    this.ground.position.set((map.w * TILE_M) / 2, -0.02, (map.h * TILE_M) / 2);
+    this.ground.position.set((map.w * TILE_M) / 2, -0.06, (map.h * TILE_M) / 2);
 
     const rec = this.rec;
     rec.clear();
     rec.alphaMul = 1;
     rec.material = 'satin';
     for (const r of map.racks) drawRack(rec.asPainter(), r, world.siteId);
-    for (const st of map.structs) drawStruct(rec.asPainter(), st);
+    for (const st of map.structs) {
+      if (st.type === 'office' || st.type === 'break') {
+        // Emit architectural structural shell + roof slab; `InteriorOfficeLayer3D` renders the
+        // glazed interior-mapping parallax curtain walls + rooftop HVAC & skylight assemblies.
+        const isOffice = st.type === 'office';
+        const h = isOffice ? 46 : 34;
+        rec.aaBox(st.x, st.y, st.w, st.h, 0, h, isOffice ? '#CBD5E1' : '#D3E6CC');
+        rec.aaBox(st.x + 0.1, st.y + 0.1, st.w - 0.2, st.h - 0.2, h, 2.5, isOffice ? '#94A3B8' : '#86B39A');
+      } else {
+        drawStruct(rec.asPainter(), st);
+      }
+    }
     rec.material = 'metal';
     for (const c of map.conveyors) {
       rec.aaBox(c.x + 0.1, c.y, 0.8, 1, 0, 7, vis.conveyorBed);
@@ -1609,6 +1637,7 @@ export class UnifiedWebGLRenderer {
       this.floorRoughTex,
       this.floorBumpTex,
     );
+    patchFloorWithPlanarReflection(this.floorMat, this.planarReflections.uniforms);
     this.floor = new THREE.Mesh(
       new THREE.PlaneGeometry(map.w * TILE_M, map.h * TILE_M),
       this.floorMat,
@@ -1618,6 +1647,8 @@ export class UnifiedWebGLRenderer {
     this.floor.receiveShadow = true;
     this.scene.add(this.floor);
 
+    this.exteriorYard.rebuild(map, world.siteId);
+    this.interiorOffices.rebuild(map.structs);
     this.sunbeams.rebuild(map, world.siteId);
     this.stripCurtains.rebuild(map, world.siteId);
     this.fx3d.clearShiftWear();
@@ -1908,6 +1939,40 @@ export class UnifiedWebGLRenderer {
         },
       );
 
+      // Half-res exact y = 0 planar wet-floor reflection pass (renders forklifts, racks, offices & lamps
+      // into uPlanarTex sampled by floorMat & PuddleBatch3D; cleanly skipped under reducedMotion/no-postFx).
+      const enablePlanar =
+        frame.visualSettings.postFx !== false &&
+        frame.visualSettings.visualFx &&
+        !reducedMotion;
+      const siteReflectBase =
+        world.siteId?.startsWith('phx')
+          ? 0.36
+          : world.siteId?.startsWith('slc')
+            ? 0.28
+            : 0.24;
+      const floorReflStrength = siteReflectBase + effNight * 0.14;
+      this.planarReflections.render(
+        this.gl,
+        this.scene,
+        this.activeCamera,
+        [
+          this.floor,
+          this.ground,
+          this.exteriorYard.apronMesh,
+          this.shadows.mesh,
+          this.rings.mesh,
+          this.puddles.mesh,
+          this.fx3d.skids.mesh,
+          this.fx3d.persistentSkids.mesh,
+          this.fx3d.wetTrails.mesh,
+          this.fx3d.headlights.mesh,
+          this.fx3d.beacons.mesh,
+        ],
+        enablePlanar,
+        floorReflStrength,
+      );
+
       // Main 3D render pass (AgX tone mapping + half-res GTAO, selective bloom & regional filmic grade).
       this.gl.setViewport(0, 0, this.VW, this.VH);
       this.gl.setScissorTest(false);
@@ -2124,6 +2189,8 @@ export class UnifiedWebGLRenderer {
     if (showBackdrop) {
       this.backdrop.update(map, siteId, lighting);
     }
+    this.exteriorYard.update(this.cam.rot ?? 0, activeMode === 'iso', lighting, effNight);
+    this.interiorOffices.update(lighting, effNight);
 
     // Keep Fog permanently attached to prevent shader recompilation on mode switches;
     // push near/far far past the ortho frustum in Iso so Iso stays 100% crisp.
@@ -2580,13 +2647,21 @@ export class UnifiedWebGLRenderer {
       this.rings.add(s.ax + 0.5, s.ay + 0.5, 0.36 + (claimer ? 0 : 0.06 * p), col);
     }
 
-    // GPU-instanced reflective animated spill puddles (replaces flat yellow discs).
+    // GPU-instanced reflective animated spill puddles with interactive forklift wakes.
+    this.wakeSources.length = 0;
+    for (let i = 0; i < world.vehicles.length; i++) {
+      const v = world.vehicles[i]!;
+      const p = frame.poses.get(v.id);
+      if (!p) continue;
+      this.wakeSources.push({ x: p.x, y: p.y, speed: v.speedNow ?? 0 });
+    }
     this.puddles.update(
       world.hazards ?? world.spills ?? [],
       world.t,
       world.siteId,
       nowMs,
       frame.reducedMotion,
+      this.wakeSources,
     );
 
     const mp = frame.reducedMotion ? 0.5 : (Math.sin(nowMs / 150) + 1) / 2;

@@ -1,10 +1,12 @@
 /**
- * GPU-instanced reflective, animated spill puddles (`PuddleBatch3D`) for unified Iso + Cab WebGL:
+ * GPU-instanced reflective, animated spill puddles (`PuddleBatch3D`) for unified Iso + Chase + Cab:
  * - Floats cleanly at `y = 0.011 m` with `polygonOffset` so puddles never z-fight the floor mesh.
  * - Low PBR roughness (`0.07`) + subtle metalness & high PMREM `envMapIntensity` catches overhead
  *   skylight strip reflections.
- * - Concentric animated UV ripple normal & specular perturbation driven by `uTime` uniform;
- *   completely frozen when `reducedMotion === true`.
+ * - Real-time **`y = 0` planar reflection sampling** distorted by concentric UV ripple normals and
+ *   weighted by Schlick Fresnel so puddles genuinely reflect forklifts, racks, and glowing beacons.
+ * - **Interactive vehicle puddle wakes (`uWakePos[8]`)**: nearby moving forklifts trigger expanding
+ *   concentric splash rings across the puddle surface (frozen when `reducedMotion === true`).
  * - Site-themed fluid palettes (`puddleTintForSite`): DEN-1 oil/amber sheen, SLC-2 greenhouse
  *   water/nutrient teal, PHX-3 cyan cryo-coolant, ABQ-4 terracotta glaze.
  */
@@ -13,9 +15,11 @@ import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
 import { getSiteTheme } from '@warehouse/sim';
 import { parseColor } from '../fpv/boxSink.js';
 import { TILE_M } from '../render/liftGeometry.js';
+import type { PlanarReflectionUniforms } from './planarReflections.js';
 
 export const PUDDLE_Y_M = 0.011;
 export const PUDDLE_ROUGHNESS = 0.07;
+export const MAX_PUDDLE_WAKES = 8;
 
 export interface PuddleSiteTint {
   /** Base fluid CSS hex colour (`#rrggbb`). */
@@ -33,6 +37,15 @@ export interface PuddleHazardLike {
   x: number;
   y: number;
   until?: number;
+}
+
+export interface PuddleWakeSource {
+  /** Vehicle grid X coordinate (tiles). */
+  x: number;
+  /** Vehicle grid Y coordinate (tiles). */
+  y: number;
+  /** Signed or unsigned speed (tiles/game-min). */
+  speed: number;
 }
 
 const SITE_PUDDLE_TINTS: Readonly<Record<BaseSiteId, PuddleSiteTint>> = {
@@ -83,11 +96,16 @@ export function puddleTintForSite(siteId?: string): PuddleSiteTint {
 export interface PuddleUniforms {
   uTime: { value: number };
   uSheenColor: { value: THREE.Color };
+  uWakePos: { value: THREE.Vector4[] };
+  uPlanarTex: { value: THREE.Texture | null };
+  uPlanarEnabled: { value: number };
+  uPlanarViewport: { value: THREE.Vector2 };
 }
 
 /**
  * Instanced reflective spill puddle renderer with animated concentric UV ripple normal/specular
- * perturbation and site-themed fluid tints. Zero external assets and zero per-frame allocations.
+ * perturbation, interactive forklift wake rings, real-time `y = 0` planar reflections, and
+ * site-themed fluid tints. Zero external assets and zero per-frame allocations.
  */
 export class PuddleBatch3D {
   readonly mesh: THREE.InstancedMesh;
@@ -107,6 +125,7 @@ export class PuddleBatch3D {
 
   private currentTint: PuddleSiteTint;
   private lastSiteKey = '';
+  private activeWakeCount = 0;
   private n = 0;
 
   constructor(parent: THREE.Object3D, cap = 64) {
@@ -122,9 +141,16 @@ export class PuddleBatch3D {
     this.seedAttr.setUsage(THREE.DynamicDrawUsage);
     this.geo.setAttribute('instanceSeed', this.seedAttr);
 
+    const wakeArr: THREE.Vector4[] = [];
+    for (let i = 0; i < MAX_PUDDLE_WAKES; i++) wakeArr.push(new THREE.Vector4(0, 0, 0, 0));
+
     this.uniforms = {
       uTime: { value: 0 },
       uSheenColor: { value: new THREE.Color(this.currentTint.sheenHex) },
+      uWakePos: { value: wakeArr },
+      uPlanarTex: { value: null },
+      uPlanarEnabled: { value: 0 },
+      uPlanarViewport: { value: new THREE.Vector2(1280, 720) },
     };
 
     this.material = new THREE.MeshStandardMaterial({
@@ -141,10 +167,14 @@ export class PuddleBatch3D {
       side: THREE.DoubleSide,
     });
 
-    this.material.customProgramCacheKey = () => 'ff-puddle-ripple-std-v1';
+    this.material.customProgramCacheKey = () => 'ff-puddle-ripple-std-v2';
     this.material.onBeforeCompile = (shader) => {
       shader.uniforms['uTime'] = this.uniforms.uTime;
       shader.uniforms['uSheenColor'] = this.uniforms.uSheenColor;
+      shader.uniforms['uWakePos'] = this.uniforms.uWakePos;
+      shader.uniforms['uPlanarTex'] = this.uniforms.uPlanarTex;
+      shader.uniforms['uPlanarEnabled'] = this.uniforms.uPlanarEnabled;
+      shader.uniforms['uPlanarViewport'] = this.uniforms.uPlanarViewport;
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -156,6 +186,7 @@ export class PuddleBatch3D {
             'varying vec2 vPuddleUv;',
             'varying float vPuddleAlpha;',
             'varying float vPuddleSeed;',
+            'varying vec3 vPuddleWorldPos;',
           ].join('\n'),
         )
         .replace(
@@ -165,6 +196,11 @@ export class PuddleBatch3D {
             'vPuddleUv = uv;',
             'vPuddleAlpha = instanceAlpha;',
             'vPuddleSeed = instanceSeed;',
+            '#ifdef USE_INSTANCING',
+            'vPuddleWorldPos = (modelMatrix * instanceMatrix * vec4(position, 1.0)).xyz;',
+            '#else',
+            'vPuddleWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;',
+            '#endif',
           ].join('\n'),
         );
 
@@ -175,9 +211,14 @@ export class PuddleBatch3D {
             '#include <common>',
             'uniform float uTime;',
             'uniform vec3 uSheenColor;',
+            `uniform vec4 uWakePos[${MAX_PUDDLE_WAKES}];`,
+            'uniform sampler2D uPlanarTex;',
+            'uniform float uPlanarEnabled;',
+            'uniform vec2 uPlanarViewport;',
             'varying vec2 vPuddleUv;',
             'varying float vPuddleAlpha;',
             'varying float vPuddleSeed;',
+            'varying vec3 vPuddleWorldPos;',
           ].join('\n'),
         )
         .replace(
@@ -193,8 +234,26 @@ export class PuddleBatch3D {
             'float ripplePhase = puddleDist * 20.0 - uTime * 3.2 + vPuddleSeed * 6.2831;',
             'float rippleFalloff = exp(-puddleDist * 1.45);',
             'float rippleWave = sin(ripplePhase) * rippleFalloff;',
+            // Interactive vehicle wake shockwave rings driven by nearby moving forklifts.
+            'float wakeWave = 0.0;',
+            'vec2 wakeGrad = vec2(0.0);',
+            `for (int wi = 0; wi < ${MAX_PUDDLE_WAKES}; wi++) {`,
+            '  vec4 wk = uWakePos[wi];',
+            '  if (wk.w > 0.01) {',
+            '    vec2 dW = vPuddleWorldPos.xz - wk.xy;',
+            '    float distW = length(dW);',
+            '    if (distW < 2.6) {',
+            '      float wEnv = exp(-distW * 1.4) * wk.z;',
+            '      float wPhase = distW * 15.0 - uTime * 8.5;',
+            '      wakeWave += sin(wPhase) * wEnv;',
+            '      vec2 wDir = distW > 0.001 ? dW / distW : vec2(0.0);',
+            '      wakeGrad += wDir * (cos(wPhase) * wEnv * 0.34);',
+            '    }',
+            '  }',
+            '}',
+            'float totalWave = rippleWave + wakeWave * 0.85;',
             'float puddleRim = smoothstep(puddleEdge - 0.28, puddleEdge - 0.04, puddleDist);',
-            'diffuseColor.rgb = mix(diffuseColor.rgb, uSheenColor, clamp(puddleRim * 0.42 + max(0.0, rippleWave) * 0.26, 0.0, 0.65));',
+            'diffuseColor.rgb = mix(diffuseColor.rgb, uSheenColor, clamp(puddleRim * 0.42 + max(0.0, totalWave) * 0.30, 0.0, 0.72));',
             'diffuseColor.a *= puddleMask * vPuddleAlpha;',
           ].join('\n'),
         )
@@ -202,7 +261,7 @@ export class PuddleBatch3D {
           '#include <roughnessmap_fragment>',
           [
             '#include <roughnessmap_fragment>',
-            'roughnessFactor = clamp(roughnessFactor - abs(rippleWave) * 0.025, 0.03, 0.18);',
+            'roughnessFactor = clamp(roughnessFactor - abs(totalWave) * 0.028, 0.025, 0.18);',
           ].join('\n'),
         )
         .replace(
@@ -211,8 +270,22 @@ export class PuddleBatch3D {
             '#include <normal_fragment_maps>',
             'vec2 puddleRadDir = puddleDist > 0.001 ? puddleP / puddleDist : vec2(0.0);',
             'float rippleSlope = cos(ripplePhase) * rippleFalloff * 0.22;',
-            'vec3 rippleGradW = vec3(puddleRadDir.x * rippleSlope, 0.0, puddleRadDir.y * rippleSlope);',
+            'vec3 rippleGradW = vec3(puddleRadDir.x * rippleSlope + wakeGrad.x, 0.0, puddleRadDir.y * rippleSlope + wakeGrad.y);',
             'normal = normalize(normal + mat3(viewMatrix) * rippleGradW);',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          [
+            'if (uPlanarEnabled > 0.5) {',
+            '  vec2 pScreenUv = gl_FragCoord.xy / max(uPlanarViewport, vec2(1.0));',
+            '  vec2 pReflUv = vec2(pScreenUv.x, 1.0 - pScreenUv.y) + rippleGradW.xz * 0.028;',
+            '  vec3 pRefl = texture2D(uPlanarTex, clamp(pReflUv, 0.002, 0.998)).rgb;',
+            '  vec3 pViewV = normalize(cameraPosition - vPuddleWorldPos);',
+            '  float pFresnel = 0.28 + 0.65 * pow(1.0 - clamp(abs(pViewV.y), 0.0, 1.0), 3.0);',
+            '  gl_FragColor.rgb = mix(gl_FragColor.rgb, pRefl * mix(vec3(1.0), uSheenColor, 0.18), clamp(pFresnel * 0.72, 0.18, 0.78));',
+            '}',
+            '#include <dithering_fragment>',
           ].join('\n'),
         );
     };
@@ -225,6 +298,56 @@ export class PuddleBatch3D {
     this.mesh.count = 0;
     this.mesh.visible = false;
     parent.add(this.mesh);
+  }
+
+  /** Bind shared `PlanarReflectionPass` uniforms so puddles sample live `y = 0` mirror reflections. */
+  bindPlanarReflection(planar: PlanarReflectionUniforms): void {
+    this.uniforms.uPlanarTex = planar.uPlanarTex;
+    this.uniforms.uPlanarEnabled = planar.uPlanarEnabled;
+    this.uniforms.uPlanarViewport = planar.uPlanarViewport;
+  }
+
+  /** Number of active forklift wake sources uploaded on the last `setWakeSources` call. */
+  getActiveWakeCount(): number {
+    return this.activeWakeCount;
+  }
+
+  /** Upload up to `MAX_PUDDLE_WAKES` active vehicles driving near puddles for interactive splash wakes. */
+  setWakeSources(
+    hazards: readonly PuddleHazardLike[],
+    vehicles: readonly PuddleWakeSource[] | undefined,
+    reducedMotion: boolean,
+  ): number {
+    const arr = this.uniforms.uWakePos.value;
+    for (let i = 0; i < MAX_PUDDLE_WAKES; i++) arr[i]!.set(0, 0, 0, 0);
+    if (reducedMotion || !vehicles || vehicles.length === 0 || hazards.length === 0) {
+      this.activeWakeCount = 0;
+      return 0;
+    }
+
+    let count = 0;
+    for (let i = 0; i < vehicles.length && count < MAX_PUDDLE_WAKES; i++) {
+      const v = vehicles[i]!;
+      const spd = Math.abs(v.speed);
+      if (spd < 0.25) continue;
+      // Only spend a wake slot when the vehicle is close enough to disturb at least one spill.
+      let near = false;
+      for (let h = 0; h < hazards.length; h++) {
+        const hz = hazards[h]!;
+        const dx = v.x - (hz.x + 0.5);
+        const dy = v.y - (hz.y + 0.5);
+        if (dx * dx + dy * dy <= 4.0) {
+          near = true;
+          break;
+        }
+      }
+      if (!near) continue;
+      const strength = clamp01(spd / 3.8);
+      arr[count]!.set(v.x * TILE_M, v.y * TILE_M, 0.35 + strength * 0.65, 1);
+      count++;
+    }
+    this.activeWakeCount = count;
+    return count;
   }
 
   /** Apply regional fluid sheen and metalness for `siteId`. */
@@ -248,8 +371,8 @@ export class PuddleBatch3D {
 
   /** Scale puddle PMREM reflection intensity from `ShiftLightingState.envIntensity`. */
   setEnvIntensity(baseEnvIntensity: number): void {
-    const v = Number.isFinite(baseEnvIntensity) ? Math.max(0, baseEnvIntensity) : 0.52;
-    this.material.envMapIntensity = Math.max(0.65, v * 2.4);
+    const v = Number.isFinite(baseEnvIntensity) ? Math.max(0, baseEnvIntensity) : 0.64;
+    this.material.envMapIntensity = Math.max(0.75, v * 2.5);
   }
 
   begin(): void {
@@ -295,7 +418,7 @@ export class PuddleBatch3D {
 
   /**
    * Convenience per-frame sync directly from `world.hazards ?? world.spills`.
-   * Applies site palette, updates `uTime` (frozen under `reducedMotion`), and populates instances.
+   * Applies site palette, updates `uTime` & optional vehicle wakes, and populates instances.
    */
   update(
     hazards: readonly PuddleHazardLike[],
@@ -303,9 +426,11 @@ export class PuddleBatch3D {
     siteId: string | undefined,
     nowMs: number,
     reducedMotion: boolean,
+    wakeSources?: readonly PuddleWakeSource[],
   ): void {
     const tint = this.setSite(siteId);
     this.setTime(nowMs, reducedMotion);
+    this.setWakeSources(hazards, wakeSources, reducedMotion);
 
     this.begin();
     for (let i = 0; i < hazards.length; i++) {
@@ -324,6 +449,7 @@ export class PuddleBatch3D {
 
   clear(): void {
     this.n = 0;
+    this.activeWakeCount = 0;
     this.mesh.count = 0;
     this.mesh.visible = false;
   }
