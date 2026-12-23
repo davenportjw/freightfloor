@@ -124,6 +124,7 @@ import {
 } from '../fpv/cabMath.js';
 import { resolveLiftTarget, type LiftTarget } from '../fpv/liftTarget.js';
 import { createBeveledBoxGeometry } from './bevelGeo.js';
+import { StripCurtainLayer3D, SunbeamLayer3D } from './atmosphere.js';
 import {
   CabBackdrop,
   computeShiftLighting,
@@ -138,6 +139,7 @@ import {
   ChaseCameraRig,
   computeBoostFov,
   computeBoostIsoZoom,
+  computeIsoLookAhead,
   computeIsoShadowWindow,
   evalCameraPairMorph,
   projectWorld3D,
@@ -494,6 +496,7 @@ class Batch {
   private readonly c = new THREE.Color();
   private readonly up = new THREE.Vector3(0, 1, 0);
   private readonly side = new THREE.Vector3(0, 0, 1);
+  private readonly fwd = new THREE.Vector3(1, 0, 0);
   private readonly qp = new THREE.Quaternion();
   shadows = false;
 
@@ -548,6 +551,7 @@ class Batch {
       this.p.set(pr.cx * TILE_M, pr.z0 * M_PER_PX + hM / 2, pr.cy * TILE_M);
       this.q.setFromAxisAngle(this.up, objectYaw(pr.a));
       if (pr.pitch) this.q.multiply(this.qp.setFromAxisAngle(this.side, -pr.pitch));
+      if (pr.roll) this.q.multiply(this.qp.setFromAxisAngle(this.fwd, pr.roll));
       this.s.set(pr.sx * TILE_M, hM, pr.sz * TILE_M);
       this.m.compose(this.p, this.q, this.s);
       this.mesh.setMatrixAt(i, this.m);
@@ -710,7 +714,7 @@ function recordPart(rec: PrimRecorder, q: Part, a: number): void {
   const ya = a + (q.yaw ?? 0);
   if (q.shape === 'wheel' && q.axleM !== undefined) rec.axleWheel(q.cx, q.cy, q.len, q.wid, ya, q.axleM, q.hex);
   else if (q.shape === 'cyl') rec.cyl(q.cx, q.cy, q.len / 2, q.z0, q.h, q.hex);
-  else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0);
+  else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0, (q as Part & { roll?: number }).roll ?? 0);
   rec.alphaMul = prevAlpha;
   rec.material = prevMat;
 }
@@ -760,7 +764,10 @@ export class UnifiedWebGLRenderer {
   private readonly hemi: THREE.HemisphereLight;
   private readonly sun: THREE.DirectionalLight;
   private readonly backdrop: CabBackdrop;
+  private readonly sunbeams: SunbeamLayer3D;
+  private readonly stripCurtains: StripCurtainLayer3D;
   private readonly fx3d: Fx3DLayer;
+  private readonly crisisBayPts: Array<{ x: number; y: number; kind?: string }> = [];
   private readonly cabFog: THREE.Fog;
   private readonly bgColor = new THREE.Color(0xcbd5e1);
 
@@ -819,6 +826,8 @@ export class UnifiedWebGLRenderer {
   private followGlideUntil = 0;
   private followZoomTarget: number | null = null;
   private followAnchorY = 0.5;
+  private isoLookAheadX = 0;
+  private isoLookAheadY = 0;
   private manualFollow: string | null = null;
   private driving = false;
   private coneMode = false;
@@ -983,6 +992,8 @@ export class UnifiedWebGLRenderer {
 
     this.backdrop = new CabBackdrop(this.scene);
     this.backdrop.setVisible(this.viewMode === 'cab' || this.viewMode === 'chase');
+    this.sunbeams = new SunbeamLayer3D(this.scene);
+    this.stripCurtains = new StripCurtainLayer3D(this.scene);
     this.fx3d = new Fx3DLayer(this.scene);
 
     // Surrounding yard plane & Cab-mode guidance/lift primitives.
@@ -1149,8 +1160,11 @@ export class UnifiedWebGLRenderer {
     this.followId = null;
     this.followZoomTarget = null;
     this.followGlideUntil = 0;
+    this.isoLookAheadX = 0;
+    this.isoLookAheadY = 0;
     this.chaseRig?.reset();
     this.dockDoorOpenness?.clear();
+    this.fx3d?.clearShiftWear();
   }
 
   pushCallout(c: Callout, nowMs: number): void {
@@ -1219,6 +1233,8 @@ export class UnifiedWebGLRenderer {
     this.rings.dispose();
     this.puddles.dispose();
     this.backdrop.dispose();
+    this.sunbeams.dispose();
+    this.stripCurtains.dispose();
     this.fx3d.dispose();
     this.postfx.dispose();
 
@@ -1278,10 +1294,9 @@ export class UnifiedWebGLRenderer {
     this.shadersWarmed = false;
     this.lastShadowHalfM = -1;
     this.shadows.refreshTexture();
-    const hlMat = this.fx3d.headlights.mesh.material as THREE.MeshBasicMaterial;
-    if (hlMat.map) hlMat.map.needsUpdate = true;
-    const bcMat = this.fx3d.beacons.mesh.material as THREE.MeshBasicMaterial;
-    if (bcMat.map) bcMat.map.needsUpdate = true;
+    this.fx3d.refreshTextures();
+    this.sunbeams.refreshTexture();
+    this.stripCurtains.refreshTexture();
     this.gl.shadowMap.needsUpdate = true;
     this.postfx.rebuild(this.scene, this.activeCamera);
     this.resize();
@@ -1585,6 +1600,10 @@ export class UnifiedWebGLRenderer {
     this.floor.receiveShadow = true;
     this.scene.add(this.floor);
 
+    this.sunbeams.rebuild(map, world.siteId);
+    this.stripCurtains.rebuild(map, world.siteId);
+    this.fx3d.clearShiftWear();
+
     // Pre-warm all Iso + Cab + backdrop shader programs once per GL context so the first
     // Iso <-> Cab toggle never stalls on shader compilation.
     if (!this.shadersWarmed) {
@@ -1680,6 +1699,7 @@ export class UnifiedWebGLRenderer {
       world.coopWave?.active && world.coopWave.activeMutators.includes('blackout_2x'),
     );
     const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind, coopBlackout);
+    const isBrownout = crisisKind === 'brownout' || coopBlackout;
     this.applyLighting(
       map,
       world.siteId,
@@ -1687,7 +1707,29 @@ export class UnifiedWebGLRenderer {
       effNight,
       activeMode,
       morphT,
-      crisisKind === 'brownout' || coopBlackout,
+      isBrownout,
+    );
+
+    const showSunbeams =
+      shiftEnabled &&
+      frame.visualSettings.visualFx &&
+      (activeMode === 'cab' ||
+        activeMode === 'chase' ||
+        (activeMode === 'morph' && morphT > 0.25));
+    const sunbeamFade =
+      activeMode === 'morph' ? Math.max(0, Math.min(1, (morphT - 0.25) / 0.25)) : 1;
+    this.sunbeams.update(lighting, effNight, {
+      visible: showSunbeams,
+      isBrownout,
+      fadeMul: sunbeamFade,
+    });
+    this.stripCurtains.update(
+      world.vehicles,
+      poses,
+      dtMs,
+      nowMs,
+      reducedMotion,
+      frame.visualSettings.visualFx,
     );
 
     // Velocity-linked boost intensity (0..1) driving PostFx radial speed-vignette & FOV/zoom kick.
@@ -1755,7 +1797,7 @@ export class UnifiedWebGLRenderer {
         this.perspCam.near = 0.1;
         this.perspCam.far = 160;
         this.perspCam.position.set(chasePose.x, chasePose.y, chasePose.z);
-        this.perspCam.rotation.set(chasePose.pitch, chasePose.yaw, 0);
+        this.perspCam.rotation.set(chasePose.pitch, chasePose.yaw, chasePose.roll ?? 0);
         this.perspCam.updateProjectionMatrix();
         this.perspCam.updateMatrixWorld();
         this.activeCamera = this.perspCam;
@@ -1766,7 +1808,7 @@ export class UnifiedWebGLRenderer {
         this.perspCam.near = 0.05;
         this.perspCam.far = 140;
         this.perspCam.position.set(cabPose.x, cabPose.y, cabPose.z);
-        this.perspCam.rotation.set(cabPose.pitch, cabPose.yaw, 0);
+        this.perspCam.rotation.set(cabPose.pitch, cabPose.yaw, cabPose.roll ?? 0);
         this.perspCam.updateProjectionMatrix();
         this.perspCam.updateMatrixWorld();
         this.activeCamera = this.perspCam;
@@ -1812,7 +1854,17 @@ export class UnifiedWebGLRenderer {
         this.slabPerfect.visible = false;
       }
 
-      // GPU-instanced 3D effects (particles, skids, headlight wedges, rotating beacons, pooled SpotLights).
+      // GPU-instanced 3D effects (particles, skids, persistent wear, drift/boost FX, headlights, beacons, pooled lights).
+      this.crisisBayPts.length = 0;
+      if (world.activeCrisis && world.activeCrisis.targetBays.length > 0) {
+        for (let i = 0; i < world.activeCrisis.targetBays.length; i++) {
+          const bayId = world.activeCrisis.targetBays[i]!;
+          const bay = map.bays.find((b) => b.id === bayId);
+          if (bay) {
+            this.crisisBayPts.push({ x: bay.dropX, y: bay.y, kind: world.activeCrisis.kind });
+          }
+        }
+      }
       const headlightOpacityOverride =
         opts.darkVisibility && opts.darkVisibility > 0 ? computeHeadlightOpacity(1.0) : undefined;
       this.fx3d.update(
@@ -1824,7 +1876,11 @@ export class UnifiedWebGLRenderer {
         reducedMotion || !frame.visualSettings.visualFx,
         {
           chargers: map.chargers,
+          crisisBays: this.crisisBayPts,
           nowMs,
+          dtMs,
+          siteId: world.siteId,
+          isBrownout,
           worldT: world.t,
           myVid: opts.myVid ?? null,
           spotLightsEnabled: frame.visualSettings.visualFx,
@@ -1888,6 +1944,8 @@ export class UnifiedWebGLRenderer {
       this.followId = null;
       this.followZoomTarget = null;
       this.followAnchorY = 0.5;
+      this.isoLookAheadX = 0;
+      this.isoLookAheadY = 0;
       if (this.cam.rot) {
         const curCenter = unproject(this.cam, this.VW / 2, this.VH / 2);
         const rotDiff = wrapAngle(0 - this.cam.rot);
@@ -1912,6 +1970,8 @@ export class UnifiedWebGLRenderer {
         if (this.cam.zoom < 0.9) this.cam.zoom = 1;
         this.cam.rot = targetRot;
         this.followAnchorY = targetAnchorY;
+        this.isoLookAheadX = 0;
+        this.isoLookAheadY = 0;
         const t = anchorOn(this.cam, p.x, p.y, this.VW / 2, this.VH * targetAnchorY);
         this.cam.x = t.x;
         this.cam.y = t.y;
@@ -1944,8 +2004,22 @@ export class UnifiedWebGLRenderer {
         this.cam.zoom = Math.abs(zDiff) < 1e-3 ? this.followZoomTarget : this.cam.zoom + zDiff * alpha;
         if (this.cam.zoom === this.followZoomTarget) this.followZoomTarget = null;
       }
-      const fx = curCenter.x + (p.x - curCenter.x) * alpha;
-      const fy = curCenter.y + (p.y - curCenter.y) * alpha;
+      const isDrivenPlayer = Boolean(opts.myVid && target.id === opts.myVid);
+      const desiredLook = isDrivenPlayer
+        ? computeIsoLookAhead(p, target.speedNow ?? 0, this.boostVisual ?? 0, reducedMotion)
+        : { dx: 0, dy: 0 };
+      const lookAlpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / 160);
+      const curLaX = this.isoLookAheadX ?? 0;
+      const curLaY = this.isoLookAheadY ?? 0;
+      this.isoLookAheadX = curLaX + (desiredLook.dx - curLaX) * lookAlpha;
+      this.isoLookAheadY = curLaY + (desiredLook.dy - curLaY) * lookAlpha;
+      if (Math.abs(this.isoLookAheadX) < 1e-4 && desiredLook.dx === 0) this.isoLookAheadX = 0;
+      if (Math.abs(this.isoLookAheadY) < 1e-4 && desiredLook.dy === 0) this.isoLookAheadY = 0;
+
+      const aimX = p.x + this.isoLookAheadX;
+      const aimY = p.y + this.isoLookAheadY;
+      const fx = curCenter.x + (aimX - curCenter.x) * alpha;
+      const fy = curCenter.y + (aimY - curCenter.y) * alpha;
       const anchorAlpha = reducedMotion ? 1 : 1 - Math.exp(-dtMs / 180);
       this.followAnchorY += (targetAnchorY - this.followAnchorY) * anchorAlpha;
       if (Math.abs(targetAnchorY - this.followAnchorY) < 1e-4) this.followAnchorY = targetAnchorY;
