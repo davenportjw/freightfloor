@@ -90,6 +90,7 @@ import {
   dockParts,
   dockTruckFrame,
   evalDockDoorState,
+  rigLivery,
   rigParts,
   TRAILER_LEN,
   TRAILER_TOP,
@@ -149,6 +150,12 @@ import {
 } from './isoCameraMath.js';
 import { MaterialSuite } from './materials.js';
 import { ExteriorYard3D } from './exteriorYard.js';
+import {
+  createTreadedWheelGeometry,
+  HeroRigDetails3D,
+  HeroVehicleDetails3D,
+  type HeroRigInput,
+} from './heroMeshes.js';
 import { InteriorOfficeLayer3D } from './interiorOffice.js';
 import { patchFloorWithPlanarReflection, PlanarReflectionPass } from './planarReflections.js';
 import { PostFxPipeline } from './postfx.js';
@@ -190,8 +197,8 @@ export interface UnifiedWebGLRendererInit {
 
 const M_PER_PX = 1 / ISO_PX_PER_M;
 const SHADOW_MAP_SIZE = 2048;
-const CAB_SHADOW_HALF_M = 14;
-const CHASE_SHADOW_HALF_M = 17;
+const CAB_SHADOW_HALF_M = 11.5;
+const CHASE_SHADOW_HALF_M = 13.5;
 const FOLLOW_GLIDE_MS = 700;
 const FOLLOW_GLIDE_TAU_MS = 200;
 const DRAG_THRESHOLD = 4;
@@ -770,18 +777,21 @@ export class UnifiedWebGLRenderer {
   private readonly backdrop: CabBackdrop;
   private readonly exteriorYard: ExteriorYard3D;
   private readonly interiorOffices: InteriorOfficeLayer3D;
+  private readonly heroVehicles: HeroVehicleDetails3D;
+  private readonly heroRigs: HeroRigDetails3D;
   private readonly planarReflections: PlanarReflectionPass;
   private readonly sunbeams: SunbeamLayer3D;
   private readonly stripCurtains: StripCurtainLayer3D;
   private readonly fx3d: Fx3DLayer;
   private readonly crisisBayPts: Array<{ x: number; y: number; kind?: string }> = [];
   private readonly wakeSources: PuddleWakeSource[] = [];
+  private readonly heroRigInputs: HeroRigInput[] = [];
   private readonly cabFog: THREE.Fog;
   private readonly bgColor = new THREE.Color(0xcbd5e1);
 
   private readonly boxGeo = createBeveledBoxGeometry();
   private readonly cylGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 14);
-  private readonly wheelGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 22).rotateX(Math.PI / 2);
+  private readonly wheelGeo = createTreadedWheelGeometry(24);
 
   private readonly staticBatches: FinishBatchGroup;
   private readonly dynBatches: FinishBatchGroup;
@@ -961,6 +971,7 @@ export class UnifiedWebGLRenderer {
     this.sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
     this.sun.shadow.bias = -0.00035;
     this.sun.shadow.normalBias = 0.02;
+    this.sun.shadow.radius = 2.4;
     this.scene.add(this.sun);
     this.scene.add(this.sun.target);
 
@@ -1008,6 +1019,8 @@ export class UnifiedWebGLRenderer {
     this.backdrop.setVisible(this.viewMode === 'cab' || this.viewMode === 'chase');
     this.exteriorYard = new ExteriorYard3D(this.scene);
     this.interiorOffices = new InteriorOfficeLayer3D(this.scene);
+    this.heroVehicles = new HeroVehicleDetails3D(this.scene, 96);
+    this.heroRigs = new HeroRigDetails3D(this.scene, 32);
     this.sunbeams = new SunbeamLayer3D(this.scene);
     this.sunbeams.group.userData.noAo = true;
     this.stripCurtains = new StripCurtainLayer3D(this.scene);
@@ -1258,6 +1271,8 @@ export class UnifiedWebGLRenderer {
     this.backdrop.dispose();
     this.exteriorYard.dispose();
     this.interiorOffices.dispose();
+    this.heroVehicles.dispose();
+    this.heroRigs.dispose();
     this.sunbeams.dispose();
     this.stripCurtains.dispose();
     this.fx3d.dispose();
@@ -1320,6 +1335,7 @@ export class UnifiedWebGLRenderer {
     this.shadersWarmed = false;
     this.lastShadowHalfM = -1;
     this.shadows.refreshTexture();
+    this.materials.refreshTextures();
     this.exteriorYard.refreshTextures();
     this.fx3d.refreshTextures();
     this.sunbeams.refreshTexture();
@@ -2199,6 +2215,8 @@ export class UnifiedWebGLRenderer {
     }
     this.exteriorYard.update(this.cam.rot ?? 0, activeMode === 'iso', lighting, effNight);
     this.interiorOffices.update(lighting, effNight);
+    this.heroVehicles.setLighting(lighting.envIntensity, effNight);
+    this.heroRigs.setLighting(lighting.envIntensity, effNight);
 
     // Keep Fog permanently attached to prevent shader recompilation on mode switches;
     // push near/far far past the ortho frustum in Iso so Iso stays 100% crisp.
@@ -2423,9 +2441,19 @@ export class UnifiedWebGLRenderer {
         doorPallets: null,
       });
     }
+    this.heroRigInputs.length = 0;
     for (const r of rigs) {
       const rigFrame = r.dir < 0 ? dockTruckFrame(0, 0) : dockTruckFrame(dockT, r.departUntil);
       if (!rigFrame.visible || rigFrame.alpha <= 0.01) continue;
+      this.heroRigInputs.push({
+        dockX: r.dockX,
+        cy: r.cy,
+        dx: rigFrame.dx,
+        dir: r.dir,
+        cabHex: rigLivery(r.kind).cab,
+        alpha: rigFrame.alpha,
+        headlightsOn: rigFrame.gear !== 0,
+      });
       rec.alphaMul = rigFrame.alpha;
       for (const b of rigParts({
         dockX: r.dockX,
@@ -2440,10 +2468,14 @@ export class UnifiedWebGLRenderer {
         chocked: rigFrame.phase === 'docked',
         doorPallets: rigFrame.phase === 'docked' ? r.doorPallets : null,
       })) {
+        // Skip boxy stacks & square roof fairing replaced by sculpted `HeroRigDetails3D` chrome
+        // curved-tip stacks, curved aero fairing, and reflective clearcoat glass windshield.
+        if ((b.h === 31 && b.w === 0.08) || (b.z0 === 27 && b.h === 3)) continue;
         recordRigBox(rec, b);
       }
       rec.alphaMul = 1;
     }
+    this.heroRigs.update(this.heroRigInputs);
 
     // Chargers.
     rec.material = 'satin';
@@ -2492,10 +2524,26 @@ export class UnifiedWebGLRenderer {
         lean,
         cargoPop,
       })) {
+        // Replace blocky operator, square ROPS cage, and boxy beacon with sculpted `HeroVehicleDetails3D`.
+        if (
+          q.role === 'operator' ||
+          q.role === 'guardPost' ||
+          q.role === 'guardRoof' ||
+          q.role === 'beacon'
+        ) {
+          continue;
+        }
         recordPart(rec, q, p.a);
       }
       rec.alphaMul = 1;
     }
+    this.heroVehicles.update(
+      world.vehicles,
+      frame.poses,
+      frame.wheelMotion,
+      cabSelfVehicle?.id ?? null,
+      nowMs,
+    );
 
     // Active 160 ms drop-slide pallet tweens (brief eased glide forward on delivery / stow).
     if (palletTweens && palletTweens.size > 0) {
