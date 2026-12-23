@@ -593,6 +593,10 @@ export interface BaySignageSpec {
   rotY: number;
 }
 
+/** Interior Chase/Cab enclosure wall setbacks from the playable floor slab (m). */
+export const CAB_BACKDROP_PAD_X_M = 16;
+export const CAB_BACKDROP_PAD_Z_M = 5.5;
+
 const SIGN_PLAQUE_Y_M = 4.45;
 const SIGN_PLAQUE_W_M = 2.15;
 const SIGN_PLAQUE_H_M = 0.92;
@@ -1075,8 +1079,8 @@ export class CabBackdrop {
   }
 
   private layoutTrussesAndLuminaires(wM: number, hM: number): void {
-    const padX = 16;
-    const padZ = 5.5;
+    const padX = CAB_BACKDROP_PAD_X_M;
+    const padZ = CAB_BACKDROP_PAD_Z_M;
     const minX = -padX;
     const maxX = wM + padX;
     const spanX = maxX - minX;
@@ -1202,8 +1206,8 @@ export class CabBackdrop {
 
   private layoutGeometry(wM: number, hM: number): void {
     // Keep west/east walls past parked & departing semi-rig clearance (~10.5 tiles = 16 m).
-    const padX = 16;
-    const padZ = 5.5;
+    const padX = CAB_BACKDROP_PAD_X_M;
+    const padZ = CAB_BACKDROP_PAD_Z_M;
     const minX = -padX;
     const maxX = wM + padX;
     const minZ = -padZ;

@@ -18,11 +18,15 @@ import { TILE_M } from '../render/liftGeometry.js';
 import { parseColor } from '../fpv/boxSink.js';
 import { getSiteVisuals } from '../render/scenery.js';
 import { createBeveledBoxGeometry } from './bevelGeo.js';
-import type { ShiftLightingState } from './environment.js';
+import {
+  CAB_BACKDROP_PAD_X_M,
+  CAB_BACKDROP_PAD_Z_M,
+  type ShiftLightingState,
+} from './environment.js';
 
-/** Matches `CabBackdrop`'s Chase/Cab enclosure wall setbacks (`environment.ts`). */
-export const CAB_ENCLOSURE_PAD_X_M = 16;
-export const CAB_ENCLOSURE_PAD_Z_M = 5.5;
+/** Re-exported single source of truth from `environment.ts` for Chase/Cab enclosure setbacks (m). */
+export const CAB_ENCLOSURE_PAD_X_M = CAB_BACKDROP_PAD_X_M;
+export const CAB_ENCLOSURE_PAD_Z_M = CAB_BACKDROP_PAD_Z_M;
 
 export type ExteriorYardMapLike = Pick<WorldMap, 'w' | 'h'> &
   Partial<Pick<WorldMap, 'bays' | 'westDocks'>>;
@@ -818,7 +822,11 @@ export class ExteriorYard3D {
     this.apronMesh.scale.set(apronW, apronH, 1);
     this.apronMesh.position.set(wM * 0.5, -0.025, hM * 0.5);
 
-    this.interiorApronMat.color.set(vis.floorBorder);
+    // Blend ambient warehouse concrete (75%) with border slate (25%) so the indoor Chase/Cab
+    // apron transitions smoothly from the playable floor slab to the perimeter dado wall.
+    this.interiorApronMat.color
+      .set(vis.kfloor.ambient)
+      .lerp(this.cScratch.set(vis.floorBorder), 0.25);
     this.interiorApronMesh.scale.set(
       wM + CAB_ENCLOSURE_PAD_X_M * 2 + 2,
       hM + CAB_ENCLOSURE_PAD_Z_M * 2 + 2,
