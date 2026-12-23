@@ -4,11 +4,14 @@ import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import {
   BOOST_VIGNETTE_SHADER,
+  CINEMATIC_GRADE_SHADER,
   computePostFxParams,
   DEFAULT_BLOOM_RADIUS,
   DEFAULT_BLOOM_STRENGTH,
   DEFAULT_BLOOM_THRESHOLD,
+  DEFAULT_GTAO_INTENSITY,
   DEFAULT_POSTFX_EXPOSURE,
+  getSiteColorGrade,
   PostFxPipeline,
 } from '../../src/webgl/postfx.js';
 
@@ -83,7 +86,12 @@ describe('computePostFxParams', () => {
     expect(p.bloomThreshold).toBeCloseTo(DEFAULT_BLOOM_THRESHOLD, 4);
     expect(p.bloomStrength).toBeCloseTo(DEFAULT_BLOOM_STRENGTH, 4);
     expect(p.bloomRadius).toBeCloseTo(DEFAULT_BLOOM_RADIUS, 4);
+    expect(p.useGtao).toBe(true);
+    expect(p.gtaoIntensity).toBeCloseTo(DEFAULT_GTAO_INTENSITY, 4);
     expect(p.boostIntensity).toBe(0);
+    expect(getSiteColorGrade('abq-4').highlightGain[0]).toBeGreaterThan(
+      getSiteColorGrade('phx-3').highlightGain[0],
+    );
   });
 
   it('bypasses composer and zeros bloom/boost when postFxEnabled is false or reducedMotion is true', () => {
@@ -193,22 +201,26 @@ describe('PostFxPipeline', () => {
       // Zero transient reallocations during init when dpr matches gl.getPixelRatio()!
       expect(disposeSpy.mock.calls.length).toBe(0);
 
-      // EffectComposer holds 2 targets + UnrealBloomPass holds 1 bright + 5*2 mip targets = 13 targets.
+      // EffectComposer (2) + FilteredGTAOPass (3) + UnrealBloomPass (11) = 16 targets.
+      expect(pipe.hasGtao()).toBe(true);
       expect(pipe.rebuild(scene, camera)).toBe(true);
       const afterRebuild = disposeSpy.mock.calls.length;
-      expect(afterRebuild).toBe(13);
+      expect(afterRebuild).toBe(16);
 
       pipe.dispose();
       const afterDispose = disposeSpy.mock.calls.length - afterRebuild;
-      expect(afterDispose).toBe(13);
+      expect(afterDispose).toBe(16);
     } finally {
       disposeSpy.mockRestore();
     }
   });
 
-  it('exposes BOOST_VIGNETTE_SHADER with uBoost uniform and contains zero wall-clock calls', () => {
+  it('exposes CINEMATIC_GRADE_SHADER / BOOST_VIGNETTE_SHADER with uBoost & grading uniforms and zero wall-clock calls', () => {
+    expect(CINEMATIC_GRADE_SHADER).toBe(BOOST_VIGNETTE_SHADER);
     expect(BOOST_VIGNETTE_SHADER.uniforms.uBoost.value).toBe(0);
     expect(BOOST_VIGNETTE_SHADER.fragmentShader).toContain('uBoost');
+    expect(BOOST_VIGNETTE_SHADER.fragmentShader).toContain('uShadowLift');
+    expect(BOOST_VIGNETTE_SHADER.fragmentShader).toContain('uHighlightGain');
 
     const srcPath = fileURLToPath(new URL('../../src/webgl/postfx.ts', import.meta.url));
     const src = readFileSync(srcPath, 'utf8');
