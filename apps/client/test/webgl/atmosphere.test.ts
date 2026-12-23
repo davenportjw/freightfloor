@@ -460,4 +460,42 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
     expect(rendererSrc).toContain('pr.roll');
     expect(rendererSrc).toContain('clearShiftWear()');
   });
+
+  it('skips evaporating wet colored puddle tracks in PersistentSkidBatch3D and syncs DriftBoostFx3D with live sim surge/drafting', () => {
+    const scene = new THREE.Scene();
+    const wear = new PersistentSkidBatch3D(scene);
+    const rubber: SkidMark = {
+      x0: 4,
+      y0: 4,
+      x1: 4.5,
+      y1: 4.1,
+      width: 0.075,
+      ageMs: 0,
+      lifeMs: 5500,
+      color: '#1E293B',
+      alpha: 0.36,
+    };
+    const wetOil: SkidMark = {
+      x0: 5,
+      y0: 5,
+      x1: 5.5,
+      y1: 5.1,
+      width: 0.08,
+      ageMs: 0,
+      lifeMs: 4200,
+      color: '#D97706',
+      alpha: 0.38,
+    };
+    expect(wear.update([rubber, wetOil])).toBe(1);
+    expect(wear.recordedCount()).toBe(1);
+    wear.dispose();
+
+    const fx = new DriftBoostFx3D(scene);
+    const surging = makeVehicle('surge-1', 10, 10, { speedNow: 3.4, angle: 0, boost: false });
+    surging.liftBoostUntil = 5.0;
+    const poses = new Map<string, Pose>([['surge-1', { x: 10, y: 10, a: 0 }]]);
+    fx.update([surging], poses, 16, false, { worldT: 4.5 });
+    expect(fx.ribbonCount()).toBe(2);
+    fx.dispose();
+  });
 });

@@ -714,7 +714,7 @@ function recordPart(rec: PrimRecorder, q: Part, a: number): void {
   const ya = a + (q.yaw ?? 0);
   if (q.shape === 'wheel' && q.axleM !== undefined) rec.axleWheel(q.cx, q.cy, q.len, q.wid, ya, q.axleM, q.hex);
   else if (q.shape === 'cyl') rec.cyl(q.cx, q.cy, q.len / 2, q.z0, q.h, q.hex);
-  else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0, (q as Part & { roll?: number }).roll ?? 0);
+  else rec.oBox(q.cx, q.cy, q.len, q.wid, ya, q.z0, q.h, q.hex, q.pitch ?? 0, q.roll ?? 0);
   rec.alphaMul = prevAlpha;
   rec.material = prevMat;
 }
@@ -1881,6 +1881,7 @@ export class UnifiedWebGLRenderer {
           dtMs,
           siteId: world.siteId,
           isBrownout,
+          world,
           worldT: world.t,
           myVid: opts.myVid ?? null,
           spotLightsEnabled: frame.visualSettings.visualFx,

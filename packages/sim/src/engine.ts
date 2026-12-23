@@ -260,6 +260,7 @@ export {
   SLIPSTREAM_DIST,
   SLIPSTREAM_BASE_SPEED_MUL,
   SLIPSTREAM_SPEED_MUL,
+  DRIFT_BOOST_MIN_CHARGE,
   cargoWeightSwayFactor,
   cargoHeavyAccelMul,
   isDraftingBehindTruck,

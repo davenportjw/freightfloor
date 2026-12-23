@@ -20,7 +20,16 @@
  */
 import * as THREE from 'three';
 import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
-import { getSiteTheme, type Vehicle, type WorldMap } from '@warehouse/sim';
+import {
+  DRIFT_BOOST_MIN_CHARGE,
+  getSiteTheme,
+  getVehicleDriftCharge,
+  isDraftingBehindTruck,
+  isVehicleHydroplaning,
+  type Vehicle,
+  type World,
+  type WorldMap,
+} from '@warehouse/sim';
 import { objectYaw } from '../fpv/cabMath.js';
 import { parseColor } from '../fpv/boxSink.js';
 import { TILE_M } from '../render/liftGeometry.js';
@@ -49,6 +58,8 @@ export interface Fx3DUpdateOptions {
   chargers?: readonly { x: number; y: number }[];
   /** Frame timestamp (ms) used for beacon sweep rotation & pulse (steady under `reducedMotion`). */
   nowMs?: number;
+  /** Optional world snapshot for live drafting & hydroplaning 3D FX cues. */
+  world?: World;
   /** Optional world time (game-min) for stun gating on moving headlights & spotlights. */
   worldT?: number;
   /** Optional explicit headlight opacity override (e.g. crisp beams in dark trials). */
@@ -1332,8 +1343,10 @@ export class PersistentSkidBatch3D {
       if (this.seen.has(sk)) continue;
       this.seen.add(sk);
 
-      // Record strong braking/drift marks only (skip very faint dust streaks).
+      // Record strong dark rubber braking/drift marks only (skip faint streaks and evaporating wet puddle tracks).
       if (sk.alpha < 0.2) continue;
+      const [r, g, b] = parseColor(sk.color);
+      if (Math.max(r, g, b) > 0.38) continue;
 
       const dx = (sk.x1 - sk.x0) * TILE_M;
       const dz = (sk.y1 - sk.y0) * TILE_M;
@@ -1355,7 +1368,6 @@ export class PersistentSkidBatch3D {
       this.m.compose(this.p, this.q, this.s);
       this.mesh.setMatrixAt(slot, this.m);
 
-      const [r, g, b] = parseColor(sk.color);
       this.mesh.setColorAt(slot, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
       const wearAlpha = 0.11 + clamp01((sk.alpha - 0.2) / 0.45) * 0.04;
       this.alphaAttr.setX(slot, wearAlpha);
@@ -1394,6 +1406,7 @@ export class PersistentSkidBatch3D {
 }
 
 export interface DriftBoostUpdateOptions {
+  world?: World;
   worldT?: number;
 }
 
@@ -1540,17 +1553,27 @@ export class DriftBoostFx3D {
         typeof ext.driftFactor === 'number' && Number.isFinite(ext.driftFactor)
           ? clamp01(ext.driftFactor)
           : 0;
+      const simDriftCharge = clamp01(getVehicleDriftCharge(v));
+      const hydroplaning = opts?.world ? isVehicleHydroplaning(opts.world, v) : false;
       const computedDrift = clamp01((cornerEnergy - 2.2) / 9.8);
-      const driftIntensity = Math.max(computedDrift, explicitDrift);
+      const driftIntensity = Math.max(
+        computedDrift,
+        explicitDrift,
+        simDriftCharge,
+        hydroplaning ? 0.85 : 0,
+      );
 
       const ca = Math.cos(pose.a);
       const sa = Math.sin(pose.a);
       const rx = -sa; // right-hand lateral axis in grid plane
       const ry = ca;
-      const boosting = Boolean(v.input?.boost) || absSpeed > 4.6;
-      const drafting = Boolean(ext.drafting);
+      const surging = Boolean(worldT !== undefined && v.liftBoostUntil && worldT < v.liftBoostUntil);
+      const boosting = Boolean(v.input?.boost) || surging || absSpeed > 4.6;
+      const drafting =
+        Boolean(ext.drafting) ||
+        Boolean(opts?.world && v.human && absSpeed > 1.2 && isDraftingBehindTruck(opts.world, v));
 
-      // 1. Rear-wheel slip-arc floor glow under high lateral cornering / drifting.
+      // 1. Rear-wheel slip-arc floor glow under high lateral cornering / drifting / hydroplaning.
       if (driftIntensity > 0.05 && absSpeed > 0.6 && driftN < this.driftCap) {
         const turnSign = yawRate === 0 ? 1 : yawRate > 0 ? 1 : -1;
         // Outside of the rear axle swings opposite the turn direction.
@@ -1565,7 +1588,12 @@ export class DriftBoostFx3D {
         this.m.compose(this.p, this.q, this.s);
         this.driftMesh.setMatrixAt(driftN, this.m);
 
-        const hex = boosting ? '#38BDF8' : driftIntensity > 0.62 ? '#FDE047' : '#F59E0B';
+        const hex =
+          hydroplaning || boosting
+            ? '#38BDF8'
+            : simDriftCharge >= DRIFT_BOOST_MIN_CHARGE || driftIntensity > 0.62
+              ? '#FDE047'
+              : '#F59E0B';
         const [r, g, b] = parseColor(hex);
         this.driftMesh.setColorAt(driftN, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
         this.driftAlphaAttr.setX(driftN, 0.14 + driftIntensity * 0.28);
@@ -1904,7 +1932,7 @@ export class Fx3DLayer {
       this.particles.update(particles);
       this.skids.update(skids);
       this.persistentSkids.update(skids);
-      this.driftBoost.update(vehicles, poses, dtMs, false, { worldT });
+      this.driftBoost.update(vehicles, poses, dtMs, false, { world: opts?.world, worldT });
     }
 
     const baseBeamAlpha =

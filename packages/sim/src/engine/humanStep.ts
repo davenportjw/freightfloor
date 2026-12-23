@@ -189,6 +189,7 @@ export const FRAGILE_LIVE_SWAY_CAP = 0.65;
 export const SLIPSTREAM_DIST = 2.5;
 export const SLIPSTREAM_BASE_SPEED_MUL = 1.06;
 export const SLIPSTREAM_SPEED_MUL = 1.18;
+export const DRIFT_BOOST_MIN_CHARGE = 0.45;
 
 /**
  * Stack sway weight factor (bottom → top):
@@ -1178,7 +1179,7 @@ function stepHumanSingle(
       } else {
         const straightening =
           Math.abs(yawRate) < 0.7 || (feel.driftSign !== 0 && Math.sign(yawRate) === -feel.driftSign);
-        if (feel.driftCharge >= 0.45 && feel.driftSign !== 0 && straightening && s > 1.0) {
+        if (feel.driftCharge >= DRIFT_BOOST_MIN_CHARGE && feel.driftSign !== 0 && straightening && s > 1.0) {
           const charge = Math.min(1, feel.driftCharge);
           feel.driftCharge = 0;
           feel.driftSign = 0;
