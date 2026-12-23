@@ -793,6 +793,7 @@ export class UnifiedWebGLRenderer {
   private readonly wakeSources: PuddleWakeSource[] = [];
   private readonly heroRigInputs: HeroRigInput[] = [];
   private readonly rigExhaustSources: SemiExhaustSource[] = [];
+  private readonly dimmedVids = new Set<string>();
   private readonly expansionThump: ExpansionJointThumpState = {
     lastCellX: null,
     lastCellY: null,
@@ -2532,15 +2533,20 @@ export class UnifiedWebGLRenderer {
     for (const r of rigs) {
       const rigFrame = r.dir < 0 ? dockTruckFrame(0, 0) : dockTruckFrame(dockT, r.departUntil);
       if (!rigFrame.visible || rigFrame.alpha <= 0.01) continue;
-      this.heroRigInputs.push({
-        dockX: r.dockX,
-        cy: r.cy,
-        dx: rigFrame.dx,
-        dir: r.dir,
-        cabHex: rigLivery(r.kind).cab,
-        alpha: rigFrame.alpha,
-        headlightsOn: rigFrame.gear !== 0,
-      });
+      // Only attach opaque sculpted hero rig details when fully opaque; fading rigs keep full
+      // uniform alpha fade via `rigParts` with zero visual pop.
+      const useHeroRig = rigFrame.alpha >= 0.99;
+      if (useHeroRig) {
+        this.heroRigInputs.push({
+          dockX: r.dockX,
+          cy: r.cy,
+          dx: rigFrame.dx,
+          dir: r.dir,
+          cabHex: rigLivery(r.kind).cab,
+          alpha: rigFrame.alpha,
+          headlightsOn: rigFrame.gear !== 0,
+        });
+      }
       this.rigExhaustSources.push({
         dockX: r.dockX,
         cy: r.cy,
@@ -2562,9 +2568,8 @@ export class UnifiedWebGLRenderer {
         chocked: rigFrame.phase === 'docked',
         doorPallets: rigFrame.phase === 'docked' ? r.doorPallets : null,
       })) {
-        // Skip boxy stacks & square roof fairing replaced by sculpted `HeroRigDetails3D` chrome
-        // curved-tip stacks, curved aero fairing, and reflective clearcoat glass windshield.
-        if ((b.h === 31 && b.w === 0.08) || (b.z0 === 27 && b.h === 3)) continue;
+        // Skip boxy stacks & square roof fairing when sculpted `HeroRigDetails3D` replaces them.
+        if (useHeroRig && (b.role === 'stack' || b.role === 'fairing')) continue;
         recordRigBox(rec, b);
       }
       rec.alphaMul = 1;
@@ -2593,6 +2598,7 @@ export class UnifiedWebGLRenderer {
     // Vehicles (in Iso & Chase ALL vehicles including `me`; in Cab / late Cab morph rivals only).
     const hl = opts.highlightStrategy;
     const palletTweens = frame.palletTweens;
+    this.dimmedVids.clear();
     for (const v of world.vehicles) {
       const p = frame.poses.get(v.id);
       if (!p) continue;
@@ -2602,6 +2608,7 @@ export class UnifiedWebGLRenderer {
       this.shadows.add(p.x + Math.cos(p.a) * fp.ox, p.y + Math.sin(p.a) * fp.ox, fp.len, fp.wid, p.a);
 
       const dim = Boolean(hl && hl !== stratOf(v));
+      if (dim) this.dimmedVids.add(v.id);
       rec.alphaMul = dim ? 0.45 : 1;
       const motion = frame.wheelMotion.get(v.id);
       const lean =
@@ -2618,12 +2625,14 @@ export class UnifiedWebGLRenderer {
         lean,
         cargoPop,
       })) {
-        // Replace blocky operator, square ROPS cage, and boxy beacon with sculpted `HeroVehicleDetails3D`.
+        // Replace blocky operator, square ROPS cage, and boxy beacon with sculpted `HeroVehicleDetails3D`
+        // when opaque; keep translucent parts on dimmed strategy-filtered forklifts so they fade uniformly.
         if (
-          q.role === 'operator' ||
-          q.role === 'guardPost' ||
-          q.role === 'guardRoof' ||
-          q.role === 'beacon'
+          !dim &&
+          (q.role === 'operator' ||
+            q.role === 'guardPost' ||
+            q.role === 'guardRoof' ||
+            q.role === 'beacon')
         ) {
           continue;
         }
@@ -2637,6 +2646,7 @@ export class UnifiedWebGLRenderer {
       frame.wheelMotion,
       cabSelfVehicle?.id ?? null,
       nowMs,
+      this.dimmedVids.size > 0 ? this.dimmedVids : undefined,
     );
 
     // Active 160 ms drop-slide pallet tweens (brief eased glide forward on delivery / stow).

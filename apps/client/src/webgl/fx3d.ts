@@ -2539,7 +2539,8 @@ export class Fx3DLayer {
       if (this.rigExhaustPuffs.length >= 44) break;
       const seq = ++this.rigExhaustSeq;
       const side = seq % 2 === 0 ? -0.62 : 0.62;
-      const sx = r.dockX + r.dir * (3.78 + r.dx);
+      // Align directly with chrome stack tips (cabRearU - 0.08 = 3.14 tiles from dock face).
+      const sx = r.dockX + r.dir * (3.14 + r.dx);
       const sy = r.cy + side;
       const activeBoost = r.active ? 1.4 : 0.8;
       this.rigExhaustPuffs.push({

@@ -742,9 +742,16 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
             qualityBtns[q].classList.toggle('on', active);
             qualityBtns[q].setAttribute('aria-pressed', active ? 'true' : 'false');
           }
-          setText(postFxBtn, `Bloom & Post-FX: ${postFxOn ? 'ON' : 'OFF'}`);
-          postFxBtn.setAttribute('aria-pressed', postFxOn ? 'true' : 'false');
-          postFxBtn.classList.toggle('active', postFxOn);
+          const postFxBypassedByLow = gfxQuality === 'low';
+          setText(
+            postFxBtn,
+            postFxBypassedByLow
+              ? 'Bloom & Post-FX: OFF (Low)'
+              : `Bloom & Post-FX: ${postFxOn ? 'ON' : 'OFF'}`,
+          );
+          postFxBtn.disabled = postFxBypassedByLow;
+          postFxBtn.setAttribute('aria-pressed', !postFxBypassedByLow && postFxOn ? 'true' : 'false');
+          postFxBtn.classList.toggle('active', !postFxBypassedByLow && postFxOn);
           setText(soundBtn, `Sound FX: ${soundOn ? 'ON' : 'OFF'}`);
           soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
           soundBtn.classList.toggle('active', soundOn);

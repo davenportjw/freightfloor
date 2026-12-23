@@ -143,6 +143,8 @@ export interface RigBox {
    * uses `z0` / `h` (vertically stretched like the forklift wheels).
    */
   wheel?: { axleM: number; role: 'tyre' | 'rim' };
+  /** Semantic role tag for 3D hero mesh replacement (stacks, aero roof fairing). */
+  role?: 'stack' | 'fairing';
 }
 
 export type RigKind = 'ship' | 'net' | 'receive';
@@ -225,8 +227,18 @@ export function rigParts(o: RigOpts): RigBox[] {
   const deck = 7 - clamp01(o.fill) * 1.2; // loaded trailers squat on their suspension
   const box =
     (out: RigBox[]) =>
-    (u: number, len: number, y: number, d: number, z0: number, h: number, hex: string, stroke?: string) =>
-      out.push({ x: spanX(o.dockX, dir, u, len), y, w: len, d, z0, h, hex, stroke });
+    (
+      u: number,
+      len: number,
+      y: number,
+      d: number,
+      z0: number,
+      h: number,
+      hex: string,
+      stroke?: string,
+      role?: RigBox['role'],
+    ) =>
+      out.push({ x: spanX(o.dockX, dir, u, len), y, w: len, d, z0, h, hex, stroke, ...(role ? { role } : {}) });
 
   /** Round tyre + chrome rim (wheel shapes), centred `u` from the dock face. */
   const wheelInto = (out: RigBox[], u: number, side: number, wid: number) => {
@@ -311,14 +323,14 @@ export function rigParts(o: RigOpts): RigBox[] {
 
   // Exhaust stacks stand in the gap between sleeper and trailer nose.
   const stacks: RigBox[] = [];
-  for (const y of [cy0 + 0.05, cy1 - 0.13]) box(stacks)(c0 - 0.1, 0.08, y, 0.08, 7, 31, '#D1D5DB');
+  for (const y of [cy0 + 0.05, cy1 - 0.13]) box(stacks)(c0 - 0.1, 0.08, y, 0.08, 7, 31, '#D1D5DB', undefined, 'stack');
 
   // --- tractor body + side details ---
   const tractorBody: RigBox[] = [];
   {
     const add = box(tractorBody);
     add(c0, CAB_LEN, cy0, CAB_WID, 7, 20, liv.cab, OUTLINE); // sleeper + cab
-    add(c0 + 0.02, 0.5, cy0 + 0.04, CAB_WID - 0.08, 27, 3, liv.cab, OUTLINE); // roof fairing
+    add(c0 + 0.02, 0.5, cy0 + 0.04, CAB_WID - 0.08, 27, 3, liv.cab, OUTLINE, 'fairing'); // roof fairing
     add(hoodU, HOOD_LEN, cy0 + 0.1, CAB_WID - 0.2, 7, 10, liv.cab, OUTLINE); // hood
     add(c0 + 0.08, 0.3, cy1, 0.012, 9, 2.2, '#F8FAFC'); // fleet number plate
     add(c0 + 0.42, 0.32, cy1, 0.012, 18, 6, '#1E3A5F'); // door window

@@ -456,6 +456,7 @@ export class HeroVehicleDetails3D {
     motions: ReadonlyMap<string, WheelMotion>,
     cabSelfVid: string | null,
     nowMs: number,
+    dimmedIds?: ReadonlySet<string>,
   ): void {
     let ropsN = 0;
     let cwN = 0;
@@ -467,6 +468,7 @@ export class HeroVehicleDetails3D {
     for (let i = 0; i < vehicles.length; i++) {
       const v = vehicles[i]!;
       if (cabSelfVid && v.id === cabSelfVid) continue;
+      if (dimmedIds && dimmedIds.has(v.id)) continue;
       const p = poses.get(v.id);
       if (!p) continue;
 

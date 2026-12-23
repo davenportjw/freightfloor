@@ -22,6 +22,11 @@ const MAX_RAIN_STREAKS = 420;
 const MAX_SPLASH_RINGS = 140;
 const YARD_RING_PAD_X_M = 28;
 const YARD_RING_PAD_Z_M = 22;
+export const RAIN_CEILING_Y_M = 18.0;
+export const RAIN_WIND_X_PER_M = 0.16;
+export const RAIN_WIND_Z_PER_M = 0.14;
+export const SPLASH_OFFSET_X_M = 1.8;
+export const SPLASH_OFFSET_Z_M = 1.5;
 
 export interface WeatherEvalOptions {
   siteId?: string;
@@ -149,19 +154,19 @@ export function buildExteriorRainAnchors(
     let x = 0;
     let z = 0;
     if (side === 0) {
-      // North yard
+      // North yard: keep z <= -3.6 so even full +2.52 m wind drift stays strictly outside z < 0.
       x = minX + u1 * (maxX - minX);
-      z = -1.2 - u2 * (YARD_RING_PAD_Z_M - 1.5);
+      z = -3.6 - u2 * (YARD_RING_PAD_Z_M - 3.9);
     } else if (side === 1) {
-      // South yard
+      // South yard: positive Z wind drift pushes drops even further outward from hM.
       x = minX + u1 * (maxX - minX);
       z = hM + 1.2 + u2 * (YARD_RING_PAD_Z_M - 1.5);
     } else if (side === 2) {
-      // West dock yard
-      x = -1.2 - u1 * (YARD_RING_PAD_X_M - 1.5);
+      // West dock yard: keep x <= -3.8 so even full +2.88 m wind drift stays strictly outside x < 0.
+      x = -3.8 - u1 * (YARD_RING_PAD_X_M - 4.1);
       z = -1.0 + u2 * (hM + 2.0);
     } else {
-      // East dock yard
+      // East dock yard: positive X wind drift pushes drops even further outward from wM.
       x = wM + 1.2 + u1 * (YARD_RING_PAD_X_M - 1.5);
       z = -1.0 + u2 * (hM + 2.0);
     }
@@ -282,14 +287,14 @@ export class Weather3D {
       12,
       Math.min(this.anchors.length, Math.round(this.anchors.length * state.rainIntensity * densityScale)),
     );
-    const ceilingY = 18.0;
+    const ceilingY = RAIN_CEILING_Y_M;
 
     for (let i = 0; i < activeDrops; i++) {
       const a = this.anchors[i]!;
       const fall = ((tSec * a.speed + a.phase * ceilingY) % ceilingY + ceilingY) % ceilingY;
       const y = ceilingY - fall;
-      const windX = fall * 0.16;
-      const windZ = fall * 0.14;
+      const windX = fall * RAIN_WIND_X_PER_M;
+      const windZ = fall * RAIN_WIND_Z_PER_M;
       this.p.set(a.x + windX, y, a.z + windZ);
       this.s.set(1, a.len * (0.85 + state.rainIntensity * 0.45), 1);
       this.m.compose(this.p, this.qStreak, this.s);
@@ -310,7 +315,7 @@ export class Weather3D {
       const a = this.anchors[i * 2 % this.anchors.length]!;
       const cycle = ((tSec * 2.4 + a.phase * 7.3) % 1 + 1) % 1;
       const radius = 0.08 + cycle * 0.46;
-      this.p.set(a.x + 1.8, 0.015, a.z + 1.5);
+      this.p.set(a.x + SPLASH_OFFSET_X_M, 0.015, a.z + SPLASH_OFFSET_Z_M);
       this.s.set(radius, 1, radius);
       this.m.compose(this.p, this.qFlat, this.s);
       this.splashMesh.setMatrixAt(i, this.m);

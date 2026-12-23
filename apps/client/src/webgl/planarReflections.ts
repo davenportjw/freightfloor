@@ -170,7 +170,7 @@ export class PlanarReflectionPass {
     return this.target?.texture ?? null;
   }
 
-  /** Adjust reflection resolution scale (`0.45` High vs `0.65` Ultra) without unnecessary reallocations. */
+  /** Adjust reflection resolution scale (`0.45` High vs `0.55` Ultra) without unnecessary reallocations. */
   setScale(scale: number): void {
     const clean = Math.max(0.25, Math.min(0.85, Number.isFinite(scale) ? scale : PLANAR_SCALE));
     if (Math.abs(clean - this.scale) < 1e-4) return;

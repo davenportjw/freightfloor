@@ -24,6 +24,11 @@ import {
 import {
   buildExteriorRainAnchors,
   computeWeatherState,
+  RAIN_CEILING_Y_M,
+  RAIN_WIND_X_PER_M,
+  RAIN_WIND_Z_PER_M,
+  SPLASH_OFFSET_X_M,
+  SPLASH_OFFSET_Z_M,
   Weather3D,
 } from '../../src/webgl/weather3d.js';
 import { TILE_M } from '../../src/render/liftGeometry.js';
@@ -106,16 +111,31 @@ describe('Phase 4: WarehouseLife3D (overhead travelling bridge cranes & instance
 });
 
 describe('Phase 4: Weather3D (exterior-only rain streaks & wet asphalt modulation)', () => {
-  it('places every rain anchor strictly outside the warehouse walls and never indoors', () => {
-    const world = createWorld({ seed: 3, siteId: 'den-1' });
-    const wM = world.map.w * TILE_M;
-    const hM = world.map.h * TILE_M;
-    const anchors = buildExteriorRainAnchors(world.map, 200);
-    expect(anchors).toHaveLength(200);
+  it('keeps every raindrop trajectory (0..18 m fall + wind drift) and splash ring strictly outside the building footprint', () => {
+    for (const dims of [
+      { w: 32, h: 24 },
+      { w: 40, h: 30 },
+      { w: 48, h: 36 },
+    ]) {
+      const wM = dims.w * TILE_M;
+      const hM = dims.h * TILE_M;
+      const anchors = buildExteriorRainAnchors(dims, 420);
+      expect(anchors).toHaveLength(420);
 
-    for (const a of anchors) {
-      const outside = a.x < -0.5 || a.x > wM + 0.5 || a.z < -0.5 || a.z > hM + 0.5;
-      expect(outside).toBe(true);
+      for (const a of anchors) {
+        // Sweep entire vertical fall from ceiling to ground + wind drift.
+        for (const fall of [0, RAIN_CEILING_Y_M * 0.5, RAIN_CEILING_Y_M]) {
+          const rx = a.x + fall * RAIN_WIND_X_PER_M;
+          const rz = a.z + fall * RAIN_WIND_Z_PER_M;
+          const inside = rx >= 0 && rx <= wM && rz >= 0 && rz <= hM;
+          expect(inside).toBe(false);
+        }
+        // Verify splash ring landing point never enters the building footprint either.
+        const sx = a.x + SPLASH_OFFSET_X_M;
+        const sz = a.z + SPLASH_OFFSET_Z_M;
+        const splashInside = sx >= 0 && sx <= wM && sz >= 0 && sz <= hM;
+        expect(splashInside).toBe(false);
+      }
     }
   });
 
