@@ -133,7 +133,7 @@ import {
   MIDDAY_REFERENCE_MIN,
   type ShiftLightingState,
 } from './environment.js';
-import { computeHeadlightOpacity, Fx3DLayer } from './fx3d.js';
+import { computeHeadlightOpacity, Fx3DLayer, type SemiExhaustSource } from './fx3d.js';
 import {
   CameraMorph,
   CHASE_FOV,
@@ -144,9 +144,11 @@ import {
   computeIsoShadowWindow,
   evalCameraPairMorph,
   projectWorld3D,
+  stepExpansionJointThump,
   syncOrthoIsoCamera,
   type CabEyePose,
   type CameraMorphMode,
+  type ExpansionJointThumpState,
 } from './isoCameraMath.js';
 import { MaterialSuite } from './materials.js';
 import { ExteriorYard3D } from './exteriorYard.js';
@@ -160,6 +162,8 @@ import { InteriorOfficeLayer3D } from './interiorOffice.js';
 import { patchFloorWithPlanarReflection, PlanarReflectionPass } from './planarReflections.js';
 import { PostFxPipeline } from './postfx.js';
 import { PuddleBatch3D, type PuddleWakeSource } from './puddleShader.js';
+import { WarehouseLife3D } from './warehouseLife.js';
+import { Weather3D } from './weather3d.js';
 
 export type ViewMode = 'iso' | 'chase' | 'cab';
 
@@ -782,10 +786,18 @@ export class UnifiedWebGLRenderer {
   private readonly planarReflections: PlanarReflectionPass;
   private readonly sunbeams: SunbeamLayer3D;
   private readonly stripCurtains: StripCurtainLayer3D;
+  private readonly warehouseLife: WarehouseLife3D;
+  private readonly weather: Weather3D;
   private readonly fx3d: Fx3DLayer;
   private readonly crisisBayPts: Array<{ x: number; y: number; kind?: string }> = [];
   private readonly wakeSources: PuddleWakeSource[] = [];
   private readonly heroRigInputs: HeroRigInput[] = [];
+  private readonly rigExhaustSources: SemiExhaustSource[] = [];
+  private readonly expansionThump: ExpansionJointThumpState = {
+    lastCellX: null,
+    lastCellY: null,
+    impulse: 0,
+  };
   private readonly cabFog: THREE.Fog;
   private readonly bgColor = new THREE.Color(0xcbd5e1);
 
@@ -951,6 +963,7 @@ export class UnifiedWebGLRenderer {
 
     this.postfx = new PostFxPipeline(this.gl, this.scene, this.activeCamera, {
       postFxEnabled: this.visualSettings.postFx !== false,
+      quality: this.visualSettings.graphicsQuality ?? 'high',
     });
 
     // Environment & Lighting.
@@ -1025,6 +1038,8 @@ export class UnifiedWebGLRenderer {
     this.sunbeams.group.userData.noAo = true;
     this.stripCurtains = new StripCurtainLayer3D(this.scene);
     this.stripCurtains.group.userData.noAo = true;
+    this.warehouseLife = new WarehouseLife3D(this.scene);
+    this.weather = new Weather3D(this.scene);
     this.fx3d = new Fx3DLayer(this.scene);
     this.fx3d.group.userData.noAo = true;
 
@@ -1139,13 +1154,21 @@ export class UnifiedWebGLRenderer {
   }
 
   setVisualSettings(s: Partial<VisualSettings>): void {
+    const prevQuality = this.visualSettings.graphicsQuality ?? 'high';
+    const nextQuality = s.graphicsQuality ?? prevQuality;
     this.visualSettings = {
       shiftLighting: s.shiftLighting ?? this.visualSettings.shiftLighting,
       visualFx: s.visualFx ?? this.visualSettings.visualFx,
       postFx: s.postFx ?? this.visualSettings.postFx ?? true,
+      graphicsQuality: nextQuality,
     };
     this.postfx.setEnabled(this.visualSettings.postFx !== false);
+    this.planarReflections.setScale(nextQuality === 'ultra' ? 0.65 : 0.45);
+    this.sun.shadow.radius = nextQuality === 'ultra' ? 1.85 : 2.4;
     this.presentation.setVisualSettings(this.visualSettings);
+    if (nextQuality !== prevQuality) {
+      this.resize();
+    }
   }
 
   isVisible(): boolean {
@@ -1197,6 +1220,11 @@ export class UnifiedWebGLRenderer {
     this.isoLookAheadX = 0;
     this.isoLookAheadY = 0;
     this.chaseRig?.reset();
+    if (this.expansionThump) {
+      this.expansionThump.lastCellX = null;
+      this.expansionThump.lastCellY = null;
+      this.expansionThump.impulse = 0;
+    }
     this.dockDoorOpenness?.clear();
     this.fx3d?.clearShiftWear();
   }
@@ -1221,7 +1249,9 @@ export class UnifiedWebGLRenderer {
     const w = Math.max(1, Math.round(parent?.clientWidth || winW));
     const h = Math.max(1, Math.round(parent?.clientHeight || winH));
     const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    const glDpr = Math.min(2, rawDpr);
+    const quality = this.visualSettings.graphicsQuality ?? 'high';
+    const maxGlDpr = quality === 'low' ? 1.25 : quality === 'medium' ? 1.5 : 2;
+    const glDpr = Math.min(maxGlDpr, rawDpr);
     const odpr = Math.min(2, rawDpr);
 
     if (w === this.VW && h === this.VH && glDpr === this.dpr) return;
@@ -1275,6 +1305,8 @@ export class UnifiedWebGLRenderer {
     this.heroRigs.dispose();
     this.sunbeams.dispose();
     this.stripCurtains.dispose();
+    this.warehouseLife.dispose();
+    this.weather.dispose();
     this.fx3d.dispose();
     this.postfx.dispose();
 
@@ -1667,6 +1699,8 @@ export class UnifiedWebGLRenderer {
     this.interiorOffices.rebuild(map.structs);
     this.sunbeams.rebuild(map, world.siteId);
     this.stripCurtains.rebuild(map, world.siteId);
+    this.warehouseLife.rebuild(map, world.siteId);
+    this.weather.rebuild(map, world.siteId);
     this.fx3d.clearShiftWear();
 
     // Pre-warm all Iso + Cab + backdrop shader programs once per GL context so the first
@@ -1765,6 +1799,19 @@ export class UnifiedWebGLRenderer {
     );
     const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind, coopBlackout);
     const isBrownout = crisisKind === 'brownout' || coopBlackout;
+    const quality = frame.visualSettings.graphicsQuality ?? 'high';
+    this.planarReflections.setScale(quality === 'ultra' ? 0.65 : 0.45);
+    this.sun.shadow.radius = quality === 'ultra' ? 1.85 : 2.4;
+
+    const weatherState = this.weather.update(activeMode === 'iso', nowMs, {
+      siteId: world.siteId,
+      nightFactor: effNight,
+      crisisKind,
+      quality,
+      reducedMotion,
+      visualFx: frame.visualSettings.visualFx,
+    });
+
     this.applyLighting(
       map,
       world.siteId,
@@ -1773,11 +1820,13 @@ export class UnifiedWebGLRenderer {
       activeMode,
       morphT,
       isBrownout,
+      weatherState.apronWetness,
     );
 
     const showSunbeams =
       shiftEnabled &&
       frame.visualSettings.visualFx &&
+      quality !== 'low' &&
       (activeMode === 'cab' ||
         activeMode === 'chase' ||
         (activeMode === 'morph' && morphT > 0.25));
@@ -1787,6 +1836,8 @@ export class UnifiedWebGLRenderer {
       visible: showSunbeams,
       isBrownout,
       fadeMul: sunbeamFade,
+      nowMs,
+      reducedMotion,
     });
     this.stripCurtains.update(
       world.vehicles,
@@ -1796,6 +1847,17 @@ export class UnifiedWebGLRenderer {
       reducedMotion,
       frame.visualSettings.visualFx,
     );
+    this.warehouseLife.update({
+      showOverhead:
+        activeMode === 'cab' ||
+        activeMode === 'chase' ||
+        (activeMode === 'morph' && morphT > 0.25),
+      showClutter: quality !== 'low',
+      nowMs,
+      reducedMotion,
+      effNight,
+      lighting,
+    });
 
     // Velocity-linked boost intensity (0..1) driving PostFx radial speed-vignette & FOV/zoom kick.
     const meStunned = me ? world.t < (me.stunnedUntil ?? 0) : false;
@@ -1853,6 +1915,23 @@ export class UnifiedWebGLRenderer {
         });
       }
 
+      const thumpEnabled =
+        (activeMode === 'chase' || activeMode === 'cab') &&
+        (quality === 'high' || quality === 'ultra') &&
+        frame.visualSettings.visualFx &&
+        !reducedMotion;
+      const thump =
+        me && myPose
+          ? stepExpansionJointThump(
+              myPose.x,
+              myPose.y,
+              me.speedNow ?? 0,
+              dtMs,
+              this.expansionThump,
+              thumpEnabled,
+            )
+          : { dyM: 0, pitchRad: 0 };
+
       if (activeMode === 'iso' || !cabPose || !chasePose) {
         this.activeCamera = this.orthoCam;
         this.placeIsoSun(map, lighting);
@@ -1861,8 +1940,8 @@ export class UnifiedWebGLRenderer {
         this.perspCam.aspect = Math.max(1, this.VW) / Math.max(1, this.VH);
         this.perspCam.near = 0.1;
         this.perspCam.far = 160;
-        this.perspCam.position.set(chasePose.x, chasePose.y, chasePose.z);
-        this.perspCam.rotation.set(chasePose.pitch, chasePose.yaw, chasePose.roll ?? 0);
+        this.perspCam.position.set(chasePose.x, chasePose.y + thump.dyM, chasePose.z);
+        this.perspCam.rotation.set(chasePose.pitch + thump.pitchRad, chasePose.yaw, chasePose.roll ?? 0);
         this.perspCam.updateProjectionMatrix();
         this.perspCam.updateMatrixWorld();
         this.activeCamera = this.perspCam;
@@ -1872,8 +1951,8 @@ export class UnifiedWebGLRenderer {
         this.perspCam.aspect = Math.max(1, this.VW) / Math.max(1, this.VH);
         this.perspCam.near = 0.05;
         this.perspCam.far = 140;
-        this.perspCam.position.set(cabPose.x, cabPose.y, cabPose.z);
-        this.perspCam.rotation.set(cabPose.pitch, cabPose.yaw, cabPose.roll ?? 0);
+        this.perspCam.position.set(cabPose.x, cabPose.y + thump.dyM, cabPose.z);
+        this.perspCam.rotation.set(cabPose.pitch + thump.pitchRad, cabPose.yaw, cabPose.roll ?? 0);
         this.perspCam.updateProjectionMatrix();
         this.perspCam.updateMatrixWorld();
         this.activeCamera = this.perspCam;
@@ -1950,14 +2029,17 @@ export class UnifiedWebGLRenderer {
           worldT: world.t,
           camera: this.activeCamera,
           myVid: opts.myVid ?? null,
-          spotLightsEnabled: frame.visualSettings.visualFx,
+          spotLightsEnabled: frame.visualSettings.visualFx && quality !== 'low',
+          rigExhausts: quality !== 'low' ? this.rigExhaustSources : undefined,
+          sunColorHex: lighting.sunColor,
           ...(headlightOpacityOverride !== undefined ? { headlightOpacityOverride } : {}),
         },
       );
 
       // Half-res exact y = 0 planar wet-floor reflection pass (renders forklifts, racks, offices & lamps
-      // into uPlanarTex sampled by floorMat & PuddleBatch3D; cleanly skipped under reducedMotion/no-postFx).
+      // into uPlanarTex sampled by floorMat & PuddleBatch3D; gated to High/Ultra + visualFx + postFx).
       const enablePlanar =
+        (quality === 'high' || quality === 'ultra') &&
         frame.visualSettings.postFx !== false &&
         frame.visualSettings.visualFx &&
         !reducedMotion;
@@ -1974,7 +2056,8 @@ export class UnifiedWebGLRenderer {
             : isGrazingCam
               ? 0.46
               : 0.30;
-      const floorReflStrength = siteReflectBase + effNight * 0.16;
+      const ultraBoost = quality === 'ultra' ? 0.06 : 0;
+      const floorReflStrength = siteReflectBase + effNight * 0.16 + ultraBoost;
       this.planarReflections.render(
         this.gl,
         this.scene,
@@ -1984,6 +2067,7 @@ export class UnifiedWebGLRenderer {
           this.ground,
           this.exteriorYard.apronMesh,
           this.exteriorYard.interiorApronMesh,
+          this.weather.group,
           this.shadows.mesh,
           this.rings.mesh,
           this.puddles.mesh,
@@ -1997,11 +2081,12 @@ export class UnifiedWebGLRenderer {
         floorReflStrength,
       );
 
-      // Main 3D render pass (AgX tone mapping + half-res GTAO, selective bloom & regional filmic grade).
+      // Main 3D render pass (AgX tone mapping + half-res GTAO, selective bloom, regional grade & Ultra FXAA).
       this.gl.setViewport(0, 0, this.VW, this.VH);
       this.gl.setScissorTest(false);
       this.postfx.render(this.scene, this.activeCamera, {
         postFxEnabled: frame.visualSettings.postFx !== false,
+        quality,
         reducedMotion,
         nightFactor: effNight,
         boost: this.boostVisual,
@@ -2181,6 +2266,7 @@ export class UnifiedWebGLRenderer {
     activeMode: CameraMorphMode,
     morphT: number,
     isBrownout = false,
+    rainWetness = 0,
   ): void {
     // During an Act 2 brownout, gently trim overhead ambient light while maintaining readability
     // so forklift headlights, pooled SpotLights, dock-lock lamps, and selective bloom shine.
@@ -2213,7 +2299,7 @@ export class UnifiedWebGLRenderer {
     if (showBackdrop) {
       this.backdrop.update(map, siteId, lighting);
     }
-    this.exteriorYard.update(this.cam.rot ?? 0, activeMode === 'iso', lighting, effNight);
+    this.exteriorYard.update(this.cam.rot ?? 0, activeMode === 'iso', lighting, effNight, rainWetness);
     this.interiorOffices.update(lighting, effNight);
     this.heroVehicles.setLighting(lighting.envIntensity, effNight);
     this.heroRigs.setLighting(lighting.envIntensity, effNight);
@@ -2442,6 +2528,7 @@ export class UnifiedWebGLRenderer {
       });
     }
     this.heroRigInputs.length = 0;
+    this.rigExhaustSources.length = 0;
     for (const r of rigs) {
       const rigFrame = r.dir < 0 ? dockTruckFrame(0, 0) : dockTruckFrame(dockT, r.departUntil);
       if (!rigFrame.visible || rigFrame.alpha <= 0.01) continue;
@@ -2453,6 +2540,13 @@ export class UnifiedWebGLRenderer {
         cabHex: rigLivery(r.kind).cab,
         alpha: rigFrame.alpha,
         headlightsOn: rigFrame.gear !== 0,
+      });
+      this.rigExhaustSources.push({
+        dockX: r.dockX,
+        cy: r.cy,
+        dx: rigFrame.dx,
+        dir: r.dir,
+        active: rigFrame.gear !== 0,
       });
       rec.alphaMul = rigFrame.alpha;
       for (const b of rigParts({

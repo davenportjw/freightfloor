@@ -6,7 +6,7 @@
  */
 import { FORKLIFT_CLASSES, type ForkliftClass } from '@warehouse/protocol';
 import type { DriveCameraMode } from '../render/iso.js';
-import type { CameraViewMode, GfxOverride, HudStyle } from '../ui/types.js';
+import type { CameraViewMode, GfxOverride, GraphicsQuality, HudStyle } from '../ui/types.js';
 
 export const HUD_MINIMAL_KEY = 'warehouse.hud.minimal';
 export const HUD_STYLE_KEY = 'warehouse.hud.style';
@@ -23,6 +23,9 @@ export const SHIFT_LIGHTING_KEY = 'warehouse.gfx.shiftLighting';
 export const VISUAL_FX_KEY = 'warehouse.gfx.fx';
 /** Bloom & Post-FX pipeline toggle (default ON). */
 export const POST_FX_KEY = 'warehouse.gfx.postFx';
+/** 3D WebGL graphics quality preset (`low` | `medium` | `high` | `ultra`; default `'high'`). */
+export const GRAPHICS_QUALITY_KEY = 'warehouse.gfx.quality';
+export const GRAPHICS_QUALITY_LEVELS = ['low', 'medium', 'high', 'ultra'] as const;
 /** Procedural Web Audio soundscape toggle (default OFF — muted by default). */
 export const SOUND_ENABLED_KEY = 'warehouse.audio.enabled';
 /** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
@@ -268,6 +271,42 @@ export function readPostFxPref(storage?: Pick<Storage, 'getItem'> | null): boole
 export function savePostFxPref(on: boolean): void {
   try {
     if (typeof localStorage !== 'undefined') localStorage.setItem(POST_FX_KEY, on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** 3D graphics quality preset (`?quality=low|medium|high|ultra` beats localStorage; default `'high'`). */
+export function readGraphicsQualityPref(
+  storage?: Pick<Storage, 'getItem'> | null,
+  search?: string,
+): GraphicsQuality {
+  try {
+    const rawSearch = search ?? (typeof window !== 'undefined' ? (window.location?.search ?? '') : '');
+    if (rawSearch) {
+      const q = (new URLSearchParams(rawSearch).get('quality') ?? '').trim().toLowerCase();
+      if (q === 'low' || q === 'medium' || q === 'high' || q === 'ultra') return q;
+    }
+  } catch {
+    /* ignore URL parsing errors */
+  }
+  try {
+    const s = storage !== undefined ? storage : typeof localStorage !== 'undefined' ? localStorage : null;
+    const v = s?.getItem(GRAPHICS_QUALITY_KEY)?.trim().toLowerCase();
+    if (v === 'low' || v === 'medium' || v === 'high' || v === 'ultra') return v;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'high';
+}
+
+export function saveGraphicsQualityPref(quality: GraphicsQuality): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const clean: GraphicsQuality =
+        quality === 'low' || quality === 'medium' || quality === 'ultra' ? quality : 'high';
+      localStorage.setItem(GRAPHICS_QUALITY_KEY, clean);
+    }
   } catch {
     /* storage unavailable */
   }

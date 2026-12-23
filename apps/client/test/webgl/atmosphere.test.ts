@@ -388,10 +388,11 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
     );
     expect(batch.puffMesh.count).toBe(2);
     expect(batch.puffMesh.visible).toBe(true);
-    expect(batch.mesh.count).toBe(1);
-    expect(batch.mesh.visible).toBe(true);
+    expect(batch.sparkMesh.count).toBe(1);
+    expect(batch.sparkMesh.visible).toBe(true);
     batch.clear();
     expect(batch.puffMesh.count).toBe(0);
+    expect(batch.sparkMesh.count).toBe(0);
     expect(batch.mesh.count).toBe(0);
     batch.dispose();
     expect(batch.puffMesh.parent).toBeNull();

@@ -143,6 +143,7 @@ export class PlanarReflectionPass {
   private width = 1;
   private height = 1;
   private dpr = 1;
+  private scale = PLANAR_SCALE;
   private shadowMapsReady = false;
   private disposed = false;
 
@@ -167,6 +168,18 @@ export class PlanarReflectionPass {
 
   getTexture(): THREE.Texture | null {
     return this.target?.texture ?? null;
+  }
+
+  /** Adjust reflection resolution scale (`0.45` High vs `0.65` Ultra) without unnecessary reallocations. */
+  setScale(scale: number): void {
+    const clean = Math.max(0.25, Math.min(0.85, Number.isFinite(scale) ? scale : PLANAR_SCALE));
+    if (Math.abs(clean - this.scale) < 1e-4) return;
+    this.scale = clean;
+    if (!this.target || this.disposed) return;
+    const [rw, rh] = this.computeRes();
+    if (this.target.width !== rw || this.target.height !== rh) {
+      this.target.setSize(rw, rh);
+    }
   }
 
   resize(width: number, height: number, dpr = this.dpr): void {
@@ -275,8 +288,8 @@ export class PlanarReflectionPass {
   }
 
   private computeRes(): [number, number] {
-    const rw = Math.max(MIN_PLANAR_RES, Math.round(this.width * this.dpr * PLANAR_SCALE));
-    const rh = Math.max(MIN_PLANAR_RES, Math.round(this.height * this.dpr * PLANAR_SCALE));
+    const rw = Math.max(MIN_PLANAR_RES, Math.round(this.width * this.dpr * this.scale));
+    const rh = Math.max(MIN_PLANAR_RES, Math.round(this.height * this.dpr * this.scale));
     return [rw, rh];
   }
 

@@ -32,11 +32,13 @@ import {
 } from '@warehouse/sim';
 import { objectYaw } from '../fpv/cabMath.js';
 import { parseColor } from '../fpv/boxSink.js';
-import { TILE_M } from '../render/liftGeometry.js';
+import { ISO_PX_PER_M, TILE_M } from '../render/liftGeometry.js';
 import type { Pose } from '../render/motion.js';
 import { MAX_PARTICLES, MAX_SKIDS, type ParticleSystem } from '../render/particles.js';
 import type { Particle, SkidMark } from '../render/types.js';
 import { modelOf } from '../render/vehicles.js';
+
+const M_PER_PX = 1 / ISO_PX_PER_M;
 
 export const SKID_Y_M = 0.008;
 export const PERSISTENT_SKID_Y_M = SKID_Y_M - 0.002;
@@ -57,6 +59,14 @@ export const POINT_LIGHT_DECAY = 1.6;
 export const POINT_LIGHT_MAX_INTENSITY = 8.5;
 export const POINT_LIGHT_BEACON_Y_M = 3.55;
 export const MAX_SHIFT_WEAR = 420;
+
+export interface SemiExhaustSource {
+  dockX: number;
+  cy: number;
+  dx: number;
+  dir: 1 | -1;
+  active: boolean;
+}
 
 export interface Fx3DUpdateOptions {
   /** Map charger pad coordinates (tiles) so busy chargers emit warm floor glow halos. */
@@ -85,6 +95,10 @@ export interface Fx3DUpdateOptions {
   camera?: THREE.Camera;
   /** Optional active crisis target bay coordinates (tiles) for crimson strobe bounce light. */
   crisisBays?: readonly { x: number; y: number; kind?: string }[];
+  /** Optional active semi-truck dock rigs emitting diesel exhaust wisps from stack tips. */
+  rigExhausts?: readonly SemiExhaustSource[];
+  /** Optional sun highlight hex (`0xrrggbb`) for hemisphere-lit smoke puffs. */
+  sunColorHex?: number;
 }
 
 export interface PointLightPoolUpdateOptions {
@@ -433,17 +447,28 @@ function createSoftSmokeTexture(): THREE.CanvasTexture | null {
 
 /**
  * GPU-instanced 3D particle batch combining:
- * - `mesh`: crisp 3D octahedrons for sparks, confetti, and splash droplets
- * - `puffMesh`: soft radial-cloud billboard quads for tire smoke, boost dust, and dock exhaust
+ * - `mesh`: crisp 3D octahedrons for confetti & splash droplets
+ * - `sparkMesh`: additive HDR velocity-stretched streaks (above selective bloom threshold)
+ *   that visibly ricochet off `y = 0` concrete floors
+ * - `puffMesh`: hemisphere-lit soft radial-cloud billboard quads (warm sunlit crest vs cool
+ *   shadowed underside) for tire smoke, boost dust, frost mist, and semi-truck diesel exhaust
  * Matches `ParticleSystem` snapshots (`MAX_PARTICLES` cap).
  */
 export class ParticleBatch3D {
   readonly mesh: THREE.InstancedMesh;
+  readonly sparkMesh: THREE.InstancedMesh;
   readonly puffMesh: THREE.InstancedMesh;
   readonly puffTex: THREE.CanvasTexture | null;
+  readonly puffLitUniforms = {
+    uSunTint: { value: new THREE.Color(0xfff7e6) },
+    uShadowTint: { value: new THREE.Color(0x64748b) },
+  };
   private readonly geo: THREE.BufferGeometry;
   private readonly mat: THREE.MeshBasicMaterial;
   private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private readonly sparkGeo: THREE.BufferGeometry;
+  private readonly sparkMat: THREE.MeshBasicMaterial;
+  private readonly sparkAlphaAttr: THREE.InstancedBufferAttribute;
   private readonly puffGeo: THREE.BufferGeometry;
   private readonly puffMat: THREE.MeshBasicMaterial;
   private readonly puffAlphaAttr: THREE.InstancedBufferAttribute;
@@ -452,7 +477,9 @@ export class ParticleBatch3D {
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
   private readonly qSpin = new THREE.Quaternion();
+  private readonly xAxis = new THREE.Vector3(1, 0, 0);
   private readonly zAxis = new THREE.Vector3(0, 0, 1);
+  private readonly velDir = new THREE.Vector3();
   private readonly e = new THREE.Euler();
   private readonly p = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
@@ -482,6 +509,32 @@ export class ParticleBatch3D {
     this.mesh.visible = false;
     parent.add(this.mesh);
 
+    // Additive HDR velocity-stretched sparks (pushed >1.28 radiance for crisp AgX bloom trails).
+    this.sparkGeo = new THREE.BoxGeometry(1, 0.16, 0.16);
+    this.sparkAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.sparkAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.sparkGeo.setAttribute('instanceAlpha', this.sparkAlphaAttr);
+
+    this.sparkMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    patchInstanceAlphaMaterial(this.sparkMat, 'ff-fx-hdr-spark-alpha');
+
+    this.sparkMesh = new THREE.InstancedMesh(this.sparkGeo, this.sparkMat, this.cap);
+    this.sparkMesh.name = 'particle-hdr-sparks';
+    this.sparkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.sparkMesh.frustumCulled = false;
+    this.sparkMesh.renderOrder = 4;
+    this.sparkMesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.sparkMesh.count = 0;
+    this.sparkMesh.visible = false;
+    parent.add(this.sparkMesh);
+
     this.puffGeo = new THREE.PlaneGeometry(1, 1);
     this.puffAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
     this.puffAlphaAttr.setUsage(THREE.DynamicDrawUsage);
@@ -496,7 +549,41 @@ export class ParticleBatch3D {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    patchInstanceAlphaMaterial(this.puffMat, 'ff-fx-puff-alpha');
+    const litUniforms = this.puffLitUniforms;
+    this.puffMat.customProgramCacheKey = () => 'ff-fx-puff-hemi-v2';
+    this.puffMat.onBeforeCompile = (shader) => {
+      shader.uniforms['uSunTint'] = litUniforms.uSunTint;
+      shader.uniforms['uShadowTint'] = litUniforms.uShadowTint;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float instanceAlpha;\nvarying float vInstanceAlpha;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvInstanceAlpha = instanceAlpha;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          [
+            '#include <common>',
+            'uniform vec3 uSunTint;',
+            'uniform vec3 uShadowTint;',
+            'varying float vInstanceAlpha;',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          [
+            '#ifdef USE_MAP',
+            '  vec2 pLocal = vMapUv * 2.0 - 1.0;',
+            '  float pR2 = dot(pLocal, pLocal);',
+            '  float pZ = sqrt(max(0.0, 1.0 - min(1.0, pR2)));',
+            '  vec3 pNorm = normalize(vec3(pLocal.x * 0.75, pLocal.y * 0.85, pZ + 0.35));',
+            '  float pWrap = clamp(dot(pNorm, normalize(vec3(0.32, 0.86, 0.38))) * 0.5 + 0.52, 0.0, 1.0);',
+            '  vec3 pLit = mix(uShadowTint, uSunTint, smoothstep(0.12, 0.92, pWrap));',
+            '  gl_FragColor.rgb *= mix(vec3(1.0), pLit, 0.55);',
+            '#endif',
+            'gl_FragColor.a *= vInstanceAlpha;',
+            '#include <dithering_fragment>',
+          ].join('\n'),
+        );
+    };
 
     this.puffMesh = new THREE.InstancedMesh(this.puffGeo, this.puffMat, this.cap);
     this.puffMesh.name = 'particle-soft-puffs';
@@ -513,9 +600,44 @@ export class ParticleBatch3D {
     if (this.puffTex) this.puffTex.needsUpdate = true;
   }
 
-  update(particles: readonly Particle[], camera?: THREE.Camera): void {
+  setHemisphereLighting(sunColorHex: number, nightFactor: number): void {
+    const nf = clamp01(nightFactor);
+    this.puffLitUniforms.uSunTint.value.setHex(sunColorHex).lerp(this.c.setHex(0xffffff), 0.32);
+    this.puffLitUniforms.uShadowTint.value.setHex(0x64748b).lerp(this.c.setHex(0x334155), nf * 0.65);
+  }
+
+  update(particles: readonly Particle[], camera?: THREE.Camera, extraPuffs?: readonly Particle[]): void {
     let n = 0;
+    let sn = 0;
     let pn = 0;
+
+    const pushPuff = (pt: Particle, idx: number) => {
+      if (pn >= this.cap) return;
+      const life = Math.max(1, pt.lifeMs);
+      const u = clamp01(pt.ageMs / life);
+      const fade = (1 - u) * (1 - u * 0.35);
+      const a = clamp01(pt.alpha * fade);
+      if (a <= 0.005) return;
+      const diam = Math.max(0.03, pt.size * TILE_M * 2);
+      this.p.set(pt.x * TILE_M, Math.max(0.04, pt.z), pt.y * TILE_M);
+      if (camera) {
+        this.q.copy(camera.quaternion);
+      } else {
+        this.e.set(-Math.PI / 6, Math.PI / 4, 0, 'YXZ');
+        this.q.setFromEuler(this.e);
+      }
+      const spin = pt.ageMs * 0.0014 + idx * 1.1;
+      this.q.multiply(this.qSpin.setFromAxisAngle(this.zAxis, spin));
+      const swell = 1.15 + u * 0.55;
+      this.s.set(diam * swell, diam * swell, 1);
+      this.m.compose(this.p, this.q, this.s);
+      this.puffMesh.setMatrixAt(pn, this.m);
+      const [r, g, b] = parseColor(pt.color);
+      this.puffMesh.setColorAt(pn, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+      this.puffAlphaAttr.setX(pn, a * 0.92);
+      pn++;
+    };
+
     const limit = Math.min(particles.length, this.cap);
     for (let i = 0; i < limit; i++) {
       const pt = particles[i]!;
@@ -526,37 +648,43 @@ export class ParticleBatch3D {
       if (a <= 0.005) continue;
 
       const diam = Math.max(0.03, pt.size * TILE_M * 2);
-      this.p.set(pt.x * TILE_M, Math.max(0.04, pt.z), pt.y * TILE_M);
-
       const isSoftPuff = pt.kind === 'dust' || pt.kind === 'exhaust' || pt.kind === 'puff';
       if (isSoftPuff) {
-        if (camera) {
-          this.q.copy(camera.quaternion);
+        pushPuff(pt, i);
+      } else if (pt.kind === 'spark') {
+        // Velocity-stretched glowing HDR spark with concrete-floor bounce visual near y = 0.
+        const rawY = pt.z;
+        const bouncing = rawY <= 0.09 && pt.vz < 0;
+        const posY = bouncing ? Math.max(0.05, 0.05 + Math.abs(rawY) * 0.45) : Math.max(0.05, rawY);
+        const vxM = pt.vx * TILE_M;
+        const vyM = bouncing ? Math.abs(pt.vz) * 0.55 + 0.65 : pt.vz;
+        const vzM = pt.vy * TILE_M;
+        const speedM = Math.hypot(vxM, vyM, vzM);
+        this.p.set(pt.x * TILE_M, posY, pt.y * TILE_M);
+        if (speedM > 0.05) {
+          this.velDir.set(vxM / speedM, vyM / speedM, vzM / speedM);
+          this.q.setFromUnitVectors(this.xAxis, this.velDir);
         } else {
-          this.e.set(-Math.PI / 6, Math.PI / 4, 0, 'YXZ');
-          this.q.setFromEuler(this.e);
+          this.q.identity();
         }
-        const spin = pt.ageMs * 0.0014 + i * 1.1;
-        this.q.multiply(this.qSpin.setFromAxisAngle(this.zAxis, spin));
-        const swell = 1.15 + u * 0.55;
-        this.s.set(diam * swell, diam * swell, 1);
+        const streakLen = Math.max(diam * 1.4, Math.min(0.62, diam * 1.1 + speedM * 0.075));
+        const streakThick = Math.max(0.022, diam * 0.42);
+        this.s.set(streakLen, streakThick, streakThick);
         this.m.compose(this.p, this.q, this.s);
-        this.puffMesh.setMatrixAt(pn, this.m);
+        this.sparkMesh.setMatrixAt(sn, this.m);
         const [r, g, b] = parseColor(pt.color);
-        this.puffMesh.setColorAt(pn, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
-        this.puffAlphaAttr.setX(pn, a * 0.92);
-        pn++;
+        // Push linear radiance above selective bloom threshold (1.28) for warm spark trails.
+        this.c.setRGB(r, g, b, THREE.SRGBColorSpace).multiplyScalar(1.75);
+        this.sparkMesh.setColorAt(sn, this.c);
+        this.sparkAlphaAttr.setX(sn, clamp01(a * 1.1));
+        sn++;
       } else {
+        this.p.set(pt.x * TILE_M, Math.max(0.04, pt.z), pt.y * TILE_M);
         if (pt.kind === 'confetti') {
           const spin = pt.ageMs * 0.009 + i * 0.7;
           this.e.set(spin * 0.8, spin, spin * 0.45);
           this.q.setFromEuler(this.e);
           this.s.set(diam * 1.15, diam * 0.32, diam * 0.85);
-        } else if (pt.kind === 'spark') {
-          const yaw = objectYaw(Math.atan2(pt.vy, pt.vx));
-          this.e.set(0, yaw, 0);
-          this.q.setFromEuler(this.e);
-          this.s.set(diam * 1.35, diam * 0.72, diam * 0.72);
         } else {
           // Splash droplets: crisp 3D octahedrons.
           const spin = pt.ageMs * 0.003 + i * 1.1;
@@ -574,12 +702,26 @@ export class ParticleBatch3D {
       }
     }
 
+    if (extraPuffs) {
+      for (let i = 0; i < extraPuffs.length && pn < this.cap; i++) {
+        pushPuff(extraPuffs[i]!, limit + i);
+      }
+    }
+
     this.mesh.count = n;
     this.mesh.visible = n > 0;
     if (n > 0) {
       this.mesh.instanceMatrix.needsUpdate = true;
       if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
       this.alphaAttr.needsUpdate = true;
+    }
+
+    this.sparkMesh.count = sn;
+    this.sparkMesh.visible = sn > 0;
+    if (sn > 0) {
+      this.sparkMesh.instanceMatrix.needsUpdate = true;
+      if (this.sparkMesh.instanceColor) this.sparkMesh.instanceColor.needsUpdate = true;
+      this.sparkAlphaAttr.needsUpdate = true;
     }
 
     this.puffMesh.count = pn;
@@ -594,6 +736,8 @@ export class ParticleBatch3D {
   clear(): void {
     this.mesh.count = 0;
     this.mesh.visible = false;
+    this.sparkMesh.count = 0;
+    this.sparkMesh.visible = false;
     this.puffMesh.count = 0;
     this.puffMesh.visible = false;
   }
@@ -603,6 +747,10 @@ export class ParticleBatch3D {
     this.geo.dispose();
     this.mat.dispose();
     this.mesh.dispose();
+    this.sparkMesh.parent?.remove(this.sparkMesh);
+    this.sparkGeo.dispose();
+    this.sparkMat.dispose();
+    this.sparkMesh.dispose();
     this.puffMesh.parent?.remove(this.puffMesh);
     this.puffGeo.dispose();
     this.puffMat.dispose();
@@ -2191,6 +2339,9 @@ export class Fx3DLayer {
   readonly driftBoost: DriftBoostFx3D;
   readonly spotlights: SpotLightPool3D;
   readonly pointLights: PointLightPool3D;
+  private readonly rigExhaustPuffs: Particle[] = [];
+  private rigExhaustEmitAccMs = 0;
+  private rigExhaustSeq = 0;
 
   constructor(scene?: THREE.Scene) {
     this.group.name = 'fx-3d-layer';
@@ -2206,10 +2357,11 @@ export class Fx3DLayer {
     scene?.add(this.group);
   }
 
-  /** Clear persistent shift rubber-wear & wet-trail accumulation (e.g. on map/site rebuild). */
+  /** Clear persistent shift rubber-wear, wet-trail & diesel exhaust accumulation (e.g. on map/site rebuild). */
   clearShiftWear(): void {
     this.persistentSkids.clearShiftWear();
     this.wetTrails.clear();
+    this.rigExhaustPuffs.length = 0;
   }
 
   /** Mark procedural canvas textures dirty after a WebGL context restore. */
@@ -2238,13 +2390,16 @@ export class Fx3DLayer {
     const dtMs = opts?.dtMs ?? 16.67;
 
     if (reducedMotion) {
+      this.rigExhaustPuffs.length = 0;
       this.particles.clear();
       this.skids.clear();
       this.persistentSkids.clearShiftWear();
       this.wetTrails.clear();
       this.driftBoost.clear();
     } else {
-      this.particles.update(particles, opts?.camera);
+      this.stepSemiExhaust(opts?.rigExhausts, dtMs);
+      this.particles.setHemisphereLighting(opts?.sunColorHex ?? 0xfff7e6, nf);
+      this.particles.update(particles, opts?.camera, this.rigExhaustPuffs);
       this.skids.update(skids);
       this.persistentSkids.update(skids);
       this.wetTrails.update(
@@ -2357,7 +2512,56 @@ export class Fx3DLayer {
     });
   }
 
+  private stepSemiExhaust(rigs: readonly SemiExhaustSource[] | undefined, dtMs: number): void {
+    const stepMs = Math.max(0, Math.min(100, Number.isFinite(dtMs) ? dtMs : 16.67));
+    const dtSec = stepMs * 0.001;
+    let write = 0;
+    for (let i = 0; i < this.rigExhaustPuffs.length; i++) {
+      const p = this.rigExhaustPuffs[i]!;
+      p.ageMs += stepMs;
+      if (p.ageMs >= p.lifeMs) continue;
+      p.x += p.vx * dtSec;
+      p.y += p.vy * dtSec;
+      p.z += p.vz * dtSec;
+      p.vz = Math.min(1.6, p.vz + p.gravity * dtSec);
+      this.rigExhaustPuffs[write++] = p;
+    }
+    this.rigExhaustPuffs.length = write;
+
+    if (!rigs || rigs.length === 0) return;
+    this.rigExhaustEmitAccMs += stepMs;
+    if (this.rigExhaustEmitAccMs < 240) return;
+    this.rigExhaustEmitAccMs = 0;
+
+    const stackTopY = 31.6 * M_PER_PX;
+    for (let i = 0; i < rigs.length; i++) {
+      const r = rigs[i]!;
+      if (this.rigExhaustPuffs.length >= 44) break;
+      const seq = ++this.rigExhaustSeq;
+      const side = seq % 2 === 0 ? -0.62 : 0.62;
+      const sx = r.dockX + r.dir * (3.78 + r.dx);
+      const sy = r.cy + side;
+      const activeBoost = r.active ? 1.4 : 0.8;
+      this.rigExhaustPuffs.push({
+        kind: 'exhaust',
+        x: sx,
+        y: sy,
+        z: stackTopY,
+        vx: -r.dir * (0.28 + ((seq * 13) % 7) * 0.04),
+        vy: (((seq * 17) % 9) - 4) * 0.04,
+        vz: 0.72 * activeBoost,
+        gravity: 0.25,
+        size: r.active ? 0.14 : 0.10,
+        ageMs: 0,
+        lifeMs: r.active ? 1350 : 1100,
+        color: r.active ? '#94A3B8' : '#CBD5E1',
+        alpha: r.active ? 0.30 : 0.18,
+      });
+    }
+  }
+
   dispose(): void {
+    this.rigExhaustPuffs.length = 0;
     this.particles.dispose();
     this.skids.dispose();
     this.persistentSkids.dispose();

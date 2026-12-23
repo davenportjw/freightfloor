@@ -317,13 +317,14 @@ describe('MaterialSuite, CabBackdrop, and Fx3DLayer Node safety', () => {
       chargers: [{ x: 2, y: 2 }],
       nowMs: 1200,
     });
-    expect(fx.particles.mesh.count).toBe(1);
+    expect(fx.particles.sparkMesh.count).toBe(1);
     expect(fx.skids.mesh.count).toBe(1);
     expect(fx.headlights.mesh.count).toBe(1);
     expect(fx.beacons.mesh.count).toBeGreaterThanOrEqual(2);
 
     // Under reducedMotion, particles and skids clear while headlights stay active
     fx.update(particles, skids, [vehicle], poses, 0.72, true, { nowMs: 1200 });
+    expect(fx.particles.sparkMesh.count).toBe(0);
     expect(fx.particles.mesh.count).toBe(0);
     expect(fx.skids.mesh.count).toBe(0);
     expect(fx.headlights.mesh.count).toBe(1);

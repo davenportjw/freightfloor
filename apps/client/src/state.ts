@@ -84,6 +84,7 @@ import {
   type FeedNote,
   type FlyoutId,
   type GfxOverride,
+  type GraphicsQuality,
   type HudMode,
   type HudStyle,
   type LeaderboardModalTab,
@@ -156,6 +157,8 @@ import {
   DEFAULT_SOUND_VOLUME,
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
+  GRAPHICS_QUALITY_KEY,
+  GRAPHICS_QUALITY_LEVELS,
   HUD_MINIMAL_KEY,
   HUD_STYLE_KEY,
   POST_FX_KEY,
@@ -165,6 +168,7 @@ import {
   readCameraViewMode,
   readChassisPref,
   readDriveCameraMode,
+  readGraphicsQualityPref,
   readHudMinimal,
   readHudStyle,
   readPostFxPref,
@@ -179,6 +183,7 @@ import {
   saveCameraViewMode,
   saveChassisPref,
   saveDriveCameraMode,
+  saveGraphicsQualityPref,
   saveHudMinimal,
   saveHudStyle,
   savePostFxPref,
@@ -201,6 +206,7 @@ export {
   type DrawerTab,
   type FlyoutId,
   type GfxOverride,
+  type GraphicsQuality,
   type HudStyle,
   type LeaderboardModalTab,
   type UiOverlay,
@@ -249,6 +255,8 @@ export {
   DEFAULT_SOUND_VOLUME,
   defaultContractsCollapsed,
   DRIVE_CAMERA_KEY,
+  GRAPHICS_QUALITY_KEY,
+  GRAPHICS_QUALITY_LEVELS,
   HUD_MINIMAL_KEY,
   HUD_STYLE_KEY,
   POST_FX_KEY,
@@ -258,6 +266,7 @@ export {
   readCameraViewMode,
   readChassisPref,
   readDriveCameraMode,
+  readGraphicsQualityPref,
   readHudMinimal,
   readHudStyle,
   readPostFxPref,
@@ -272,6 +281,7 @@ export {
   saveCameraViewMode,
   saveChassisPref,
   saveDriveCameraMode,
+  saveGraphicsQualityPref,
   saveHudMinimal,
   saveHudStyle,
   savePostFxPref,
@@ -380,6 +390,8 @@ export interface UiState {
   visualFx: boolean;
   /** Bloom & Post-FX pipeline preference (default true). */
   postFx: boolean;
+  /** 3D WebGL graphics quality preset (`low` | `medium` | `high` | `ultra`, default `'high'`). */
+  graphicsQuality: GraphicsQuality;
   /** Procedural Web Audio sound FX toggle (default false — muted by default). */
   soundEnabled: boolean;
   /** Procedural Web Audio master volume (default 0.45, clamped 0..1). */
@@ -565,6 +577,7 @@ export class ClientStore {
     shiftLighting: readShiftLightingPref(),
     visualFx: readVisualFxPref(),
     postFx: readPostFxPref(),
+    graphicsQuality: readGraphicsQualityPref(),
     soundEnabled: readSoundEnabledPref(),
     soundVolume: readSoundVolumePref(),
     gfxOverride: resolveGfxOverride(),
@@ -830,6 +843,20 @@ export class ClientStore {
     this.changed();
   }
 
+  /** 3D WebGL graphics quality preset (`low` | `medium` | `high` | `ultra`; default `'high'`). */
+  graphicsQuality(): GraphicsQuality {
+    const q = this.ui.graphicsQuality;
+    return q === 'low' || q === 'medium' || q === 'ultra' ? q : 'high';
+  }
+
+  setGraphicsQuality(quality: GraphicsQuality): void {
+    const next: GraphicsQuality =
+      quality === 'low' || quality === 'medium' || quality === 'ultra' ? quality : 'high';
+    this.ui.graphicsQuality = next;
+    saveGraphicsQualityPref(next);
+    this.changed();
+  }
+
   /** Procedural Web Audio sound FX toggle (default false — muted by default). */
   isSoundEnabled(): boolean {
     return Boolean(this.ui.soundEnabled);
@@ -865,6 +892,7 @@ export class ClientStore {
       shiftLighting: this.isShiftLightingEnabled(),
       visualFx: this.isVisualFxEnabled(),
       postFx: this.isPostFxEnabled(),
+      graphicsQuality: this.graphicsQuality(),
       soundEnabled: this.isSoundEnabled(),
       soundVolume: this.soundVolume(),
       gfxOverride: this.gfxOverride(),

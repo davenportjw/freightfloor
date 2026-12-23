@@ -45,6 +45,8 @@ import { forkHeightM, isoZ } from '../render/liftGeometry.js';
 import { CARGO_TIER_Z, cargoOffset } from '../render/vehicles.js';
 import { Soundscape } from '../audio/soundscape.js';
 import {
+  readGraphicsQualityPref,
+  readPostFxPref,
   readShiftLightingPref,
   readSoundEnabledPref,
   readSoundVolumePref,
@@ -151,6 +153,8 @@ const presentation = new PresentationState({
   visualSettings: {
     shiftLighting: readShiftLightingPref(),
     visualFx: readVisualFxPref(),
+    postFx: readPostFxPref(),
+    graphicsQuality: readGraphicsQualityPref(),
   },
 });
 const soundscape = new Soundscape({
@@ -181,6 +185,8 @@ if (preferWebGL) {
         visualSettings: {
           shiftLighting: readShiftLightingPref(),
           visualFx: readVisualFxPref(),
+          postFx: readPostFxPref(),
+          graphicsQuality: readGraphicsQualityPref(),
         },
         onSelectVehicle: () => {},
         onClickTile: () => {},

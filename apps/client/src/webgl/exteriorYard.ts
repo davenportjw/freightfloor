@@ -929,9 +929,15 @@ export class ExteriorYard3D {
 
   /**
    * Toggle between outdoor asphalt yard + cutaway walls (Iso) and seamless indoor concrete
-   * apron (Chase/Cab inside `CabBackdrop`), and sync lighting intensities.
+   * apron (Chase/Cab inside `CabBackdrop`), and sync lighting + rain-wet asphalt sheen.
    */
-  update(camRot: number, isIso: boolean, lighting: ShiftLightingState, effNight: number): void {
+  update(
+    camRot: number,
+    isIso: boolean,
+    lighting: ShiftLightingState,
+    effNight: number,
+    rainWetness = 0,
+  ): void {
     const mask = computePerimeterCutaway(camRot, isIso);
     this.lastCutaway = mask;
 
@@ -945,12 +951,14 @@ export class ExteriorYard3D {
     this.wallSides.east.visible = isIso && mask.east;
 
     const env = Math.max(0.25, lighting.envIntensity);
-    this.apronMat.envMapIntensity = env * 0.45;
+    const wet = Math.max(0, Math.min(1, Number.isFinite(rainWetness) ? rainWetness : 0));
+    this.apronMat.roughness = 0.88 - wet * 0.62;
+    this.apronMat.envMapIntensity = env * (0.45 + wet * 1.1);
     this.interiorApronMat.envMapIntensity = env * 0.35;
-    this.satinMat.envMapIntensity = env * 0.95;
-    this.containerMat.envMapIntensity = env * 0.92;
-    this.siloMat.envMapIntensity = env * 1.25;
-    this.metalMat.envMapIntensity = env * 1.35;
+    this.satinMat.envMapIntensity = env * (0.95 + wet * 0.25);
+    this.containerMat.envMapIntensity = env * (0.92 + wet * 0.22);
+    this.siloMat.envMapIntensity = env * (1.25 + wet * 0.2);
+    this.metalMat.envMapIntensity = env * (1.35 + wet * 0.25);
     this.emissiveMat.emissiveIntensity = 1.15 + effNight * 1.95;
   }
 

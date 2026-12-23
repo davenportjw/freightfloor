@@ -530,6 +530,71 @@ export class ChaseCameraRig {
   }
 }
 
+/** Concrete slab expansion-joint spacing (tiles), matching `floorTex.ts` 4-tile slab joints. */
+export const EXPANSION_JOINT_STRIDE_TILES = 4;
+
+export interface ExpansionJointThumpState {
+  lastCellX: number | null;
+  lastCellY: number | null;
+  impulse: number;
+}
+
+export interface ExpansionJointThumpOutput {
+  /** Subtle vertical suspension dip (metres, negative = downward jolt). */
+  dyM: number;
+  /** Subtle camera pitch micro-nod (radians). */
+  pitchRad: number;
+}
+
+/**
+ * Pure tactile concrete expansion-joint suspension thump evaluator for Chase & Cab views.
+ * Triggers a crisp, tiny damped impulse whenever a moving forklift crosses a 4-tile floor slab
+ * seam; strictly returns `{ dyM: 0, pitchRad: 0 }` when disabled, stationary, or reducedMotion.
+ */
+export function stepExpansionJointThump(
+  poseX: number,
+  poseY: number,
+  speed: number,
+  dtMs: number,
+  state: ExpansionJointThumpState,
+  enabled: boolean,
+): ExpansionJointThumpOutput {
+  if (!enabled || !Number.isFinite(poseX) || !Number.isFinite(poseY)) {
+    state.lastCellX = null;
+    state.lastCellY = null;
+    state.impulse = 0;
+    return { dyM: 0, pitchRad: 0 };
+  }
+
+  const cellX = Math.floor(poseX / EXPANSION_JOINT_STRIDE_TILES);
+  const cellY = Math.floor(poseY / EXPANSION_JOINT_STRIDE_TILES);
+  const absSpeed = Number.isFinite(speed) ? Math.abs(speed) : 0;
+
+  if (state.lastCellX !== null && state.lastCellY !== null) {
+    const crossed = cellX !== state.lastCellX || cellY !== state.lastCellY;
+    const teleported =
+      Math.abs(cellX - state.lastCellX) > 2 || Math.abs(cellY - state.lastCellY) > 2;
+    if (crossed && !teleported && absSpeed > 0.75) {
+      const strength = Math.min(1, (absSpeed - 0.5) / 3.8);
+      state.impulse = Math.max(state.impulse, 0.5 + strength * 0.5);
+    }
+  }
+  state.lastCellX = cellX;
+  state.lastCellY = cellY;
+
+  const clampedDt = Math.max(0, Math.min(100, Number.isFinite(dtMs) ? dtMs : 16.67));
+  if (state.impulse > 1e-4) {
+    state.impulse *= Math.exp(-clampedDt / 58);
+  } else {
+    state.impulse = 0;
+  }
+
+  return {
+    dyM: state.impulse > 0 ? -state.impulse * 0.022 : 0,
+    pitchRad: state.impulse > 0 ? -state.impulse * 0.0032 : 0,
+  };
+}
+
 /**
  * Pure state machine driving smooth transitions across orthographic isometric view (`'iso'`, 0),
  * over-the-shoulder 3/4 Chase view (`'chase'`, 0.5), and first-person Cab view (`'cab'`, 1).

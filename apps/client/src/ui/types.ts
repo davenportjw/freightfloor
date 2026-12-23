@@ -88,11 +88,15 @@ export type HudStyle = 'arcade' | 'dispatch';
 /** Optional URL query renderer override (`?gfx=2d` or `?gfx=3d`). */
 export type GfxOverride = '2d' | '3d' | null;
 
+/** 3D WebGL graphics quality preset (`low` | `medium` | `high` | `ultra`). */
+export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
+
 /** User-configurable visuals & audio preferences persisted locally. */
 export interface VisualPrefs {
   shiftLighting: boolean;
   visualFx: boolean;
   postFx: boolean;
+  graphicsQuality: GraphicsQuality;
   soundEnabled: boolean;
   soundVolume: number;
   gfxOverride: GfxOverride;
