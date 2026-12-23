@@ -44,7 +44,7 @@ export interface PipRect {
   h: number;
 }
 
-/** Rounded label pill centred at screen `(sx, sy)`. */
+/** Rounded label pill centred at screen `(sx, sy)` with optional crisp rim stroke. */
 export function drawPill(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -52,13 +52,19 @@ export function drawPill(
   sy: number,
   bg: string,
   fg = '#fff',
+  stroke?: string,
 ): void {
   ctx.font = '700 12px Inter, -apple-system, sans-serif';
-  const w = ctx.measureText(text).width + 12;
+  const w = ctx.measureText(text).width + 14;
   ctx.fillStyle = bg;
   ctx.beginPath();
   ctx.roundRect(sx - w / 2, sy - 10, w, 20, 7);
   ctx.fill();
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
   ctx.fillStyle = fg;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -238,8 +244,8 @@ export function drawCalloutStack(ctx: CanvasRenderingContext2D, opts: CalloutSta
       ctx.fillStyle = calloutColor(c.tone);
       ctx.fillText(c.text, ax, y);
     } else {
-      ctx.globalAlpha = Math.max(0, 1 - k * k);
-      drawPill(ctx, c.text, ax, y, calloutColor(c.tone));
+      ctx.globalAlpha = k < 0.68 ? 0.96 : Math.max(0, 0.96 * (1 - (k - 0.68) / 0.32));
+      drawPill(ctx, c.text, ax, y, calloutColor(c.tone), '#FFFFFF', 'rgba(255,255,255,0.92)');
     }
   });
   ctx.restore();

@@ -6,6 +6,9 @@ import {
   computeOrderFreshness,
   createWorld,
   deliver,
+  DRIFT_BOOST_COOLDOWN_MIN,
+  DRIFT_BOOST_MIN_CHARGE,
+  DRIFT_BOOST_MIN_YAW_RAD,
   DRIFT_CAPACITOR_BATTERY,
   dropPalletOnCollision,
   FRAGILE_LIVE_SWAY_CAP,
@@ -437,7 +440,7 @@ describe('4 Rule-Bending Skill Cards', () => {
 });
 
 describe('Pack A: Arcade-Lite Driving & Weight physics', () => {
-  it('Corner-Exit Drift Surge ("Apex Kick"): charges on fast slip cornering, scales by chassis, fires on exit, and stays pure under predictOnly', () => {
+  it('Corner-Exit Drift Surge ("Apex Kick"): requires sustained >=45deg turn & clean straight exit, enforces cooldown, never farms battery on slalom, and stays pure under predictOnly', () => {
     const runCorner = (chassis: 'counterbalance' | 'reach' | 'speedster', steps: number) => {
       const { w, v } = freshHuman(8301);
       setDriverChassis(w, v, chassis);
@@ -461,25 +464,34 @@ describe('Pack A: Arcade-Lite Driving & Weight physics', () => {
     const cb = runCorner('counterbalance', 10);
     const sp = runCorner('speedster', 10);
     const rc = runCorner('reach', 10);
-    expect(cb.charge).toBeGreaterThan(0.45);
+    expect(cb.charge).toBeGreaterThan(DRIFT_BOOST_MIN_CHARGE);
     expect(sp.charge).toBeGreaterThan(cb.charge);
     expect(rc.charge).toBeGreaterThan(sp.charge);
 
-    // Straightening out fires Apex Kick: resets charge, boosts speed/liftBoostUntil, +1.5% battery, emits drift_boost.
+    // Straightening out after a sustained >= 45deg turn fires Apex Kick torque surge (no free battery handout).
     const boosts = collect(cb.w, 'drift_boost');
     const batBefore = cb.v.battery;
     stepHuman(cb.w, cb.v, { up: true, down: false, left: false, right: false }, 0.05);
     expect(getVehicleDriftCharge(cb.v)).toBe(0);
     expect(boosts).toHaveLength(1);
     expect(boosts[0]).toMatchObject({ kind: 'drift_boost', vid: cb.v.id });
-    expect((boosts[0] as SimEvent & { charge: number }).charge).toBeGreaterThanOrEqual(0.45);
+    expect((boosts[0] as SimEvent & { charge: number }).charge).toBeGreaterThanOrEqual(DRIFT_BOOST_MIN_CHARGE);
     expect(cb.v.liftBoostUntil).toBeGreaterThanOrEqual(cb.w.t + 0.35);
-    expect(cb.v.battery).toBeGreaterThan(batBefore + 1.3);
+    expect(cb.v.battery).toBeLessThanOrEqual(batBefore);
 
-    // Countersteering opposite driftSign also triggers Apex Kick cleanly (single sub-step resets charge to 0).
+    // Cooldown prevents re-charging immediately after a kick.
+    for (let i = 0; i < 10; i++) {
+      cb.v.px = 25.5;
+      cb.v.py = BASE_HWY_Y[1]! + 0.5;
+      stepHuman(cb.w, cb.v, { up: true, down: false, left: false, right: true }, 0.05);
+      cb.w.t = Math.round((cb.w.t + 0.05) * 100) / 100;
+    }
+    expect(getVehicleDriftCharge(cb.v)).toBe(0);
+
+    // Snapping straight into the opposite direction (slalom flip) clears drift charge without firing a kick.
     const counterBoosts = collect(rc.w, 'drift_boost');
-    stepHuman(rc.w, rc.v, { up: true, down: false, left: true, right: false }, 0.02);
-    expect(counterBoosts).toHaveLength(1);
+    stepHuman(rc.w, rc.v, { up: true, down: false, left: true, right: false }, 0.05);
+    expect(counterBoosts).toHaveLength(0);
     expect(getVehicleDriftCharge(rc.v)).toBe(0);
 
     // predictOnly NEVER mutates battery/liftBoostUntil or emits events on drift exit.
@@ -492,6 +504,76 @@ describe('Pack A: Arcade-Lite Driving & Weight physics', () => {
     expect(predBoosts).toHaveLength(0);
     expect(sp.v.liftBoostUntil).toBe(predLift);
     expect(sp.v.battery).toBeLessThanOrEqual(predBat);
+    expect(DRIFT_BOOST_COOLDOWN_MIN).toBeGreaterThanOrEqual(2.5);
+    expect(DRIFT_BOOST_MIN_YAW_RAD).toBeGreaterThanOrEqual(0.75);
+  });
+
+  it('Anti-slalom regression: 60s of continuous weaving drains battery strictly below start across all 3 chassis', () => {
+    for (const chassis of ['counterbalance', 'reach', 'speedster'] as const) {
+      const { w, v } = freshHuman(8390);
+      setDriverChassis(w, v, chassis);
+      const y = BASE_HWY_Y[1]!;
+      v.px = 25.5;
+      v.py = y + 0.5;
+      v.tile = { x: 25, y };
+      v.angle = 0;
+      v.speedNow = 3.2;
+      v.battery = 50;
+      const kicks = collect(w, 'drift_boost');
+
+      for (let step = 0; step < 1200; step++) {
+        // Alternate A/D every 0.6s (12 steps at 0.05s) while pinned on highway
+        const right = Math.floor(step / 12) % 2 === 0;
+        v.px = 25.5;
+        v.py = y + 0.5;
+        v.tile = { x: 25, y };
+        stepHuman(w, v, { up: true, down: false, left: !right, right }, 0.05);
+        w.t = Math.round((w.t + 0.05) * 100) / 100;
+      }
+      expect(v.battery).toBeLessThan(45);
+      expect(kicks.length).toBeLessThanOrEqual(2);
+    }
+
+    // Free-moving 30s slalom on the real den-1 map also ends strictly below starting battery.
+    const { w: wf, v: vf } = freshHuman(8391);
+    const hy = BASE_HWY_Y[1]!;
+    vf.px = 12.5;
+    vf.py = hy + 0.5;
+    vf.tile = { x: 12, y: hy };
+    vf.angle = 0;
+    vf.battery = 50;
+    const freeKicks = collect(wf, 'drift_boost');
+    for (let step = 0; step < 600; step++) {
+      const phase = step % 14;
+      const left = phase < 6;
+      const right = phase >= 7 && phase < 13;
+      stepHuman(wf, vf, { up: true, down: false, left, right }, 0.05);
+      wf.t = Math.round((wf.t + 0.05) * 100) / 100;
+    }
+    expect(vf.battery).toBeLessThan(50);
+    expect(freeKicks.length).toBeLessThanOrEqual(5);
+  });
+
+  it('Client prediction mirrors spill hydroplane grip/slip cleanly without mutating skids or emitting server events', () => {
+    const { w, v } = freshHuman(8392);
+    const y = BASE_HWY_Y[1]!;
+    const h = spawnHazard(w, { x: 20, y })!;
+    expect(h).toBeTruthy();
+    v.px = 19.9;
+    v.py = y + 0.5;
+    v.tile = { x: 19, y };
+    v.angle = 0;
+    v.speedNow = 3.2;
+    const hydros = collect(w, 'hydroplane');
+
+    stepHuman(w, v, { up: true, down: false, left: false, right: false }, 0.05, undefined, {
+      predictOnly: true,
+    });
+    expect(isVehicleHydroplaning(w, v)).toBe(true);
+    expect(Math.abs(getVehicleSlipVel(v))).toBeGreaterThan(1.0);
+    expect(v.skids ?? 0).toBe(0);
+    expect(v.hzSeen.has(h.id)).toBe(false);
+    expect(hydros).toHaveLength(0);
   });
 
   it('Recoverable Spill Hydroplaning: retains speed + slip kick, emits hydroplane_save on clean recovery, penalizes wall crash, and leaves Trials unchanged', () => {

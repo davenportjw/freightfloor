@@ -50,7 +50,9 @@ export const SPOTLIGHT_MAX_INTENSITY = 28;
 export const MAX_POOL_POINT_LIGHTS = 3;
 export const POINT_LIGHT_MIN_NIGHT_FACTOR = 0.2;
 export const POINT_LIGHT_DISTANCE_M = 10.5;
-export const POINT_LIGHT_MAX_INTENSITY = 11;
+export const POINT_LIGHT_DECAY = 1.6;
+export const POINT_LIGHT_MAX_INTENSITY = 8.5;
+export const POINT_LIGHT_BEACON_Y_M = 3.55;
 export const MAX_SHIFT_WEAR = 420;
 
 export interface Fx3DUpdateOptions {
@@ -76,6 +78,8 @@ export interface Fx3DUpdateOptions {
   isBrownout?: boolean;
   /** Frame delta (ms) used for angular cornering drift detection (defaults to `16.67` ms). */
   dtMs?: number;
+  /** Optional active camera for billboarding soft radial smoke/dust puffs cleanly in Chase/Cab/Iso. */
+  camera?: THREE.Camera;
   /** Optional active crisis target bay coordinates (tiles) for crimson strobe bounce light. */
   crisisBays?: readonly { x: number; y: number; kind?: string }[];
 }
@@ -392,19 +396,60 @@ function createVelocityRibbonTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
+/** Procedural 64×64 soft multi-lobe cloud puff texture for tire smoke, boost dust, and dock exhaust. */
+function createSoftSmokeTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const N = 64;
+  const cv = document.createElement('canvas');
+  cv.width = N;
+  cv.height = N;
+  const g = cv.getContext('2d');
+  if (g) {
+    g.clearRect(0, 0, N, N);
+    const lobes: ReadonlyArray<[number, number, number, number]> = [
+      [N * 0.5, N * 0.5, N * 0.44, 0.72],
+      [N * 0.38, N * 0.46, N * 0.30, 0.48],
+      [N * 0.62, N * 0.48, N * 0.28, 0.45],
+      [N * 0.5, N * 0.38, N * 0.26, 0.40],
+    ];
+    for (const [cx, cy, r, a] of lobes) {
+      const grad = g.createRadialGradient(cx, cy, 0, cx, cy, r);
+      grad.addColorStop(0.0, `rgba(255,255,255,${a})`);
+      grad.addColorStop(0.45, `rgba(255,255,255,${(a * 0.52).toFixed(3)})`);
+      grad.addColorStop(0.78, `rgba(255,255,255,${(a * 0.14).toFixed(3)})`);
+      grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, N, N);
+    }
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /**
- * GPU-instanced 3D particle batch (octahedron particles with per-instance colour & alpha).
+ * GPU-instanced 3D particle batch combining:
+ * - `mesh`: crisp 3D octahedrons for sparks, confetti, and splash droplets
+ * - `puffMesh`: soft radial-cloud billboard quads for tire smoke, boost dust, and dock exhaust
  * Matches `ParticleSystem` snapshots (`MAX_PARTICLES` cap).
  */
 export class ParticleBatch3D {
   readonly mesh: THREE.InstancedMesh;
+  readonly puffMesh: THREE.InstancedMesh;
+  readonly puffTex: THREE.CanvasTexture | null;
   private readonly geo: THREE.BufferGeometry;
   private readonly mat: THREE.MeshBasicMaterial;
   private readonly alphaAttr: THREE.InstancedBufferAttribute;
+  private readonly puffGeo: THREE.BufferGeometry;
+  private readonly puffMat: THREE.MeshBasicMaterial;
+  private readonly puffAlphaAttr: THREE.InstancedBufferAttribute;
   private readonly cap: number;
 
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
+  private readonly qSpin = new THREE.Quaternion();
+  private readonly zAxis = new THREE.Vector3(0, 0, 1);
   private readonly e = new THREE.Euler();
   private readonly p = new THREE.Vector3();
   private readonly s = new THREE.Vector3();
@@ -433,10 +478,41 @@ export class ParticleBatch3D {
     this.mesh.count = 0;
     this.mesh.visible = false;
     parent.add(this.mesh);
+
+    this.puffGeo = new THREE.PlaneGeometry(1, 1);
+    this.puffAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.cap), 1);
+    this.puffAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.puffGeo.setAttribute('instanceAlpha', this.puffAlphaAttr);
+
+    this.puffTex = createSoftSmokeTexture();
+    this.puffMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      map: this.puffTex,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    patchInstanceAlphaMaterial(this.puffMat, 'ff-fx-puff-alpha');
+
+    this.puffMesh = new THREE.InstancedMesh(this.puffGeo, this.puffMat, this.cap);
+    this.puffMesh.name = 'particle-soft-puffs';
+    this.puffMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.puffMesh.frustumCulled = false;
+    this.puffMesh.renderOrder = 3;
+    this.puffMesh.setColorAt(0, this.c.set(1, 1, 1));
+    this.puffMesh.count = 0;
+    this.puffMesh.visible = false;
+    parent.add(this.puffMesh);
   }
 
-  update(particles: readonly Particle[]): void {
+  refreshTextures(): void {
+    if (this.puffTex) this.puffTex.needsUpdate = true;
+  }
+
+  update(particles: readonly Particle[], camera?: THREE.Camera): void {
     let n = 0;
+    let pn = 0;
     const limit = Math.min(particles.length, this.cap);
     for (let i = 0; i < limit; i++) {
       const pt = particles[i]!;
@@ -447,33 +523,52 @@ export class ParticleBatch3D {
       if (a <= 0.005) continue;
 
       const diam = Math.max(0.03, pt.size * TILE_M * 2);
-      this.p.set(pt.x * TILE_M, Math.max(0.03, pt.z), pt.y * TILE_M);
+      this.p.set(pt.x * TILE_M, Math.max(0.04, pt.z), pt.y * TILE_M);
 
-      if (pt.kind === 'confetti') {
-        const spin = pt.ageMs * 0.009 + i * 0.7;
-        this.e.set(spin * 0.8, spin, spin * 0.45);
-        this.q.setFromEuler(this.e);
-        this.s.set(diam * 1.15, diam * 0.32, diam * 0.85);
-      } else if (pt.kind === 'spark') {
-        const yaw = objectYaw(Math.atan2(pt.vy, pt.vx));
-        this.e.set(0, yaw, 0);
-        this.q.setFromEuler(this.e);
-        this.s.set(diam * 1.35, diam * 0.72, diam * 0.72);
+      const isSoftPuff = pt.kind === 'dust' || pt.kind === 'exhaust' || pt.kind === 'puff';
+      if (isSoftPuff) {
+        if (camera) {
+          this.q.copy(camera.quaternion);
+        } else {
+          this.e.set(-Math.PI / 6, Math.PI / 4, 0, 'YXZ');
+          this.q.setFromEuler(this.e);
+        }
+        const spin = pt.ageMs * 0.0014 + i * 1.1;
+        this.q.multiply(this.qSpin.setFromAxisAngle(this.zAxis, spin));
+        const swell = 1.15 + u * 0.55;
+        this.s.set(diam * swell, diam * swell, 1);
+        this.m.compose(this.p, this.q, this.s);
+        this.puffMesh.setMatrixAt(pn, this.m);
+        const [r, g, b] = parseColor(pt.color);
+        this.puffMesh.setColorAt(pn, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+        this.puffAlphaAttr.setX(pn, a * 0.92);
+        pn++;
       } else {
-        // Dust, exhaust, puff, splash: soft volumetric octahedron rotating gently.
-        const spin = pt.ageMs * 0.002 + i * 1.1;
-        this.e.set(spin * 0.4, spin, 0);
-        this.q.setFromEuler(this.e);
-        const swell = pt.kind === 'dust' || pt.kind === 'exhaust' || pt.kind === 'puff' ? 1 + u * 0.35 : 1;
-        this.s.set(diam * swell, diam * swell * 0.82, diam * swell);
-      }
+        if (pt.kind === 'confetti') {
+          const spin = pt.ageMs * 0.009 + i * 0.7;
+          this.e.set(spin * 0.8, spin, spin * 0.45);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam * 1.15, diam * 0.32, diam * 0.85);
+        } else if (pt.kind === 'spark') {
+          const yaw = objectYaw(Math.atan2(pt.vy, pt.vx));
+          this.e.set(0, yaw, 0);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam * 1.35, diam * 0.72, diam * 0.72);
+        } else {
+          // Splash droplets: crisp 3D octahedrons.
+          const spin = pt.ageMs * 0.003 + i * 1.1;
+          this.e.set(spin * 0.4, spin, 0);
+          this.q.setFromEuler(this.e);
+          this.s.set(diam, diam * 0.85, diam);
+        }
 
-      this.m.compose(this.p, this.q, this.s);
-      this.mesh.setMatrixAt(n, this.m);
-      const [r, g, b] = parseColor(pt.color);
-      this.mesh.setColorAt(n, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
-      this.alphaAttr.setX(n, a);
-      n++;
+        this.m.compose(this.p, this.q, this.s);
+        this.mesh.setMatrixAt(n, this.m);
+        const [r, g, b] = parseColor(pt.color);
+        this.mesh.setColorAt(n, this.c.setRGB(r, g, b, THREE.SRGBColorSpace));
+        this.alphaAttr.setX(n, a);
+        n++;
+      }
     }
 
     this.mesh.count = n;
@@ -483,11 +578,21 @@ export class ParticleBatch3D {
       if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
       this.alphaAttr.needsUpdate = true;
     }
+
+    this.puffMesh.count = pn;
+    this.puffMesh.visible = pn > 0;
+    if (pn > 0) {
+      this.puffMesh.instanceMatrix.needsUpdate = true;
+      if (this.puffMesh.instanceColor) this.puffMesh.instanceColor.needsUpdate = true;
+      this.puffAlphaAttr.needsUpdate = true;
+    }
   }
 
   clear(): void {
     this.mesh.count = 0;
     this.mesh.visible = false;
+    this.puffMesh.count = 0;
+    this.puffMesh.visible = false;
   }
 
   dispose(): void {
@@ -495,6 +600,11 @@ export class ParticleBatch3D {
     this.geo.dispose();
     this.mat.dispose();
     this.mesh.dispose();
+    this.puffMesh.parent?.remove(this.puffMesh);
+    this.puffGeo.dispose();
+    this.puffMat.dispose();
+    this.puffTex?.dispose();
+    this.puffMesh.dispose();
   }
 }
 
@@ -1048,9 +1158,11 @@ export class PointLightPool3D {
 
     const list: THREE.PointLight[] = [];
     for (let i = 0; i < this.maxLights; i++) {
-      const light = new THREE.PointLight(0xf59e0b, 0, POINT_LIGHT_DISTANCE_M, 2);
+      // Keep every pooled PointLight permanently `visible = true` and modulate `intensity` to 0
+      // when inactive so Three.js NEVER recompiles lit material shaders mid-frame.
+      const light = new THREE.PointLight(0xf59e0b, 0, POINT_LIGHT_DISTANCE_M, POINT_LIGHT_DECAY);
       light.castShadow = false;
-      light.visible = false;
+      light.visible = true;
       light.name = `warehouse-point-${i}`;
       this.group.add(light);
       list.push(light);
@@ -1124,14 +1236,12 @@ export class PointLightPool3D {
         const bx = heroPose.x + Math.cos(heroPose.a) * bxOff;
         const by = heroPose.y + Math.sin(heroPose.a) * bxOff;
         const pulse = reducedMotion ? 0.86 : 0.66 + 0.34 * Math.sin(nowMs * 0.0078);
-        l0.position.set(bx * TILE_M, 2.65, by * TILE_M);
+        l0.position.set(bx * TILE_M, POINT_LIGHT_BEACON_Y_M, by * TILE_M);
         l0.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
         l0.intensity = baseIntensity * pulse;
-        l0.visible = true;
         activeCount++;
       } else {
         l0.intensity = 0;
-        l0.visible = false;
       }
     }
 
@@ -1152,10 +1262,9 @@ export class PointLightPool3D {
           }
         }
         const strobe = reducedMotion ? 0.85 : 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(nowMs * 0.014));
-        l1.position.set((best.x + 0.5) * TILE_M, 2.65, (best.y + 0.5) * TILE_M);
+        l1.position.set((best.x + 0.5) * TILE_M, 2.85, (best.y + 0.5) * TILE_M);
         l1.color.setHex(best.kind === 'brownout' ? 0xf59e0b : 0xef4444);
-        l1.intensity = baseIntensity * 0.95 * strobe;
-        l1.visible = true;
+        l1.intensity = baseIntensity * 0.92 * strobe;
         activeCount++;
         placed = true;
       }
@@ -1193,10 +1302,9 @@ export class PointLightPool3D {
           const pulse = reducedMotion
             ? 0.82
             : 0.72 + 0.28 * Math.sin(nowMs * 0.0052 + 0.7);
-          l1.position.set((chosen.x + 0.5) * TILE_M, 1.75, (chosen.y + 0.5) * TILE_M);
+          l1.position.set((chosen.x + 0.5) * TILE_M, 1.85, (chosen.y + 0.5) * TILE_M);
           l1.color.setHex(isBusy ? 0xfacc15 : 0x4ade80);
-          l1.intensity = baseIntensity * (isBusy ? 0.88 : 0.56) * pulse;
-          l1.visible = true;
+          l1.intensity = baseIntensity * (isBusy ? 0.85 : 0.55) * pulse;
           activeCount++;
           placed = true;
         }
@@ -1204,7 +1312,6 @@ export class PointLightPool3D {
 
       if (!placed) {
         l1.intensity = 0;
-        l1.visible = false;
       }
     }
 
@@ -1238,14 +1345,12 @@ export class PointLightPool3D {
         const bx = bestRivalPose.x + Math.cos(bestRivalPose.a) * bxOff;
         const by = bestRivalPose.y + Math.sin(bestRivalPose.a) * bxOff;
         const pulse = reducedMotion ? 0.76 : 0.6 + 0.4 * Math.sin(nowMs * 0.0074 + 2.1);
-        l2.position.set(bx * TILE_M, 2.65, by * TILE_M);
+        l2.position.set(bx * TILE_M, POINT_LIGHT_BEACON_Y_M, by * TILE_M);
         l2.color.setHex(stunned ? 0xef4444 : 0xf59e0b);
-        l2.intensity = baseIntensity * 0.76 * pulse;
-        l2.visible = true;
+        l2.intensity = baseIntensity * 0.74 * pulse;
         activeCount++;
       } else {
         l2.intensity = 0;
-        l2.visible = false;
       }
     }
 
@@ -1258,7 +1363,6 @@ export class PointLightPool3D {
     for (let i = 0; i < this.lights.length; i++) {
       const light = this.lights[i]!;
       light.intensity = 0;
-      light.visible = false;
     }
   }
 
@@ -1906,6 +2010,7 @@ export class Fx3DLayer {
     const bcMat = this.beacons.mesh.material as THREE.MeshBasicMaterial;
     if (bcMat.map) bcMat.map.needsUpdate = true;
     if (this.beacons.radialTex) this.beacons.radialTex.needsUpdate = true;
+    this.particles.refreshTextures();
     this.driftBoost.refreshTextures();
   }
 
@@ -1929,7 +2034,7 @@ export class Fx3DLayer {
       this.persistentSkids.clearShiftWear();
       this.driftBoost.clear();
     } else {
-      this.particles.update(particles);
+      this.particles.update(particles, opts?.camera);
       this.skids.update(skids);
       this.persistentSkids.update(skids);
       this.driftBoost.update(vehicles, poses, dtMs, false, { world: opts?.world, worldT });

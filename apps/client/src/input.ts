@@ -16,6 +16,7 @@
  */
 import type { AckMessage, InputMessage } from '@warehouse/protocol';
 import {
+  clearVehicleHydroplaneIfStopped,
   MAX_HUMAN_STEP_DT,
   setVehicleSlipVel,
   stepHuman,
@@ -114,6 +115,9 @@ export function reconcilePredictedVehicle(
     setVehicleSlipVel(v, slip);
   } else {
     setVehicleSlipVel(v, 0);
+    if (Math.abs(v.speedNow ?? 0) < 0.05) {
+      clearVehicleHydroplaneIfStopped(v);
+    }
   }
 
   // Rewind live stack sway state to authoritative ack before replaying pending frames so

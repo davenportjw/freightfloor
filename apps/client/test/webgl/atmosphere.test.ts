@@ -27,8 +27,11 @@ import {
   Fx3DLayer,
   MAX_POOL_POINT_LIGHTS,
   MAX_SHIFT_WEAR,
+  ParticleBatch3D,
   PERSISTENT_SKID_Y_M,
   PersistentSkidBatch3D,
+  POINT_LIGHT_BEACON_Y_M,
+  POINT_LIGHT_DECAY,
   POINT_LIGHT_DISTANCE_M,
   PointLightPool3D,
   SKID_Y_M,
@@ -251,20 +254,21 @@ describe('StripCurtainLayer3D & findColdCurtainDoorways (interactive PVC strip c
 });
 
 describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
-  it('PointLightPool3D enforces max 3 lights, zero midday/disabled activation, and twilight/brownout bounce slots', () => {
+  it('PointLightPool3D enforces max 3 lights, keeps visible=true (zero shader recompiles), elevates beacons clear of cab, and scales twilight/brownout bounce', () => {
     expect(computePointLightIntensity(0, false)).toBe(0);
     expect(computePointLightIntensity(0.19, false)).toBe(0);
     expect(computePointLightIntensity(0.2, false)).toBeGreaterThan(0);
     expect(computePointLightIntensity(0.72, false)).toBeGreaterThan(computePointLightIntensity(0.2, false));
-    expect(computePointLightIntensity(0, true)).toBeGreaterThan(5);
+    expect(computePointLightIntensity(0, true)).toBeGreaterThan(3.5);
 
     const scene = new THREE.Scene();
     const pool = new PointLightPool3D(scene, 9);
     expect(pool.lights).toHaveLength(MAX_POOL_POINT_LIGHTS);
     for (const l of pool.lights) {
-      expect(l.decay).toBe(2);
+      expect(l.decay).toBeCloseTo(POINT_LIGHT_DECAY, 6);
       expect(l.distance).toBeCloseTo(POINT_LIGHT_DISTANCE_M, 6);
       expect(l.castShadow).toBe(false);
+      expect(l.visible).toBe(true);
     }
 
     const hero = makeVehicle('hero', 12, 10, { speedNow: 3.0 });
@@ -276,17 +280,17 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
     const chargers = [{ x: 14, y: 14 }];
     const crisisBays = [{ x: 20, y: 12, kind: 'rush' }];
 
-    // Bright midday: strictly 0 active lights, intensity = 0, visible = false
+    // Bright midday: strictly 0 active lights, intensity = 0, visible remains true (no shader recompile)
     expect(
       pool.update([hero, rival], poses, 0.05, { myVid: 'hero', chargers, crisisBays, nowMs: 500 }),
     ).toBe(0);
     expect(pool.activeCount()).toBe(0);
     for (const l of pool.lights) {
       expect(l.intensity).toBe(0);
-      expect(l.visible).toBe(false);
+      expect(l.visible).toBe(true);
     }
 
-    // Midday brownout activates all 3 slots: hero beacon, crisis strobe, nearest rival beacon
+    // Midday brownout activates all 3 slots: elevated hero beacon, crisis strobe, nearest rival beacon
     expect(
       pool.update([hero, rival], poses, 0.05, {
         myVid: 'hero',
@@ -301,6 +305,7 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
       expect(l.visible).toBe(true);
       expect(l.intensity).toBeGreaterThan(0);
     }
+    expect(pool.lights[0]!.position.y).toBeCloseTo(POINT_LIGHT_BEACON_Y_M, 6);
     expect(pool.lights[1]!.color.getHex()).toBe(0xef4444); // crimson crisis strobe
 
     // Twilight without crisis falls back slot 1 to charger pad (emerald standby / amber busy)
@@ -309,7 +314,7 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
     ).toBe(3);
     expect(pool.lights[1]!.color.getHex()).toBe(0x4ade80);
 
-    // Explicitly disabled turns all lights off
+    // Explicitly disabled drives intensity to 0 while keeping visible=true
     expect(
       pool.update([hero, rival], poses, 0.85, {
         myVid: 'hero',
@@ -320,11 +325,76 @@ describe('PointLightPool3D, PersistentSkidBatch3D, and DriftBoostFx3D', () => {
     ).toBe(0);
     for (const l of pool.lights) {
       expect(l.intensity).toBe(0);
-      expect(l.visible).toBe(false);
+      expect(l.visible).toBe(true);
     }
 
     pool.dispose();
     expect(pool.group.parent).toBeNull();
+  });
+
+  it('ParticleBatch3D routes dust/puff/exhaust to soft billboard puffMesh and sparks/confetti/splash to octahedron mesh', () => {
+    const scene = new THREE.Scene();
+    const batch = new ParticleBatch3D(scene, 32);
+    const cam = new THREE.PerspectiveCamera(58, 16 / 9, 0.1, 100);
+    batch.update(
+      [
+        {
+          kind: 'puff',
+          x: 5,
+          y: 5,
+          z: 0.2,
+          vx: 0.1,
+          vy: 0,
+          vz: 0.2,
+          gravity: 0,
+          size: 0.12,
+          ageMs: 50,
+          lifeMs: 500,
+          color: '#E2E8F0',
+          alpha: 0.45,
+        },
+        {
+          kind: 'dust',
+          x: 5.2,
+          y: 5,
+          z: 0.15,
+          vx: -0.2,
+          vy: 0,
+          vz: 0.1,
+          gravity: 0,
+          size: 0.1,
+          ageMs: 50,
+          lifeMs: 500,
+          color: '#CBD5E1',
+          alpha: 0.4,
+        },
+        {
+          kind: 'spark',
+          x: 5.5,
+          y: 5,
+          z: 0.4,
+          vx: 1.5,
+          vy: 0.5,
+          vz: 0.8,
+          gravity: -6,
+          size: 0.06,
+          ageMs: 50,
+          lifeMs: 400,
+          color: '#F59E0B',
+          alpha: 0.9,
+        },
+      ],
+      cam,
+    );
+    expect(batch.puffMesh.count).toBe(2);
+    expect(batch.puffMesh.visible).toBe(true);
+    expect(batch.mesh.count).toBe(1);
+    expect(batch.mesh.visible).toBe(true);
+    batch.clear();
+    expect(batch.puffMesh.count).toBe(0);
+    expect(batch.mesh.count).toBe(0);
+    batch.dispose();
+    expect(batch.puffMesh.parent).toBeNull();
   });
 
   it('PersistentSkidBatch3D records low-alpha shift wear at SKID_Y_M - 0.002, caps at 420, deduplicates, and clears cleanly', () => {

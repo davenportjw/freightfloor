@@ -1883,6 +1883,7 @@ export class UnifiedWebGLRenderer {
           isBrownout,
           world,
           worldT: world.t,
+          camera: this.activeCamera,
           myVid: opts.myVid ?? null,
           spotLightsEnabled: frame.visualSettings.visualFx,
           ...(headlightOpacityOverride !== undefined ? { headlightOpacityOverride } : {}),

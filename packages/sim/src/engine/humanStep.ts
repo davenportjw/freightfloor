@@ -65,10 +65,13 @@ interface DrivingFeelState {
   lastScrapeAt: number;
   driftCharge: number;
   driftSign: number;
+  driftAccumYaw: number;
+  driftCooldownUntil: number;
   hydroplaneUntil: number;
   hydroplaneHazardId: number | null;
   hydroplaneDropsAtStart: number;
   hydroplaneIncidentsAtStart: number;
+  predictedHydroplaneIds: Set<number>;
   swayPeak: number;
   lastBumpAt: number;
 }
@@ -83,10 +86,13 @@ function feelStateOf(v: Vehicle): DrivingFeelState {
       lastScrapeAt: -Infinity,
       driftCharge: 0,
       driftSign: 0,
+      driftAccumYaw: 0,
+      driftCooldownUntil: -Infinity,
       hydroplaneUntil: -Infinity,
       hydroplaneHazardId: null,
       hydroplaneDropsAtStart: 0,
       hydroplaneIncidentsAtStart: 0,
+      predictedHydroplaneIds: new Set<number>(),
       swayPeak: 0,
       lastBumpAt: -Infinity,
     };
@@ -131,11 +137,20 @@ export function isVehicleHydroplaning(
   return typeof maybeVOrT === 'number' ? maybeVOrT < st.hydroplaneUntil : true;
 }
 
+/** Clear client-predicted hydroplane state when an authoritative ack confirms the vehicle stopped cleanly. */
+export function clearVehicleHydroplaneIfStopped(v: Vehicle): void {
+  const st = drivingFeelByVehicle.get(v);
+  if (!st) return;
+  st.hydroplaneUntil = -Infinity;
+  st.hydroplaneHazardId = null;
+}
+
 /**
  * Trigger recoverable spill hydroplaning for a manual human vehicle instead of an instant freeze:
  * retains 78% speed, injects lateral slip & mild yaw/sway kicks, increments skid counts, and emits `'hydroplane'`.
+ * When `predictOnly` is true, mirrors only the physics impulse/window for client prediction parity.
  */
-export function triggerHydroplane(w: World, v: Vehicle, h: Hazard): void {
+export function triggerHydroplane(w: World, v: Vehicle, h: Hazard, predictOnly = false): void {
   if (isTrialVehicle(v)) return;
   const feel = feelStateOf(v);
   const side =
@@ -150,11 +165,21 @@ export function triggerHydroplane(w: World, v: Vehicle, h: Hazard): void {
   feel.hydroplaneIncidentsAtStart = v.incidents ?? 0;
   feel.driftCharge = 0;
   feel.driftSign = 0;
+  feel.driftAccumYaw = 0;
   v.speedNow = v.speedNow * 0.78;
   feel.slipVel = side * 1.45;
   v.angle = wrapAngleRad(v.angle + side * 0.14);
   if (v.cargo.length > 0) {
     v.swayVel = (v.swayVel ?? 0) + side * 0.65;
+  }
+  if (predictOnly) {
+    feel.predictedHydroplaneIds.add(h.id);
+    if (feel.predictedHydroplaneIds.size > 32) {
+      for (const id of feel.predictedHydroplaneIds) {
+        if (!w.spills.some((sp) => sp.id === id)) feel.predictedHydroplaneIds.delete(id);
+      }
+    }
+    return;
   }
   v.skids = (v.skids ?? 0) + 1;
   w.totals.skids = (w.totals.skids ?? 0) + 1;
@@ -190,6 +215,10 @@ export const SLIPSTREAM_DIST = 2.5;
 export const SLIPSTREAM_BASE_SPEED_MUL = 1.06;
 export const SLIPSTREAM_SPEED_MUL = 1.18;
 export const DRIFT_BOOST_MIN_CHARGE = 0.45;
+/** Minimum sustained single-direction corner yaw (rad, ~45°) required to earn an Apex Kick. */
+export const DRIFT_BOOST_MIN_YAW_RAD = 0.78;
+/** Minimum cooldown (game-min ≈ real seconds) between Apex Kick corner-exit surges. */
+export const DRIFT_BOOST_COOLDOWN_MIN = 2.8;
 
 /**
  * Stack sway weight factor (bottom → top):
@@ -573,6 +602,7 @@ function stepHumanSingle(
       feel.slipVel = 0;
       feel.driftCharge = 0;
       feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
       feel.hydroplaneUntil = -Infinity;
       feel.hydroplaneHazardId = null;
       feel.swayPeak = 0;
@@ -585,6 +615,7 @@ function stepHumanSingle(
       feel.slipVel = 0;
       feel.driftCharge = 0;
       feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
       feel.hydroplaneUntil = -Infinity;
       feel.hydroplaneHazardId = null;
       feel.swayPeak = 0;
@@ -782,7 +813,10 @@ function stepHumanSingle(
     if (feel) {
       feel.slipVel = 0;
       feel.driftCharge = Math.max(0, feel.driftCharge - dt * 1.8);
-      if (feel.driftCharge === 0) feel.driftSign = 0;
+      if (feel.driftCharge === 0) {
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
+      }
     }
     if (!trialMode) stepLiveStackSway(w, v, dt, 0, diffSpeed, 0, predictOnly);
     return;
@@ -996,6 +1030,7 @@ function stepHumanSingle(
         feel.hydroplaneHazardId = null;
         feel.driftCharge = 0;
         feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
         feel.swayPeak = 0;
         if (!predictOnly) {
           if (atBoostRisk && v.cargo.length > 0) {
@@ -1029,6 +1064,7 @@ function stepHumanSingle(
         feel.slipVel = 0;
         feel.driftCharge = 0;
         feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
         feel.swayPeak = 0;
       }
       v.brakeFrom = null; // stopping against a wall is not a Crazy Stop
@@ -1128,6 +1164,7 @@ function stepHumanSingle(
       feel.slipVel = 0;
       feel.driftCharge = 0;
       feel.driftSign = 0;
+      feel.driftAccumYaw = 0;
       feel.swayPeak = 0;
     }
     if (
@@ -1170,30 +1207,62 @@ function stepHumanSingle(
     if (!occ.has(`${fx},${fy}`)) occ.set(`${fx},${fy}`, v);
   }
   if (!trialMode) {
-    // Corner-Exit Drift Surge ("Apex Kick"): charge during fast slip cornering, release on exit.
+    // Mirror spill hydroplane impulse on client prediction so client/server grip stays aligned
+    // over the 1.2-min slippery window without mutating skids or emitting server events.
+    if (predictOnly && feel && !hydroplaning && s > 1.2 && w.spills.length > 0) {
+      const spillHere = w.spills.find(
+        (h) => h.x === ntx && h.y === nty && h.until > w.t,
+      );
+      if (
+        spillHere &&
+        !v.hzSeen.has(spillHere.id) &&
+        !feel.predictedHydroplaneIds.has(spillHere.id)
+      ) {
+        triggerHydroplane(w, v, spillHere, true);
+      }
+    }
+
+    // Corner-Exit Drift Surge ("Apex Kick"): requires a genuine sustained turn (>= 45°),
+    // clean straight exit (never snap counter-steer chains), and respects a 2.8s cooldown.
     if (feel) {
       const scraping = scrapeJolt !== 0 || Boolean(v.liftScrapeUntil && w.t < v.liftScrapeUntil);
-      if (hydroplaning || scraping) {
-        feel.driftCharge = Math.max(0, feel.driftCharge - dt * 1.6);
-        if (feel.driftCharge === 0) feel.driftSign = 0;
+      const onCooldown = w.t < feel.driftCooldownUntil;
+      if (hydroplaning || scraping || onCooldown) {
+        feel.driftCharge = 0;
+        feel.driftSign = 0;
+        feel.driftAccumYaw = 0;
       } else {
-        const straightening =
-          Math.abs(yawRate) < 0.7 || (feel.driftSign !== 0 && Math.sign(yawRate) === -feel.driftSign);
-        if (feel.driftCharge >= DRIFT_BOOST_MIN_CHARGE && feel.driftSign !== 0 && straightening && s > 1.0) {
+        const straightening = Math.abs(yawRate) < 0.65;
+        const snappedOpposite =
+          feel.driftSign !== 0 && Math.abs(yawRate) >= 0.65 && Math.sign(yawRate) === -feel.driftSign;
+        if (snappedOpposite) {
+          // Slalom direction-flip clears accumulated drift and prevents immediate reverse-chain charging.
+          feel.driftCharge = 0;
+          feel.driftSign = 0;
+          feel.driftAccumYaw = 0;
+          feel.driftCooldownUntil = Math.max(feel.driftCooldownUntil, w.t + 0.6);
+        } else if (
+          feel.driftCharge >= DRIFT_BOOST_MIN_CHARGE &&
+          feel.driftAccumYaw >= DRIFT_BOOST_MIN_YAW_RAD &&
+          feel.driftSign !== 0 &&
+          straightening &&
+          s > 1.0
+        ) {
           const charge = Math.min(1, feel.driftCharge);
           feel.driftCharge = 0;
           feel.driftSign = 0;
+          feel.driftAccumYaw = 0;
+          feel.driftCooldownUntil = Math.round((w.t + DRIFT_BOOST_COOLDOWN_MIN) * 100) / 100;
           if (!predictOnly) {
             const surgeDur = 0.35 + 0.2 * charge;
             v.liftBoostUntil = Math.max(
               v.liftBoostUntil ?? 0,
               Math.round((w.t + surgeDur) * 100) / 100,
             );
-            v.battery = Math.min(100, v.battery + 1.5);
             emit(
               w,
               'drift_boost',
-              `${v.driver || v.id} nailed an Apex Kick! (+1.5% battery & corner-exit surge)`,
+              `${v.driver || v.id} nailed an Apex Kick! (corner-exit torque surge)`,
               {
                 kind: 'drift_boost',
                 vid: v.id,
@@ -1207,16 +1276,15 @@ function stepHumanSingle(
           const chassisDriftMul =
             chassis.id === 'reach' ? 1.15 : chassis.id === 'speedster' ? 1.1 : 1.0;
           const turnSign = Math.sign(yawRate);
-          if (feel.driftSign === 0 || feel.driftSign === turnSign) {
-            feel.driftSign = turnSign;
-            feel.driftCharge = Math.min(1, feel.driftCharge + (dt / 0.75) * chassisDriftMul);
-          } else {
-            feel.driftSign = turnSign;
-            feel.driftCharge = Math.min(1, (dt / 0.75) * chassisDriftMul);
-          }
+          feel.driftSign = turnSign;
+          feel.driftCharge = Math.min(1, feel.driftCharge + (dt / 0.75) * chassisDriftMul);
+          feel.driftAccumYaw += Math.abs(yawRate) * dt;
         } else {
           feel.driftCharge = Math.max(0, feel.driftCharge - dt * 1.4);
-          if (feel.driftCharge === 0) feel.driftSign = 0;
+          if (feel.driftCharge === 0) {
+            feel.driftSign = 0;
+            feel.driftAccumYaw = 0;
+          }
         }
       }
     }
