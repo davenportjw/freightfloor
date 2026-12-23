@@ -182,4 +182,8 @@ export interface PresentationFrame {
   tumbles?: readonly LiveTumblePose[];
   /** Order IDs currently airborne in `tumbles` so static floor pallets wait until landing. */
   hiddenTumbleOrderIds?: ReadonlySet<number>;
+  /** Transient corner-exit drift charge (`0..1`) keyed by vehicle id (omitted when zero). */
+  driftCharge?: ReadonlyMap<string, number>;
+  /** Vehicle IDs currently hydroplaning across a spill (empty when none). */
+  hydroplaningIds?: ReadonlySet<string>;
 }

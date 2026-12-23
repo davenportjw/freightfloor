@@ -188,6 +188,14 @@ export function calloutFor(ev: SimEvent, myVid: string | null, myKey?: string | 
       if (text.startsWith('Last Call')) return { text: `LAST CALL${plus}`, tone: 'good' };
       return null;
     }
+    case 'drift_boost':
+      return { text: 'APEX KICK!', tone: 'good' };
+    case 'hydroplane':
+      return { text: 'HYDROPLANE!', tone: 'bad' };
+    case 'hydroplane_save':
+      return { text: 'NICE SAVE!', tone: 'good' };
+    case 'stack_save':
+      return { text: 'STACK SAVED!', tone: 'good' };
     case 'incident':
       return { text: 'CRASH!', tone: 'bad' };
     case 'hazard':
