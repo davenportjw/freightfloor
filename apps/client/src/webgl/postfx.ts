@@ -17,11 +17,13 @@ import * as THREE from 'three';
 import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
 import { getSiteTheme } from '@warehouse/sim';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { FXAAPass } from 'three/examples/jsm/postprocessing/FXAAPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import type { GraphicsQuality } from '../render/types.js';
 
 export const DEFAULT_POSTFX_EXPOSURE = 0.88;
 export const DEFAULT_BLOOM_THRESHOLD = 1.28;
@@ -103,6 +105,8 @@ export function getSiteColorGrade(siteId?: string): SiteColorGrade {
 export interface PostFxOptions {
   /** Master toggle for composer post-processing (default `true`). */
   postFxEnabled?: boolean;
+  /** 3D graphics quality preset (`low` | `medium` | `high` default | `ultra`). */
+  quality?: GraphicsQuality;
   /** When `true`, disables composer/GTAO/bloom/boost-vignette and renders directly with AgX. */
   reducedMotion?: boolean;
   /** Enable half-res Ground-Truth Ambient Occlusion pass (default `true` when composer active). */
@@ -115,32 +119,38 @@ export interface PostFxOptions {
   siteId?: string;
   /** Injected monotonic clock (ms) for subtle animated grain (zero wall-clock calls). */
   nowMs?: number;
-  /** Tone mapping exposure override (default `0.90`). */
+  /** Tone mapping exposure override (default `0.88`). */
   exposure?: number;
-  /** Selective bloom luminance threshold override (default `1.05`). */
+  /** Selective bloom luminance threshold override (default `1.28`). */
   bloomThreshold?: number;
-  /** Selective bloom strength override (default `0.28`). */
+  /** Selective bloom strength override (default `0.26`). */
   bloomStrength?: number;
-  /** Selective bloom radius override (default `0.35`). */
+  /** Selective bloom radius override (default `0.34`). */
   bloomRadius?: number;
-  /** GTAO blend intensity override (default `0.56`). */
+  /** GTAO blend intensity override (default `0.62`). */
   gtaoIntensity?: number;
 }
 
 export interface PostFxParams {
-  /** True only when `postFxEnabled` is true and `reducedMotion` is false. */
+  /** Effective graphics quality preset. */
+  quality: GraphicsQuality;
+  /** True only when `postFxEnabled` is true, `reducedMotion` is false, and quality !== `'low'`. */
   useComposer: boolean;
-  /** True when half-res GTAO pass should execute inside the composer. */
+  /** True when half-res GTAO pass should execute inside the composer (`high` & `ultra`). */
   useGtao: boolean;
+  /** GTAO sample count (`12` on `high`, `16` on `ultra`). */
+  gtaoSamples: number;
+  /** True when post-tonemap FXAA edge antialiasing runs (`ultra` only). */
+  useFxaa: boolean;
   /** Always `THREE.AgXToneMapping`. */
   toneMapping: THREE.ToneMapping;
-  /** Clamped AgX tone mapping exposure (default `0.90`). */
+  /** Clamped AgX tone mapping exposure (default `0.88`). */
   toneMappingExposure: number;
-  /** Selective bloom luminance threshold (default `1.05`). */
+  /** Selective bloom luminance threshold (default `1.28`). */
   bloomThreshold: number;
-  /** Effective bloom strength (`0` when composer bypassed, else default `0.28`). */
+  /** Effective bloom strength (`0` when composer bypassed, else default `0.26`). */
   bloomStrength: number;
-  /** Effective bloom radius (default `0.35`). */
+  /** Effective bloom radius (default `0.34`). */
   bloomRadius: number;
   /** Clamped GTAO blend intensity (`0` when disabled/bypassed). */
   gtaoIntensity: number;
@@ -176,10 +186,17 @@ function clamp01(v: number): number {
  * strictly behind `postFxEnabled && !reducedMotion`.
  */
 export function computePostFxParams(opts: PostFxOptions = {}): PostFxParams {
+  const quality: GraphicsQuality =
+    opts.quality === 'low' || opts.quality === 'medium' || opts.quality === 'ultra'
+      ? opts.quality
+      : 'high';
   const postFxEnabled = opts.postFxEnabled !== false;
   const reducedMotion = Boolean(opts.reducedMotion);
-  const useComposer = postFxEnabled && !reducedMotion;
-  const useGtao = useComposer && opts.gtaoEnabled !== false;
+  const useComposer = postFxEnabled && !reducedMotion && quality !== 'low';
+  const qualityAllowsGtao = quality === 'high' || quality === 'ultra';
+  const useGtao = useComposer && qualityAllowsGtao && opts.gtaoEnabled !== false;
+  const gtaoSamples = quality === 'ultra' ? 16 : 12;
+  const useFxaa = useComposer && quality === 'ultra';
 
   const toneMappingExposure =
     opts.exposure !== undefined && Number.isFinite(opts.exposure)
@@ -204,14 +221,19 @@ export function computePostFxParams(opts: PostFxOptions = {}): PostFxParams {
   const rawGtao =
     opts.gtaoIntensity !== undefined && Number.isFinite(opts.gtaoIntensity)
       ? clamp(opts.gtaoIntensity, 0, 1.5)
-      : DEFAULT_GTAO_INTENSITY;
+      : quality === 'ultra'
+        ? DEFAULT_GTAO_INTENSITY * 1.08
+        : DEFAULT_GTAO_INTENSITY;
 
   const boostIntensity = useComposer ? clamp01(opts.boost ?? 0) : 0;
   const grade = getSiteColorGrade(opts.siteId);
 
   return {
+    quality,
     useComposer,
     useGtao,
+    gtaoSamples,
+    useFxaa,
     toneMapping: THREE.AgXToneMapping,
     toneMappingExposure,
     bloomThreshold,
@@ -348,6 +370,7 @@ function computeGtaoRes(w: number, h: number, dpr: number): [number, number] {
  */
 class FilteredGTAOPass extends GTAOPass {
   private lastPerspFlag: number;
+  private currentSamples = 12;
 
   constructor(scene: THREE.Scene, camera: THREE.Camera, width: number, height: number) {
     super(scene, camera, width, height);
@@ -372,6 +395,14 @@ class FilteredGTAOPass extends GTAOPass {
       rings: 2,
       samples: 8,
     });
+  }
+
+  /** Dynamically adjust GTAO sample quality (`12` High vs `16` Ultra) without reallocating targets. */
+  setSampleCount(samples: number): void {
+    const clean = samples >= 16 ? 16 : 12;
+    if (clean === this.currentSamples) return;
+    this.currentSamples = clean;
+    this.updateGtaoMaterial({ samples: clean });
   }
 
   override setSize(width: number, height: number): void {
@@ -456,6 +487,7 @@ export class PostFxPipeline {
   private bloomPass: UnrealBloomPass | null = null;
   private boostPass: ShaderPass | null = null;
   private outputPass: OutputPass | null = null;
+  private fxaaPass: FXAAPass | null = null;
 
   private sceneRef: THREE.Scene;
   private cameraRef: THREE.Camera;
@@ -525,6 +557,11 @@ export class PostFxPipeline {
     return this.gtaoPass !== null && this.hasComposer();
   }
 
+  /** True when the post-tonemap FXAA edge-antialiasing pass is constructed. */
+  hasFxaa(): boolean {
+    return this.fxaaPass !== null && this.hasComposer();
+  }
+
   /** True if the most recent `render()` executed through `EffectComposer` (not bypassed). */
   isComposerActive(): boolean {
     return this.lastUsedComposer && this.hasComposer();
@@ -591,6 +628,7 @@ export class PostFxPipeline {
 
     const params = computePostFxParams({
       postFxEnabled: opts.postFxEnabled ?? this.defaultEnabled,
+      quality: opts.quality,
       gtaoEnabled: opts.gtaoEnabled ?? this.defaultGtaoEnabled,
       reducedMotion: opts.reducedMotion,
       nightFactor: opts.nightFactor,
@@ -619,8 +657,13 @@ export class PostFxPipeline {
 
       if (this.gtaoPass) {
         this.gtaoPass.syncCamera(scene, camera);
+        this.gtaoPass.setSampleCount(params.gtaoSamples);
         this.gtaoPass.blendIntensity = params.gtaoIntensity;
         this.gtaoPass.enabled = params.useGtao && params.gtaoIntensity > 0.005;
+      }
+
+      if (this.fxaaPass) {
+        this.fxaaPass.enabled = params.useFxaa;
       }
 
       this.bloomPass.threshold = params.bloomThreshold;
@@ -730,16 +773,20 @@ export class PostFxPipeline {
       const boostPass = new ShaderPass(BOOST_VIGNETTE_SHADER);
       boostPass.enabled = true;
       const outputPass = new OutputPass();
+      const fxaaPass = new FXAAPass();
+      fxaaPass.enabled = false;
 
       composer.addPass(renderPass);
       if (gtaoPass) composer.addPass(gtaoPass);
       composer.addPass(bloomPass);
       composer.addPass(boostPass);
       composer.addPass(outputPass);
+      composer.addPass(fxaaPass);
 
       if (bw !== targetW || bh !== targetH) {
         bloomPass.setSize(bw, bh);
       }
+      fxaaPass.setSize(targetW, targetH);
 
       this.composer = composer;
       this.renderPass = renderPass;
@@ -747,6 +794,7 @@ export class PostFxPipeline {
       this.bloomPass = bloomPass;
       this.boostPass = boostPass;
       this.outputPass = outputPass;
+      this.fxaaPass = fxaaPass;
       this.composerFailed = false;
     } catch {
       this.teardownComposer();
@@ -769,6 +817,10 @@ export class PostFxPipeline {
     if (this.boostPass) {
       this.boostPass.dispose();
       this.boostPass = null;
+    }
+    if (this.fxaaPass) {
+      this.fxaaPass.dispose();
+      this.fxaaPass = null;
     }
     if (this.outputPass) {
       this.outputPass.dispose();

@@ -74,6 +74,10 @@ export interface SunbeamUpdateOptions {
   isBrownout?: boolean;
   /** Optional smooth morph fade multiplier in `[0, 1]`. */
   fadeMul?: number;
+  /** Injected monotonic clock (ms) for volumetric dust-ray shimmer (frozen when `reducedMotion`). */
+  nowMs?: number;
+  /** Freezes volumetric shimmer & dust motes when true. */
+  reducedMotion?: boolean;
 }
 
 export interface ColdCurtainDoorway {
@@ -224,6 +228,7 @@ export function buildSunbeamSpecs(
 function createSunbeamGeometry(): THREE.BufferGeometry {
   const angles = [-0.45, 0.45];
   const positions: number[] = [];
+  const beamNormals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
 
@@ -231,6 +236,9 @@ function createSunbeamGeometry(): THREE.BufferGeometry {
     const c = Math.cos(angles[p]!);
     const s = Math.sin(angles[p]!);
     const base = p * 4;
+    // Unit normal orthogonal to the plane in XZ for view-angle Fresnel edge softening.
+    const nx = -s;
+    const nz = c;
     // Top-left, Top-right (y = 0, v = 1), Bottom-left, Bottom-right (y = -1, v = 0)
     positions.push(
       -0.5 * c, 0, -0.5 * s,
@@ -238,6 +246,9 @@ function createSunbeamGeometry(): THREE.BufferGeometry {
       -0.5 * c, -1, -0.5 * s,
       0.5 * c, -1, 0.5 * s,
     );
+    for (let k = 0; k < 4; k++) {
+      beamNormals.push(nx, 0, nz);
+    }
     uvs.push(
       0, 1,
       1, 1,
@@ -249,6 +260,7 @@ function createSunbeamGeometry(): THREE.BufferGeometry {
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('aBeamNormal', new THREE.Float32BufferAttribute(beamNormals, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
@@ -311,6 +323,7 @@ export class SunbeamLayer3D {
   readonly mesh: THREE.InstancedMesh;
   readonly material: THREE.MeshBasicMaterial;
   readonly texture: THREE.CanvasTexture | null;
+  readonly shaderUniforms = { uBeamTime: { value: 0 } };
 
   private readonly geo: THREE.BufferGeometry;
   private specs: SunbeamSpec[] = [];
@@ -341,6 +354,60 @@ export class SunbeamLayer3D {
       side: THREE.DoubleSide,
       fog: true,
     });
+    const beamUniforms = this.shaderUniforms;
+    this.material.customProgramCacheKey = () => 'ff-volumetric-sunbeam-v2';
+    this.material.onBeforeCompile = (shader) => {
+      shader.uniforms['uBeamTime'] = beamUniforms.uBeamTime;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          [
+            '#include <common>',
+            'attribute vec3 aBeamNormal;',
+            'varying vec3 vBeamWorldPos;',
+            'varying vec3 vBeamWorldNormal;',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <begin_vertex>',
+          [
+            '#include <begin_vertex>',
+            'vec4 beamLocalPos = vec4(transformed, 1.0);',
+            '#ifdef USE_INSTANCING',
+            '  vBeamWorldPos = (modelMatrix * instanceMatrix * beamLocalPos).xyz;',
+            '  vBeamWorldNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * aBeamNormal);',
+            '#else',
+            '  vBeamWorldPos = (modelMatrix * beamLocalPos).xyz;',
+            '  vBeamWorldNormal = normalize(mat3(modelMatrix) * aBeamNormal);',
+            '#endif',
+          ].join('\n'),
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          [
+            '#include <common>',
+            'uniform float uBeamTime;',
+            'varying vec3 vBeamWorldPos;',
+            'varying vec3 vBeamWorldNormal;',
+          ].join('\n'),
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          [
+            'vec3 beamView = normalize(cameraPosition - vBeamWorldPos);',
+            'float beamNdotV = abs(dot(normalize(vBeamWorldNormal), beamView));',
+            'float beamFresnel = smoothstep(0.06, 0.52, beamNdotV);',
+            'float beamFloorFade = smoothstep(0.18, 1.65, vBeamWorldPos.y);',
+            'float beamRayWave = 0.86 + 0.14 * sin(vBeamWorldPos.x * 1.6 + vBeamWorldPos.z * 1.1 - uBeamTime * 0.45);',
+            'float moteA = smoothstep(0.84, 0.99, sin(vBeamWorldPos.x * 2.8 + uBeamTime * 0.32) * cos(vBeamWorldPos.y * 3.1 - uBeamTime * 0.38 + vBeamWorldPos.z * 2.2));',
+            'float moteB = smoothstep(0.87, 0.99, cos(vBeamWorldPos.x * 4.7 - uBeamTime * 0.26 + vBeamWorldPos.z * 3.9) * sin(vBeamWorldPos.y * 5.2 + uBeamTime * 0.29));',
+            'float beamDust = 1.0 + (moteA * 0.34 + moteB * 0.22) * beamFloorFade;',
+            'gl_FragColor.a *= beamFresnel * beamFloorFade * beamRayWave * beamDust;',
+            '#include <dithering_fragment>',
+          ].join('\n'),
+        );
+    };
 
     this.mesh = new THREE.InstancedMesh(this.geo, this.material, MAX_SUNBEAMS);
     this.mesh.name = 'clerestory-sunbeams';
@@ -400,6 +467,11 @@ export class SunbeamLayer3D {
     }
 
     this.material.opacity = opacity;
+    const tSec =
+      opts.reducedMotion || !Number.isFinite(opts.nowMs)
+        ? 0
+        : (((opts.nowMs! * 0.001) % 3600) + 3600) % 3600;
+    this.shaderUniforms.uBeamTime.value = tSec;
     const [sx, sy, sz] = lighting.sunDir;
     // Ray points away from sun (-sunDir) with guaranteed downward & inward warehouse slope.
     const rayY = -Math.max(0.42, Math.abs(sy));

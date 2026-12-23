@@ -14,7 +14,7 @@ import type {
   RunMode,
   SiteId,
 } from '@warehouse/protocol';
-import type { CameraViewMode, ClientStore, DriveCameraMode } from '../state.js';
+import type { CameraViewMode, ClientStore, DriveCameraMode, GraphicsQuality } from '../state.js';
 import type { DailyGhostMode } from '../render/ghost.js';
 import type { RenderLayers } from '../renderer.js';
 import type { DrawerTab, FlyoutId, LeaderboardModalTab, NoticeKind, UiOverlay } from './types.js';
@@ -139,6 +139,8 @@ export interface Actions {
   setVisualFx?(on: boolean): void;
   /** Toggle bloom & post-FX pipeline on/off (persisted; default ON). */
   setPostFx?(on: boolean): void;
+  /** Set 3D WebGL graphics quality preset (`low` | `medium` | `high` | `ultra`, persisted). */
+  setGraphicsQuality?(quality: GraphicsQuality): void;
   /** Toggle procedural Web Audio sound FX on/off (persisted; muted by default). */
   setSoundEnabled?(on: boolean): void;
   /** Set procedural Web Audio master volume (`0..1`, persisted). */

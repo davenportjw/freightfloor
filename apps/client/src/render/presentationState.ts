@@ -276,6 +276,7 @@ export class PresentationState {
       shiftLighting: patch.shiftLighting ?? this._visualSettings.shiftLighting,
       visualFx: patch.visualFx ?? this._visualSettings.visualFx,
       postFx: patch.postFx ?? this._visualSettings.postFx ?? true,
+      graphicsQuality: patch.graphicsQuality ?? this._visualSettings.graphicsQuality ?? 'high',
     };
     this.particles.setPolicy(this._reducedMotion, this._visualSettings.visualFx);
     if (this._reducedMotion || !this._visualSettings.visualFx) {

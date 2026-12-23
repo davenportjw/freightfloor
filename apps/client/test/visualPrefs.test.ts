@@ -5,9 +5,11 @@ import {
   ClientStore,
   clampSoundVolume,
   DEFAULT_SOUND_VOLUME,
+  GRAPHICS_QUALITY_KEY,
   POST_FX_KEY,
   readCameraViewMode,
   readChassisPref,
+  readGraphicsQualityPref,
   readPostFxPref,
   readShiftLightingPref,
   readSoundEnabledPref,
@@ -67,6 +69,7 @@ describe('ClientStore visual and audio preference defaults', () => {
       shiftLighting: true,
       visualFx: true,
       postFx: true,
+      graphicsQuality: 'high',
       soundEnabled: false,
       soundVolume: 0.45,
       gfxOverride: null,
@@ -82,6 +85,7 @@ describe('ClientStore visual and audio preference defaults', () => {
     expect(readShiftLightingPref(throwing)).toBe(true);
     expect(readVisualFxPref(throwing)).toBe(true);
     expect(readPostFxPref(throwing)).toBe(true);
+    expect(readGraphicsQualityPref(throwing, '')).toBe('high');
     expect(readSoundEnabledPref(throwing)).toBe(false);
     expect(readSoundVolumePref(throwing)).toBe(0.45);
     expect(readCameraViewMode(throwing)).toBe('iso');
@@ -109,15 +113,17 @@ describe('ClientStore visual and audio persistence round-trip', () => {
     store1.setShiftLighting(false);
     store1.setVisualFx(false);
     store1.setPostFx(false);
+    store1.setGraphicsQuality('ultra');
     store1.setSoundEnabled(true);
     store1.setSoundVolume(0.72);
     store1.setCameraViewMode('chase');
     store1.setChassis('reach');
 
-    expect(notify).toHaveBeenCalledTimes(7);
+    expect(notify).toHaveBeenCalledTimes(8);
     expect(storage.getItem(SHIFT_LIGHTING_KEY)).toBe('0');
     expect(storage.getItem(VISUAL_FX_KEY)).toBe('0');
     expect(storage.getItem(POST_FX_KEY)).toBe('0');
+    expect(storage.getItem(GRAPHICS_QUALITY_KEY)).toBe('ultra');
     expect(storage.getItem(SOUND_ENABLED_KEY)).toBe('1');
     expect(storage.getItem(SOUND_VOLUME_KEY)).toBe('0.72');
     expect(storage.getItem(CAMERA_VIEW_KEY)).toBe('chase');
@@ -128,6 +134,7 @@ describe('ClientStore visual and audio persistence round-trip', () => {
     expect(store2.isShiftLightingEnabled()).toBe(false);
     expect(store2.isVisualFxEnabled()).toBe(false);
     expect(store2.isPostFxEnabled()).toBe(false);
+    expect(store2.graphicsQuality()).toBe('ultra');
     expect(store2.isSoundEnabled()).toBe(true);
     expect(store2.soundVolume()).toBeCloseTo(0.72, 9);
     expect(store2.cameraViewMode()).toBe('chase');

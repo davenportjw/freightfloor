@@ -15,6 +15,7 @@
  */
 import * as THREE from 'three';
 import type { MaterialFinish } from '../render/types.js';
+import { createPbrDetailTextures, type PbrDetailTextures } from './pbrAtlas.js';
 
 /** Default floor bump scale when a procedural grayscale bump texture is attached. */
 export const FLOOR_BUMP_SCALE = 0.022;
@@ -47,6 +48,9 @@ interface PatchedMaterialOptions {
   microDetail?: number;
   /** Lower-chassis floor dust & grime intensity (`0..1`, applied over `vWorldY = 0..0.48 m`). */
   grimeStrength?: number;
+  /** Optional tileable micro-bump map from `pbrAtlas.ts`. */
+  bumpMap?: THREE.Texture | null;
+  bumpScale?: number;
 }
 
 function clamp01(v: number): number {
@@ -72,6 +76,8 @@ function createPatchedStandardMaterial(o: PatchedMaterialOptions): THREE.MeshSta
     roughness: o.roughness,
     metalness: o.metalness,
     envMapIntensity: o.envMapIntensity,
+    bumpMap: o.bumpMap ?? null,
+    bumpScale: o.bumpMap ? (o.bumpScale ?? 0.012) : 0,
     transparent,
     opacity: o.opacity ?? 1,
     depthWrite: !transparent,
@@ -298,9 +304,11 @@ export class MaterialSuite {
   readonly roundByFinish: Readonly<Record<MaterialFinish, THREE.MeshStandardMaterial>>;
 
   private readonly all: readonly THREE.MeshStandardMaterial[];
+  private readonly detailTextures: PbrDetailTextures;
   private nightFactor = 0;
 
   constructor() {
+    this.detailTextures = createPbrDetailTextures();
     this.matte = createPatchedStandardMaterial({
       edges: true,
       roughness: 0.88,
@@ -309,6 +317,8 @@ export class MaterialSuite {
       edgeWear: 0,
       microDetail: 0.72,
       grimeStrength: 0.65,
+      bumpMap: this.detailTextures.matteBump,
+      bumpScale: 0.016,
     });
     this.satin = createPatchedStandardMaterial({
       edges: true,
@@ -320,6 +330,8 @@ export class MaterialSuite {
       edgeWear: 0.55,
       microDetail: 0.48,
       grimeStrength: 0.75,
+      bumpMap: this.detailTextures.satinBump,
+      bumpScale: 0.010,
     });
     this.metal = createPatchedStandardMaterial({
       edges: true,
@@ -329,6 +341,8 @@ export class MaterialSuite {
       edgeWear: 0.85,
       microDetail: 0.55,
       grimeStrength: 0.55,
+      bumpMap: this.detailTextures.metalBump,
+      bumpScale: 0.014,
     });
     this.emissive = createPatchedStandardMaterial({
       edges: true,
@@ -472,7 +486,14 @@ export class MaterialSuite {
     return createFloorMaterial(colorTex, roughnessTex, bumpTex);
   }
 
+  refreshTextures(): void {
+    if (this.detailTextures.matteBump) this.detailTextures.matteBump.needsUpdate = true;
+    if (this.detailTextures.satinBump) this.detailTextures.satinBump.needsUpdate = true;
+    if (this.detailTextures.metalBump) this.detailTextures.metalBump.needsUpdate = true;
+  }
+
   dispose(): void {
     for (const m of this.all) m.dispose();
+    this.detailTextures.dispose();
   }
 }

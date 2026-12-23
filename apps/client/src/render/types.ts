@@ -19,6 +19,9 @@ export type ProjectFn = (gx: number, gy: number, zM: number) => [number, number]
 /** Surface finish hint for 3D PBR material bucketing. */
 export type MaterialFinish = 'matte' | 'satin' | 'metal' | 'emissive';
 
+/** 3D WebGL visual quality tier (`low` | `medium` | `high` default | `ultra`). */
+export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
+
 /** Client-only visual quality preferences (never affect sim or network clocks). */
 export interface VisualSettings {
   /** Subtle architectural shift lighting (directional + ambient shift mood). */
@@ -27,12 +30,15 @@ export interface VisualSettings {
   visualFx: boolean;
   /** WebGL post-processing pipeline (AgX bloom & boost radial speed-vignette; default `true`). */
   postFx?: boolean;
+  /** 3D WebGL graphics quality preset (default `'high'`). */
+  graphicsQuality?: GraphicsQuality;
 }
 
 export const DEFAULT_VISUAL_SETTINGS: Readonly<VisualSettings> = {
   shiftLighting: true,
   visualFx: true,
   postFx: true,
+  graphicsQuality: 'high',
 };
 
 export type ParticleKind = 'dust' | 'spark' | 'confetti' | 'exhaust' | 'splash' | 'puff';

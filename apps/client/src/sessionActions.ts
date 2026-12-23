@@ -330,6 +330,9 @@ export function createSessionActions(deps: SessionActionsDeps): Actions {
     setPostFx(on) {
       store.setPostFx(on);
     },
+    setGraphicsQuality(quality) {
+      store.setGraphicsQuality(quality);
+    },
     setSoundEnabled(on) {
       store.setSoundEnabled(on);
       onSoundEnabledChange?.(store.isSoundEnabled());

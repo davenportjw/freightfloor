@@ -155,7 +155,12 @@ function applyUnifiedViewMode(engine: UnifiedWebGLRenderer, mode: CameraViewMode
 
 function applyUnifiedVisualSettings(
   engine: UnifiedWebGLRenderer | null,
-  settings: { shiftLighting: boolean; visualFx: boolean; postFx: boolean },
+  settings: {
+    shiftLighting: boolean;
+    visualFx: boolean;
+    postFx: boolean;
+    graphicsQuality: 'low' | 'medium' | 'high' | 'ultra';
+  },
 ): void {
   if (!engine) return;
   engine.setVisualSettings(settings);
@@ -713,6 +718,7 @@ function boot(webMcpController: AbortController | null = null): void {
       shiftLighting: store.isShiftLightingEnabled(),
       visualFx: store.isVisualFxEnabled(),
       postFx: store.isPostFxEnabled(),
+      graphicsQuality: store.graphicsQuality(),
     },
   });
   const soundscape = new Soundscape({
@@ -941,6 +947,7 @@ function boot(webMcpController: AbortController | null = null): void {
             shiftLighting: store.isShiftLightingEnabled(),
             visualFx: store.isVisualFxEnabled(),
             postFx: store.isPostFxEnabled(),
+            graphicsQuality: store.graphicsQuality(),
           },
           onSelectVehicle,
           onClickTile,
@@ -951,6 +958,7 @@ function boot(webMcpController: AbortController | null = null): void {
           shiftLighting: store.isShiftLightingEnabled(),
           visualFx: store.isVisualFxEnabled(),
           postFx: store.isPostFxEnabled(),
+          graphicsQuality: store.graphicsQuality(),
         });
         applyUnifiedViewMode(engine, initMode, performance.now());
         const snap = renderer.cameraSnapshot();
@@ -1341,6 +1349,7 @@ function boot(webMcpController: AbortController | null = null): void {
       shiftLighting: store.isShiftLightingEnabled(),
       visualFx: store.isVisualFxEnabled(),
       postFx: store.isPostFxEnabled(),
+      graphicsQuality: store.graphicsQuality(),
     };
     presentation.setVisualSettings(visSettings);
     applyUnifiedVisualSettings(unified, visSettings);

@@ -486,6 +486,42 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
     typeof ctx.store.isPostFxEnabled === 'function'
       ? ctx.store.isPostFxEnabled()
       : (ctx.store.ui?.postFx ?? true);
+  const getGraphicsQuality = () =>
+    typeof ctx.store.graphicsQuality === 'function'
+      ? ctx.store.graphicsQuality()
+      : (ctx.store.ui?.graphicsQuality ?? 'high');
+  const setGraphicsQuality = (quality: 'low' | 'medium' | 'high' | 'ultra') => {
+    if (typeof ctx.actions.setGraphicsQuality === 'function') ctx.actions.setGraphicsQuality(quality);
+    else if (typeof ctx.store.setGraphicsQuality === 'function') ctx.store.setGraphicsQuality(quality);
+  };
+  const qualityMeta: ReadonlyArray<['low' | 'medium' | 'high' | 'ultra', string, string]> = [
+    ['low', 'Low', 'Direct AgX rendering without post-FX, reflections, or weather'],
+    ['medium', 'Med', 'Bloom & filmic grading with sculpted vehicles and exterior yard'],
+    ['high', 'High', 'Full GTAO, wet floor reflections, bridge cranes, and weather (default)'],
+    ['ultra', 'Ultra', 'High-res wet reflections, 16-sample GTAO, and FXAA anti-aliasing'],
+  ];
+  const qualityBtns = Object.fromEntries(
+    qualityMeta.map(([q, label, title]) => [
+      q,
+      el('button', {
+        class: `seg-btn${getGraphicsQuality() === q ? ' on' : ''}`,
+        text: label,
+        title,
+        attrs: {
+          type: 'button',
+          'data-gfx-quality': q,
+          'data-role': `settings-gfx-quality-${q}`,
+          'aria-pressed': String(getGraphicsQuality() === q),
+        },
+        onClick: () => setGraphicsQuality(q),
+      }) as HTMLButtonElement,
+    ]),
+  ) as Record<'low' | 'medium' | 'high' | 'ultra', HTMLButtonElement>;
+  const qualityRow = el(
+    'div',
+    { class: 'seg-tabs', attrs: { role: 'group', 'aria-label': 'Graphics quality', 'data-role': 'settings-gfx-quality' } },
+    [qualityBtns.low, qualityBtns.medium, qualityBtns.high, qualityBtns.ultra],
+  );
   const getSoundEnabled = () =>
     typeof ctx.store.isSoundEnabled === 'function'
       ? ctx.store.isSoundEnabled()
@@ -600,6 +636,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
     }),
     el('div', { class: 'sub', text: 'HUD & Visuals' }),
     el('div', { class: 'row' }, [el('span', { class: 'muted', text: 'HUD Style' }), hudStyleRow]),
+    el('div', { class: 'row' }, [el('span', { class: 'muted', text: 'Quality' }), qualityRow]),
     el('div', { class: 'row' }, [shiftLightingBtn, visualFxBtn]),
     el('div', { class: 'row' }, [postFxBtn, soundBtn]),
     el('label', { class: 'row' }, [el('span', { class: 'muted', text: 'Volume' }), volInput, volValue]),
@@ -651,6 +688,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
         const shiftLightOn = getShiftLighting();
         const visualFxOn = getVisualFx();
         const postFxOn = getPostFx();
+        const gfxQuality = getGraphicsQuality();
         const soundOn = getSoundEnabled();
         const volPct = getSoundVolumePct();
         const settingsKey = JSON.stringify([
@@ -665,6 +703,7 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
           shiftLightOn,
           visualFxOn,
           postFxOn,
+          gfxQuality,
           soundOn,
           volPct,
         ]);
@@ -698,9 +737,21 @@ export function mountFlyouts(root: HTMLElement, ctx: UiCtx): UiModule & { panels
           setText(visualFxBtn, `Particles & Lean: ${visualFxOn ? 'ON' : 'OFF'}`);
           visualFxBtn.setAttribute('aria-pressed', visualFxOn ? 'true' : 'false');
           visualFxBtn.classList.toggle('active', visualFxOn);
-          setText(postFxBtn, `Bloom & Post-FX: ${postFxOn ? 'ON' : 'OFF'}`);
-          postFxBtn.setAttribute('aria-pressed', postFxOn ? 'true' : 'false');
-          postFxBtn.classList.toggle('active', postFxOn);
+          for (const q of ['low', 'medium', 'high', 'ultra'] as const) {
+            const active = gfxQuality === q;
+            qualityBtns[q].classList.toggle('on', active);
+            qualityBtns[q].setAttribute('aria-pressed', active ? 'true' : 'false');
+          }
+          const postFxBypassedByLow = gfxQuality === 'low';
+          setText(
+            postFxBtn,
+            postFxBypassedByLow
+              ? 'Bloom & Post-FX: OFF (Low)'
+              : `Bloom & Post-FX: ${postFxOn ? 'ON' : 'OFF'}`,
+          );
+          postFxBtn.disabled = postFxBypassedByLow;
+          postFxBtn.setAttribute('aria-pressed', !postFxBypassedByLow && postFxOn ? 'true' : 'false');
+          postFxBtn.classList.toggle('active', !postFxBypassedByLow && postFxOn);
           setText(soundBtn, `Sound FX: ${soundOn ? 'ON' : 'OFF'}`);
           soundBtn.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
           soundBtn.classList.toggle('active', soundOn);
