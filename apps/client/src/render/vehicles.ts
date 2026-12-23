@@ -63,6 +63,8 @@ export interface Part {
   yaw?: number;
   /** Body pitch (rad, + = nose down) for renderers that can tilt boxes (the 3D Cab View). */
   pitch?: number;
+  /** Body lateral roll (rad, + = lean toward +y lateral normal) for renderers that can tilt boxes. */
+  roll?: number;
   /** Wheels only: true axle height in metres (the 3D Cab View draws true-scale round tyres). */
   axleM?: number;
 }
@@ -187,8 +189,28 @@ export function vehicleParts(
     opts.cargoPop !== undefined && Number.isFinite(opts.cargoPop)
       ? Math.max(0, Math.min(1, opts.cargoPop))
       : 1;
-  const add = (ox: number, oy: number, len: number, wid: number, z0: number, h: number, hex: string, role: PartRole) =>
-    parts.push({ cx: p.x + ca * ox - sa * oy, cy: p.y + sa * ox + ca * oy, len, wid, z0, h, hex, role });
+  const add = (
+    ox: number,
+    oy: number,
+    len: number,
+    wid: number,
+    z0: number,
+    h: number,
+    hex: string,
+    role: PartRole,
+    yaw?: number,
+  ) =>
+    parts.push({
+      cx: p.x + ca * ox - sa * oy,
+      cy: p.y + sa * ox + ca * oy,
+      len,
+      wid,
+      z0,
+      h,
+      hex,
+      role,
+      ...(yaw !== undefined && Math.abs(yaw) > 1e-4 ? { yaw } : {}),
+    });
 
   /**
    * Tyre + rim (+ optional rotating rim marker). `d` is the true tyre diameter in tiles; iso
@@ -317,8 +339,13 @@ export function vehicleParts(
   } else {
     const reach = model === 'reach';
     const wid = reach ? 0.38 : 0.48;
-    // Subtle operator turn lean into corners (purely visual).
+    // Subtle operator turn lean into corners & shoulder-check look-back when reversing (purely visual).
     const opLeanY = Math.max(-0.045, Math.min(0.045, -steer * 0.08));
+    const reverseLook = Math.max(-1, Math.min(1, opts.motion?.reverseLook ?? 0));
+    const revMag = Math.abs(reverseLook);
+    const opHeadYaw = reverseLook * 0.65;
+    const opHeadBackX = -revMag * 0.025;
+    const opHeadSideY = reverseLook * 0.032;
     if (reach) {
       // Narrow-aisle reach truck: straddle legs with load wheels, steered rear drive wheel + caster.
       for (const sy of [-1, 1]) {
@@ -355,9 +382,9 @@ export function vehicleParts(
       add(-0.1, 0, 0.3, 0.3, 10, 6, '#64748B', 'console');
       add(-0.1, 0, 0.2, 0.22, 10, 4.5, '#0F172A', 'seat');
       // 3-box stylized seated operator (hi-vis vest torso, head, cosmetic hard hat)
-      add(-0.14, opLeanY * 0.6, 0.12, 0.16, 13.5, 5.0, '#84CC16', 'operator');
-      add(-0.13, opLeanY, 0.095, 0.095, 18.5, 2.6, '#E5B887', 'operator');
-      add(-0.125, opLeanY, 0.13, 0.12, 21.1, 2.0, hatHex, 'operator');
+      add(-0.14, opLeanY * 0.6 + opHeadSideY * 0.35, 0.12, 0.16, 13.5, 5.0, '#84CC16', 'operator');
+      add(-0.13 + opHeadBackX, opLeanY + opHeadSideY, 0.095, 0.095, 18.5, 2.6, '#E5B887', 'operator', opHeadYaw);
+      add(-0.125 + opHeadBackX, opLeanY + opHeadSideY, 0.13, 0.12, 21.1, 2.0, hatHex, 'operator', opHeadYaw);
       for (const sy of [-1, 1]) add(-0.3, sy * 0.16, 0.04, 0.04, 12, 12, STEEL, 'guardPost');
       add(-0.16, 0, 0.34, 0.36, 24, 1.6, STEEL_MID, 'guardRoof');
     } else {
@@ -411,9 +438,9 @@ export function vehicleParts(
       add(-0.21, 0, 0.05, 0.2, 10, 5, '#0F172A', 'seat');
       add(0.08, 0, 0.08, 0.14, 10, 4, STEEL, 'console');
       // 3-box stylized seated operator (hi-vis vest torso, head, cosmetic hard hat)
-      add(-0.12, opLeanY * 0.6, 0.13, 0.18, 12.2, 5.4, '#84CC16', 'operator');
-      add(-0.11, opLeanY, 0.10, 0.10, 17.6, 2.8, '#E5B887', 'operator');
-      add(-0.105, opLeanY, 0.135, 0.13, 20.4, 2.1, hatHex, 'operator');
+      add(-0.12, opLeanY * 0.6 + opHeadSideY * 0.35, 0.13, 0.18, 12.2, 5.4, '#84CC16', 'operator');
+      add(-0.11 + opHeadBackX, opLeanY + opHeadSideY, 0.10, 0.10, 17.6, 2.8, '#E5B887', 'operator', opHeadYaw);
+      add(-0.105 + opHeadBackX, opLeanY + opHeadSideY, 0.135, 0.13, 20.4, 2.1, hatHex, 'operator', opHeadYaw);
       for (const sx of [-0.22, 0.08]) for (const sy of [-1, 1]) add(sx, sy * 0.19, 0.04, 0.04, 10, 14, STEEL, 'guardPost');
       add(-0.07, 0, 0.4, 0.42, 24, 2, STEEL_MID, 'guardRoof'); // overhead guard
       for (const sy of [-1, 1]) add(0.27, sy * 0.17, 0.02, 0.06, 8.6, 1.2, '#FEF9C3', 'light'); // headlights
@@ -452,6 +479,31 @@ export function vehicleParts(
       q.cy += sa * (nx - lx);
       q.z0 = Math.max(0, q.z0 + (nz - zMid) * PX_PER_TILE);
       q.pitch = pitch;
+    }
+  }
+  // Cornering lateral body roll: rotate sprung parts around the longitudinal axis (tyres stay planted).
+  const roll = opts.motion?.roll ?? 0;
+  if (Math.abs(roll) > 1e-4) {
+    const sr = Math.sin(roll);
+    const cr = Math.cos(roll);
+    for (const q of parts) {
+      if (q.role === 'wheel' || q.role === 'hub' || q.role === 'lug') continue;
+      const ly = -(q.cx - p.x) * sa + (q.cy - p.y) * ca; // tiles laterally along vehicle +y normal
+      const zMid = (q.z0 + q.h / 2) / PX_PER_TILE; // part centre height in tiles
+      const ny = ly * cr + zMid * sr; // rotate (ly, z) around longitudinal axis by roll
+      const nz = -ly * sr + zMid * cr;
+      q.cx += -sa * (ny - ly);
+      q.cy += ca * (ny - ly);
+      q.z0 = Math.max(0, q.z0 + (nz - zMid) * PX_PER_TILE);
+      q.roll = roll;
+    }
+  }
+  // Damped vertical suspension dip / rebound on sprung parts (tyres stay on the floor).
+  const suspensionZ = opts.motion?.suspensionZ ?? 0;
+  if (Math.abs(suspensionZ) > 1e-4) {
+    for (const q of parts) {
+      if (q.role === 'wheel' || q.role === 'hub' || q.role === 'lug') continue;
+      q.z0 = Math.max(0, q.z0 + suspensionZ);
     }
   }
   parts.sort((a, b) => isoDepth(a.cx, a.cy, camRot) - isoDepth(b.cx, b.cy, camRot) || a.z0 - b.z0);

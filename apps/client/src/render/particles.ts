@@ -35,6 +35,40 @@ export interface BurstEmitOptions {
   scale?: number;
 }
 
+export interface DriftSmokeOptions {
+  count?: number;
+  color?: string;
+  intensity?: number;
+  sideSign?: number;
+}
+
+export interface ScrapeSparksOptions {
+  count?: number;
+  color?: string;
+  sideSign?: number;
+  scale?: number;
+}
+
+export interface WetSplashOptions {
+  count?: number;
+  color?: string;
+  sheenColor?: string;
+  intensity?: number;
+}
+
+export interface NearMissArcOptions {
+  count?: number;
+  color?: string;
+  accentColor?: string;
+  scale?: number;
+}
+
+export interface DraftRibbonOptions {
+  count?: number;
+  color?: string;
+  intensity?: number;
+}
+
 export interface ParticleSnapshot {
   readonly particles: readonly Particle[];
   readonly skids: readonly SkidMark[];
@@ -264,6 +298,177 @@ export class ParticleSystem {
         lifeMs: this.randRange(900, 1380),
         color: i === 0 ? '#94A3B8' : '#CBD5E1',
         alpha: 0.3,
+      });
+    }
+  }
+
+  /** Emit billowing rear-tyre drift smoke puffs during hard cornering / drifting. */
+  emitDriftSmoke(x: number, y: number, headingRad: number, opts: DriftSmokeOptions = {}): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(headingRad)) return;
+    const ca = Math.cos(headingRad);
+    const sa = Math.sin(headingRad);
+    const nx = -sa;
+    const ny = ca;
+    const intensity = Math.max(0.2, Math.min(1.5, opts.intensity ?? 1));
+    const count = Math.max(1, Math.min(6, Math.round(opts.count ?? 2)));
+    const sideBias = typeof opts.sideSign === 'number' && opts.sideSign !== 0 ? Math.sign(opts.sideSign) : 0;
+    for (let i = 0; i < count; i++) {
+      const wheelSide = sideBias !== 0 && i === 0 ? sideBias : i % 2 === 0 ? 1 : -1;
+      const lat = wheelSide * this.randRange(0.16, 0.25);
+      const back = this.randRange(0.22, 0.34);
+      const backSpeed = this.randRange(0.25, 0.75) * intensity;
+      const sideSpeed = (sideBias || wheelSide) * this.randRange(0.35, 1.05) * intensity;
+      const color = opts.color ?? (intensity > 1.05 && i === 0 ? '#FDE68A' : '#E2E8F0');
+      this.pushParticle({
+        kind: 'puff',
+        x: x - ca * back + nx * lat,
+        y: y - sa * back + ny * lat,
+        z: this.randRange(0.05, 0.16),
+        vx: -ca * backSpeed + nx * sideSpeed,
+        vy: -sa * backSpeed + ny * sideSpeed,
+        vz: this.randRange(0.3, 0.75) * intensity,
+        gravity: 0.15,
+        size: this.randRange(0.08, 0.14) * (0.85 + 0.25 * intensity),
+        ageMs: 0,
+        lifeMs: this.randRange(420, 720),
+        color,
+        alpha: 0.42,
+      });
+    }
+  }
+
+  /** Emit hot metallic grinding sparks streaming rearward on glancing rack/wall scrapes. */
+  emitScrapeSparks(x: number, y: number, headingRad: number, opts: ScrapeSparksOptions = {}): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(headingRad)) return;
+    const ca = Math.cos(headingRad);
+    const sa = Math.sin(headingRad);
+    const nx = -sa;
+    const ny = ca;
+    const scale = Math.max(0.4, Math.min(1.8, opts.scale ?? 1));
+    const count = Math.max(2, Math.min(18, Math.round(opts.count ?? 10)));
+    const sideSign = typeof opts.sideSign === 'number' && opts.sideSign !== 0 ? Math.sign(opts.sideSign) : 1;
+    const palette = ['#FEF08A', '#FACC15', '#F97316', '#FFFFFF'];
+    for (let i = 0; i < count; i++) {
+      const spread = this.randRange(-0.45, 0.45);
+      const backSpeed = this.randRange(2.2, 4.6) * scale;
+      const sideSpeed = sideSign * this.randRange(0.6, 2.0) * scale + spread * 1.1;
+      const flank = sideSign * this.randRange(0.22, 0.3);
+      const along = this.randRange(-0.15, 0.28);
+      this.pushParticle({
+        kind: 'spark',
+        x: x + ca * along + nx * flank,
+        y: y + sa * along + ny * flank,
+        z: this.randRange(0.25, 0.65),
+        vx: -ca * backSpeed + nx * sideSpeed,
+        vy: -sa * backSpeed + ny * sideSpeed,
+        vz: this.randRange(1.1, 2.6) * scale,
+        gravity: -7.5,
+        size: this.randRange(0.04, 0.08) * scale,
+        ageMs: 0,
+        lifeMs: this.randRange(260, 520),
+        color: opts.color ?? palette[i % palette.length]!,
+        alpha: 0.95,
+      });
+    }
+  }
+
+  /** Emit site-tinted puddle spray droplets fanning outward from tyres entering a spill. */
+  emitWetSplash(x: number, y: number, headingRad: number, opts: WetSplashOptions = {}): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(headingRad)) return;
+    const ca = Math.cos(headingRad);
+    const sa = Math.sin(headingRad);
+    const nx = -sa;
+    const ny = ca;
+    const intensity = Math.max(0.4, Math.min(1.8, opts.intensity ?? 1));
+    const count = Math.max(2, Math.min(16, Math.round(opts.count ?? 8)));
+    const baseColor = opts.color ?? '#38BDF8';
+    const sheenColor = opts.sheenColor ?? '#E0F2FE';
+    for (let i = 0; i < count; i++) {
+      const side = i % 2 === 0 ? 1 : -1;
+      const alongOff = this.randRange(-0.22, 0.22);
+      const latOff = side * this.randRange(0.18, 0.28);
+      const outSpeed = this.randRange(1.0, 2.6) * intensity;
+      const backSpeed = this.randRange(-0.3, 1.1) * intensity;
+      this.pushParticle({
+        kind: 'splash',
+        x: x + ca * alongOff + nx * latOff,
+        y: y + sa * alongOff + ny * latOff,
+        z: this.randRange(0.06, 0.18),
+        vx: -ca * backSpeed + nx * (side * outSpeed),
+        vy: -sa * backSpeed + ny * (side * outSpeed),
+        vz: this.randRange(1.1, 2.4) * intensity,
+        gravity: -7.2,
+        size: this.randRange(0.055, 0.105) * Math.min(1.3, 0.75 + 0.3 * intensity),
+        ageMs: 0,
+        lifeMs: this.randRange(320, 620),
+        color: i % 3 === 0 ? sheenColor : baseColor,
+        alpha: 0.82,
+      });
+    }
+  }
+
+  /** Emit an electric chevron / shockwave arc on Near-Miss boosts & Corner-Exit Apex Kicks. */
+  emitNearMissArc(x: number, y: number, headingRad: number, opts: NearMissArcOptions = {}): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(headingRad)) return;
+    const scale = Math.max(0.4, Math.min(1.8, opts.scale ?? 1));
+    const count = Math.max(4, Math.min(16, Math.round(opts.count ?? 10)));
+    const color = opts.color ?? '#38BDF8';
+    const accent = opts.accentColor ?? '#FDE047';
+    for (let i = 0; i < count; i++) {
+      const u = count > 1 ? i / (count - 1) - 0.5 : 0; // -0.5..+0.5 arc fan
+      const arcAngle = headingRad + u * Math.PI * 1.15;
+      const radialSpeed = this.randRange(1.5, 3.0) * scale;
+      this.pushParticle({
+        kind: 'spark',
+        x: x + Math.cos(arcAngle) * 0.24,
+        y: y + Math.sin(arcAngle) * 0.24,
+        z: this.randRange(0.35, 0.85),
+        vx: Math.cos(arcAngle) * radialSpeed,
+        vy: Math.sin(arcAngle) * radialSpeed,
+        vz: this.randRange(0.55, 1.45) * scale,
+        gravity: -1.6,
+        size: this.randRange(0.05, 0.095) * scale,
+        ageMs: 0,
+        lifeMs: this.randRange(280, 520),
+        color: i % 2 === 0 ? color : accent,
+        alpha: 0.95,
+      });
+    }
+  }
+
+  /** Emit aerodynamic slipstream wind-streak motes streaming rearward while drafting or surging. */
+  emitDraftRibbon(x: number, y: number, headingRad: number, opts: DraftRibbonOptions = {}): void {
+    if (!this.canEmit()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(headingRad)) return;
+    const ca = Math.cos(headingRad);
+    const sa = Math.sin(headingRad);
+    const nx = -sa;
+    const ny = ca;
+    const intensity = Math.max(0.3, Math.min(1.6, opts.intensity ?? 1));
+    const count = Math.max(1, Math.min(6, Math.round(opts.count ?? 2)));
+    const color = opts.color ?? '#BAE6FD';
+    for (let i = 0; i < count; i++) {
+      const side = (i % 2 === 0 ? 1 : -1) * this.randRange(0.24, 0.36);
+      const along = this.randRange(-0.18, 0.22);
+      const streamSpeed = this.randRange(1.6, 3.0) * intensity;
+      this.pushParticle({
+        kind: 'spark',
+        x: x + ca * along + nx * side,
+        y: y + sa * along + ny * side,
+        z: this.randRange(0.45, 0.95),
+        vx: -ca * streamSpeed + nx * (side * 0.15),
+        vy: -sa * streamSpeed + ny * (side * 0.15),
+        vz: this.randRange(-0.1, 0.2),
+        gravity: 0,
+        size: this.randRange(0.04, 0.07) * (0.85 + 0.2 * intensity),
+        ageMs: 0,
+        lifeMs: this.randRange(220, 380),
+        color,
+        alpha: 0.58,
       });
     }
   }
