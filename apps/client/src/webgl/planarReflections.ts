@@ -110,20 +110,21 @@ export function patchFloorWithPlanarReflection(
           'if (uPlanarEnabled > 0.5 && uPlanarStrength > 0.002) {',
           '  vec2 screenUv = gl_FragCoord.xy / max(uPlanarViewport, vec2(1.0));',
           '  vec2 reflUv = vec2(screenUv.x, 1.0 - screenUv.y);',
-          '  // Soft roughness-scaled 5-tap reflection blur so matte concrete stays crisp while glossy lanes gleam.',
-          '  float smoothMask = smoothstep(0.58, 0.14, roughnessFactor);',
+          '  // Grazing-angle roughness-gated 5-tap reflection blur: matte concrete stays crisp while',
+          '  // polished highways, cleanroom epoxy, and Chase/Cab grazing angles gleam clearly.',
+          '  float smoothMask = smoothstep(0.74, 0.16, roughnessFactor);',
           '  if (smoothMask > 0.01) {',
-          '    vec2 texel = (1.5 + roughnessFactor * 5.0) / max(uPlanarViewport, vec2(1.0));',
+          '    vec2 texel = (1.2 + roughnessFactor * 4.2) / max(uPlanarViewport, vec2(1.0));',
           '    vec3 r0 = texture2D(uPlanarTex, clamp(reflUv, 0.002, 0.998)).rgb;',
           '    vec3 r1 = texture2D(uPlanarTex, clamp(reflUv + vec2(texel.x, texel.y), 0.002, 0.998)).rgb;',
           '    vec3 r2 = texture2D(uPlanarTex, clamp(reflUv + vec2(-texel.x, texel.y), 0.002, 0.998)).rgb;',
           '    vec3 r3 = texture2D(uPlanarTex, clamp(reflUv + vec2(texel.x, -texel.y), 0.002, 0.998)).rgb;',
           '    vec3 r4 = texture2D(uPlanarTex, clamp(reflUv + vec2(-texel.x, -texel.y), 0.002, 0.998)).rgb;',
-          '    vec3 reflCol = (r0 * 0.4 + (r1 + r2 + r3 + r4) * 0.15);',
+          '    vec3 reflCol = (r0 * 0.44 + (r1 + r2 + r3 + r4) * 0.14);',
           '    vec3 viewV = normalize(cameraPosition - vFloorWorldPos);',
-          '    float fresnel = 0.22 + 0.78 * pow(1.0 - clamp(abs(viewV.y), 0.0, 1.0), 3.0);',
-          '    float weight = clamp(smoothMask * fresnel * uPlanarStrength, 0.0, 0.42);',
-          '    gl_FragColor.rgb = mix(gl_FragColor.rgb, max(gl_FragColor.rgb * 0.82, reflCol), weight);',
+          '    float fresnel = 0.28 + 0.72 * pow(1.0 - clamp(abs(viewV.y), 0.0, 1.0), 2.1);',
+          '    float weight = clamp(smoothMask * fresnel * uPlanarStrength, 0.0, 0.56);',
+          '    gl_FragColor.rgb = mix(gl_FragColor.rgb, reflCol, weight);',
           '  }',
           '}',
           '#include <dithering_fragment>',
@@ -142,6 +143,7 @@ export class PlanarReflectionPass {
   private width = 1;
   private height = 1;
   private dpr = 1;
+  private shadowMapsReady = false;
   private disposed = false;
 
   constructor(width = 1280, height = 720, dpr = 1) {
@@ -185,6 +187,7 @@ export class PlanarReflectionPass {
 
   rebuild(): void {
     if (this.disposed) return;
+    this.shadowMapsReady = false;
     this.target?.dispose();
     this.target = null;
     this.buildTarget();
@@ -225,29 +228,29 @@ export class PlanarReflectionPass {
     const prevViewportH = Math.max(1, Math.round(this.height * this.dpr));
     this.uniforms.uPlanarViewport.value.set(prevViewportW, prevViewportH);
 
-    // Check whether all shadow-casting lights already have allocated shadow maps.
-    // On Frame 1 before the first shadow pass runs, disabling `shadowMap.autoUpdate`
-    // would leave `sampler2DShadow` unbound and trigger WebGL2 GL_INVALID_OPERATION.
-    let shadowMapsReady = true;
-    if (gl.shadowMap?.enabled) {
+    // Cache shadow-map allocation readiness so we only check until Frame 1 allocates shadow maps
+    // (avoiding per-frame scene graph traversals while preventing Frame-1 sampler2DShadow errors).
+    if (!this.shadowMapsReady && gl.shadowMap?.enabled) {
+      let ready = true;
       scene.traverse((obj) => {
-        if (!shadowMapsReady) return;
+        if (!ready) return;
         const light = obj as THREE.Light & { shadow?: { map?: unknown } };
         if (light.isLight && light.castShadow && light.shadow && !light.shadow.map) {
-          shadowMapsReady = false;
+          ready = false;
         }
       });
+      this.shadowMapsReady = ready;
     }
 
     try {
-      if (gl.shadowMap && shadowMapsReady) gl.shadowMap.autoUpdate = false;
+      if (gl.shadowMap && this.shadowMapsReady) gl.shadowMap.autoUpdate = false;
       if (gl.xr) gl.xr.enabled = false;
       gl.setRenderTarget(this.target);
       gl.clear(true, true, false);
       gl.render(scene, mirrorCam);
       this.uniforms.uPlanarTex.value = this.target.texture;
       this.uniforms.uPlanarEnabled.value = 1;
-      this.uniforms.uPlanarStrength.value = Math.max(0, Math.min(0.65, floorStrength));
+      this.uniforms.uPlanarStrength.value = Math.max(0, Math.min(0.75, floorStrength));
     } catch {
       this.uniforms.uPlanarEnabled.value = 0;
       this.uniforms.uPlanarStrength.value = 0;
@@ -264,6 +267,7 @@ export class PlanarReflectionPass {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.shadowMapsReady = false;
     this.uniforms.uPlanarTex.value = null;
     this.uniforms.uPlanarEnabled.value = 0;
     this.target?.dispose();

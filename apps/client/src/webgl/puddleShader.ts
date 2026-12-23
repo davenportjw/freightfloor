@@ -50,32 +50,32 @@ export interface PuddleWakeSource {
 
 const SITE_PUDDLE_TINTS: Readonly<Record<BaseSiteId, PuddleSiteTint>> = {
   'den-1': {
-    // DEN-1 hydraulic oil / amber sheen
-    baseHex: '#D97706',
-    sheenHex: '#FDE68A',
-    opacity: 0.76,
-    metalness: 0.34,
+    // DEN-1 dark glossy hydraulic oil slick with warm petrol-amber specular sheen
+    baseHex: '#1E293B',
+    sheenHex: '#FCD34D',
+    opacity: 0.84,
+    metalness: 0.48,
   },
   'slc-2': {
-    // SLC-2 greenhouse water / botanical nutrient teal
-    baseHex: '#0D9488',
+    // SLC-2 dark-slate greenhouse water mirror with crisp cool-teal meniscus sheen
+    baseHex: '#0F4C5C',
     sheenHex: '#99F6E4',
-    opacity: 0.68,
-    metalness: 0.24,
+    opacity: 0.78,
+    metalness: 0.42,
   },
   'phx-3': {
-    // PHX-3 cleanroom cyan cryo-coolant
-    baseHex: '#06B6D4',
+    // PHX-3 cleanroom liquid cryo-coolant mirror with icy cyan rim sheen
+    baseHex: '#0E4F6B',
     sheenHex: '#BAE6FD',
-    opacity: 0.72,
-    metalness: 0.32,
+    opacity: 0.82,
+    metalness: 0.46,
   },
   'abq-4': {
-    // ABQ-4 warm adobe terracotta glaze
-    baseHex: '#C2410C',
+    // ABQ-4 wet mineral clay glaze with warm sunlit amber specular rim
+    baseHex: '#432818',
     sheenHex: '#FDBA74',
-    opacity: 0.74,
-    metalness: 0.28,
+    opacity: 0.82,
+    metalness: 0.40,
   },
 };
 
@@ -279,11 +279,14 @@ export class PuddleBatch3D {
           [
             'if (uPlanarEnabled > 0.5) {',
             '  vec2 pScreenUv = gl_FragCoord.xy / max(uPlanarViewport, vec2(1.0));',
-            '  vec2 pReflUv = vec2(pScreenUv.x, 1.0 - pScreenUv.y) + rippleGradW.xz * 0.028;',
+            '  vec2 pReflUv = vec2(pScreenUv.x, 1.0 - pScreenUv.y) + rippleGradW.xz * 0.032;',
             '  vec3 pRefl = texture2D(uPlanarTex, clamp(pReflUv, 0.002, 0.998)).rgb;',
             '  vec3 pViewV = normalize(cameraPosition - vPuddleWorldPos);',
-            '  float pFresnel = 0.28 + 0.65 * pow(1.0 - clamp(abs(pViewV.y), 0.0, 1.0), 3.0);',
-            '  gl_FragColor.rgb = mix(gl_FragColor.rgb, pRefl * mix(vec3(1.0), uSheenColor, 0.18), clamp(pFresnel * 0.72, 0.18, 0.78));',
+            '  float pFresnel = 0.46 + 0.50 * pow(1.0 - clamp(abs(pViewV.y), 0.0, 1.0), 2.0);',
+            '  // Dark wet concrete meniscus ring around outer edge + crisp mirror interior.',
+            '  float wetEdge = smoothstep(puddleEdge - 0.16, puddleEdge - 0.02, puddleDist);',
+            '  vec3 mirrorCol = pRefl * mix(vec3(0.95), uSheenColor, 0.14) + uSheenColor * max(0.0, totalWave) * 0.24;',
+            '  gl_FragColor.rgb = mix(gl_FragColor.rgb, mirrorCol, clamp(pFresnel * (1.0 - wetEdge * 0.45), 0.35, 0.88));',
             '}',
             '#include <dithering_fragment>',
           ].join('\n'),

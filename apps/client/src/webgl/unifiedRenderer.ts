@@ -1945,13 +1945,20 @@ export class UnifiedWebGLRenderer {
         frame.visualSettings.postFx !== false &&
         frame.visualSettings.visualFx &&
         !reducedMotion;
+      const isGrazingCam = activeMode === 'chase' || activeMode === 'cab';
       const siteReflectBase =
         world.siteId?.startsWith('phx')
-          ? 0.36
+          ? isGrazingCam
+            ? 0.56
+            : 0.42
           : world.siteId?.startsWith('slc')
-            ? 0.28
-            : 0.24;
-      const floorReflStrength = siteReflectBase + effNight * 0.14;
+            ? isGrazingCam
+              ? 0.48
+              : 0.34
+            : isGrazingCam
+              ? 0.46
+              : 0.30;
+      const floorReflStrength = siteReflectBase + effNight * 0.16;
       this.planarReflections.render(
         this.gl,
         this.scene,
@@ -1960,6 +1967,7 @@ export class UnifiedWebGLRenderer {
           this.floor,
           this.ground,
           this.exteriorYard.apronMesh,
+          this.exteriorYard.interiorApronMesh,
           this.shadows.mesh,
           this.rings.mesh,
           this.puddles.mesh,

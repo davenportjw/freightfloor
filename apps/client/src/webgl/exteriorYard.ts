@@ -1,26 +1,28 @@
 /**
  * Living Exterior Distribution Yard & Camera-Cutaway Architectural Perimeter (`ExteriorYard3D`):
- * - Replaces the flat solid-color void outside the warehouse slab with a weathered asphalt
- *   freight apron (procedural diffuse + roughness canvas texture tiled seamlessly across the yard),
- *   painted truck parking bays, crosswalk stripes, concrete curbs, and dock bumpers.
- * - Frames the playable floor with architectural perimeter retaining walls & structural steel
- *   columns that smoothly cut away on whichever edges face the Iso camera (`updateCutaway(camRot)`)
- *   so visibility is never blocked in Iso view while grounding the warehouse as a real building.
- * - Instanced exterior storytelling props (1–2 draw calls): corrugated 40 ft shipping containers,
- *   concrete jersey barriers, yellow steel bollards, tall exterior yard floodlight poles with
- *   dusk-blooming LED heads, and regional site landmarks:
- *   - DEN-1: snow-dusted alpine evergreens & steel freight silos
- *   - SLC-2: botanical glasshouse planters & spruce clusters
- *   - PHX-3: angled photovoltaic solar panel arrays & desert boulders
- *   - ABQ-4: sandstone mesa outcrops, terracotta walls & adobe kiln chimneys
+ * - In **Iso view**, surrounds the playable warehouse slab with a weathered asphalt distribution
+ *   yard (procedural diffuse + roughness textures), painted truck parking bays, concrete curbs,
+ *   camera-cutaway perimeter retaining walls + steel H-columns, and textured instanced yard props:
+ *   corrugated steel 40 ft shipping containers (vertical ribs, corner castings, weathered bottom
+ *   grime, stenciled serial numbers), riveted galvanized bulk silos, jersey barriers, yellow
+ *   safety bollards, dusk-blooming exterior floodlight poles, and regional landmarks.
+ * - In **Chase & Cab views** (`!isIso`), hides the outdoor asphalt/road markings & outdoor yard
+ *   completely (`outdoorGroup.visible = false`) and swaps in a clean concrete **`interiorApronMesh`**
+ *   matching the warehouse floor slab inside `CabBackdrop`'s `±5.5 m` / `±16 m` enclosure walls so
+ *   no outdoor road or asphalt stripes ever appear indoors under the roof trusses!
  */
 import * as THREE from 'three';
 import { getCanonicalBaseSiteId, type BaseSiteId } from '@warehouse/protocol';
 import { getSiteTheme, type WorldMap } from '@warehouse/sim';
 import { TILE_M } from '../render/liftGeometry.js';
 import { parseColor } from '../fpv/boxSink.js';
+import { getSiteVisuals } from '../render/scenery.js';
 import { createBeveledBoxGeometry } from './bevelGeo.js';
 import type { ShiftLightingState } from './environment.js';
+
+/** Matches `CabBackdrop`'s Chase/Cab enclosure wall setbacks (`environment.ts`). */
+export const CAB_ENCLOSURE_PAD_X_M = 16;
+export const CAB_ENCLOSURE_PAD_Z_M = 5.5;
 
 export type ExteriorYardMapLike = Pick<WorldMap, 'w' | 'h'> &
   Partial<Pick<WorldMap, 'bays' | 'westDocks'>>;
@@ -109,23 +111,17 @@ export interface PerimeterCutawayMask {
 /**
  * Pure helper deciding which perimeter retaining walls stay raised in Iso view so camera-facing
  * walls cut away cleanly and never block forklifts or dock bays.
- *
- * In default Iso (`camRot = 0`), camera looks from South-East (+X, +Z) toward North-West (-X, -Z),
- * so North & West walls sit behind the warehouse while South & East walls cut away.
  */
 export function computePerimeterCutaway(
   camRot: number,
   isIso: boolean,
 ): PerimeterCutawayMask {
   if (!isIso) {
-    // In Chase/Cab views, CabBackdrop owns full walls; keep crisp low curbs on all 4 sides.
-    return { north: true, south: true, west: true, east: true };
+    return { north: false, south: false, west: false, east: false };
   }
   const yaw = (Number.isFinite(camRot) ? camRot : 0) + Math.PI / 4;
-  // Backward vector from scene toward camera in world XZ is `(sin(yaw), cos(yaw))`.
   const camDirX = Math.sin(yaw);
   const camDirZ = Math.cos(yaw);
-  // Keep a wall raised when it sits on the FAR side opposite the camera.
   return {
     north: camDirZ >= -0.15,
     south: camDirZ <= 0.15,
@@ -134,7 +130,9 @@ export function computePerimeterCutaway(
   };
 }
 
-interface BoxInstanceSpec {
+export type YardPropFinish = 'matte' | 'satin' | 'metal' | 'emissive' | 'container' | 'silo';
+
+export interface BoxInstanceSpec {
   x: number;
   y: number;
   z: number;
@@ -145,17 +143,20 @@ interface BoxInstanceSpec {
   rotX?: number;
   rotZ?: number;
   hex: string;
-  finish: 'matte' | 'satin' | 'metal' | 'emissive';
+  finish: YardPropFinish;
+  /** Semantic tag for testability & separation of road markings vs structures. */
+  kind?: 'stripe' | 'curb' | 'container' | 'barrier' | 'lamp' | 'landmark';
 }
 
-interface CylInstanceSpec {
+export interface CylInstanceSpec {
   x: number;
   y: number;
   z: number;
   r: number;
   h: number;
   hex: string;
-  finish: 'matte' | 'satin' | 'metal' | 'emissive';
+  finish: YardPropFinish;
+  kind?: 'bollard' | 'lamp' | 'silo' | 'landmark';
 }
 
 function detHash(n: number): number {
@@ -164,7 +165,7 @@ function detHash(n: number): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-/** Paint seamless 512×512 weathered asphalt color + roughness canvases for the exterior yard. */
+/** Paint seamless 512×512 weathered asphalt color + roughness canvases for the Iso exterior yard. */
 function createAsphaltTextures(pal: YardPalette): {
   colorTex: THREE.CanvasTexture | null;
   roughTex: THREE.CanvasTexture | null;
@@ -187,7 +188,6 @@ function createAsphaltTextures(pal: YardPalette): {
     rg.fillStyle = 'rgb(218,218,218)';
     rg.fillRect(0, 0, S, S);
 
-    // Broad asphalt patching & aggregate mottling (tile-wrapped cleanly).
     for (let i = 0; i < 64; i++) {
       const x = detHash(i * 7 + 1) * S;
       const y = detHash(i * 13 + 3) * S;
@@ -210,7 +210,6 @@ function createAsphaltTextures(pal: YardPalette): {
       rg.fill();
     }
 
-    // Crisp mineral aggregate speckles.
     cg.globalAlpha = 0.22;
     for (let i = 0; i < 1600; i++) {
       const x = detHash(i * 11 + 101) * S;
@@ -220,7 +219,6 @@ function createAsphaltTextures(pal: YardPalette): {
       cg.fillRect(x, y, sz, sz);
     }
 
-    // Subtle expansion tar seams (every 256 px).
     cg.globalAlpha = 0.34;
     cg.strokeStyle = '#1e242b';
     cg.lineWidth = 2;
@@ -252,8 +250,174 @@ function createAsphaltTextures(pal: YardPalette): {
 }
 
 /**
+ * Paint procedural corrugated 40 ft shipping container diffuse + bump maps (vertical steel ribs,
+ * top/bottom structural rails, weathered lower rust streaks, and stenciled unit markings).
+ * Base tint is neutral light grey so per-instance `setColorAt` liveries tint it richly!
+ */
+function createContainerTextures(): {
+  colorTex: THREE.CanvasTexture | null;
+  bumpTex: THREE.CanvasTexture | null;
+} {
+  if (typeof document === 'undefined') return { colorTex: null, bumpTex: null };
+  const W = 256;
+  const H = 128;
+  const cCv = document.createElement('canvas');
+  cCv.width = W;
+  cCv.height = H;
+  const cg = cCv.getContext('2d');
+
+  const bCv = document.createElement('canvas');
+  bCv.width = W;
+  bCv.height = H;
+  const bg = bCv.getContext('2d');
+
+  if (cg && bg) {
+    cg.fillStyle = '#e5e7eb';
+    cg.fillRect(0, 0, W, H);
+    bg.fillStyle = 'rgb(128,128,128)';
+    bg.fillRect(0, 0, W, H);
+
+    // Corrugated vertical steel panels (24 trapezoidal ribs across side wall).
+    const ribs = 24;
+    const step = W / ribs;
+    for (let i = 0; i < ribs; i++) {
+      const x = i * step;
+      cg.fillStyle = 'rgba(15,23,42,0.18)';
+      cg.fillRect(x, 10, step * 0.38, H - 20);
+      cg.fillStyle = 'rgba(255,255,255,0.14)';
+      cg.fillRect(x + step * 0.42, 10, step * 0.36, H - 20);
+
+      bg.fillStyle = 'rgb(64,64,64)';
+      bg.fillRect(x, 10, step * 0.40, H - 20);
+      bg.fillStyle = 'rgb(212,212,212)';
+      bg.fillRect(x + step * 0.42, 10, step * 0.42, H - 20);
+    }
+
+    // Structural top/bottom header beams & corner vertical posts.
+    cg.fillStyle = 'rgba(15,23,42,0.28)';
+    cg.fillRect(0, 0, W, 10);
+    cg.fillRect(0, H - 10, W, 10);
+    cg.fillRect(0, 0, 8, H);
+    cg.fillRect(W - 8, 0, 8, H);
+
+    // Subtle lower-skirt weathering / rust grime gradient.
+    const rustGrad = cg.createLinearGradient(0, H * 0.65, 0, H);
+    rustGrad.addColorStop(0.0, 'rgba(92,48,24,0.0)');
+    rustGrad.addColorStop(1.0, 'rgba(92,48,24,0.34)');
+    cg.fillStyle = rustGrad;
+    cg.fillRect(0, H * 0.65, W, H * 0.35);
+
+    // Crisp stenciled white freight serial markings & door lock bars.
+    cg.fillStyle = 'rgba(248,250,252,0.85)';
+    cg.fillRect(18, 22, 46, 5);
+    cg.fillRect(18, 31, 30, 3);
+    cg.fillRect(W - 44, 22, 24, 14);
+    cg.fillStyle = 'rgba(15,23,42,0.45)';
+    cg.fillRect(W - 40, 26, 16, 6);
+  }
+
+  const colorTex = new THREE.CanvasTexture(cCv);
+  colorTex.colorSpace = THREE.SRGBColorSpace;
+  colorTex.anisotropy = 4;
+  colorTex.needsUpdate = true;
+
+  const bumpTex = new THREE.CanvasTexture(bCv);
+  bumpTex.colorSpace = THREE.NoColorSpace;
+  bumpTex.anisotropy = 4;
+  bumpTex.needsUpdate = true;
+
+  return { colorTex, bumpTex };
+}
+
+/**
+ * Paint procedural bolted galvanized steel silo texture (horizontal bolted sheet rings, vertical
+ * seam rivets, subtle rain streaks, and safety band).
+ */
+function createSiloTextures(): {
+  colorTex: THREE.CanvasTexture | null;
+  bumpTex: THREE.CanvasTexture | null;
+} {
+  if (typeof document === 'undefined') return { colorTex: null, bumpTex: null };
+  const W = 256;
+  const H = 256;
+  const cCv = document.createElement('canvas');
+  cCv.width = W;
+  cCv.height = H;
+  const cg = cCv.getContext('2d');
+
+  const bCv = document.createElement('canvas');
+  bCv.width = W;
+  bCv.height = H;
+  const bg = bCv.getContext('2d');
+
+  if (cg && bg) {
+    cg.fillStyle = '#dfe5ec';
+    cg.fillRect(0, 0, W, H);
+    bg.fillStyle = 'rgb(128,128,128)';
+    bg.fillRect(0, 0, W, H);
+
+    // Horizontal corrugated galvanized rings + bolted overlap seams.
+    const rings = 12;
+    const rh = H / rings;
+    for (let r = 0; r < rings; r++) {
+      const y = r * rh;
+      cg.fillStyle = r % 2 === 0 ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)';
+      cg.fillRect(0, y, W, rh);
+      cg.fillStyle = 'rgba(30,41,59,0.34)';
+      cg.fillRect(0, y, W, 2);
+      bg.fillStyle = 'rgb(54,54,54)';
+      bg.fillRect(0, y, W, 2);
+      bg.fillStyle = 'rgb(186,186,186)';
+      bg.fillRect(0, y + 2, W, 2);
+
+      // Vertical plate seams & rivet dots
+      for (let v = 0; v < 8; v++) {
+        const x = ((v + (r % 2) * 0.5) / 8) * W;
+        cg.fillStyle = 'rgba(30,41,59,0.22)';
+        cg.fillRect(x, y, 1.5, rh);
+      }
+    }
+
+    // Subtle weathered rain streaks running down from top flange.
+    for (let i = 0; i < 28; i++) {
+      const x = detHash(i * 17 + 7) * W;
+      const len = 30 + detHash(i * 29 + 11) * 140;
+      const g = cg.createLinearGradient(x, 0, x, len);
+      g.addColorStop(0.0, 'rgba(30,41,59,0.22)');
+      g.addColorStop(1.0, 'rgba(30,41,59,0.0)');
+      cg.fillStyle = g;
+      cg.fillRect(x, 0, 2.5, len);
+    }
+
+    // Dark industrial safety band around upper mid-section.
+    cg.fillStyle = 'rgba(30,41,59,0.55)';
+    cg.fillRect(0, H * 0.24, W, 10);
+  }
+
+  const colorTex = new THREE.CanvasTexture(cCv);
+  colorTex.colorSpace = THREE.SRGBColorSpace;
+  colorTex.wrapS = THREE.RepeatWrapping;
+  colorTex.wrapT = THREE.RepeatWrapping;
+  colorTex.anisotropy = 4;
+  colorTex.needsUpdate = true;
+
+  const bumpTex = new THREE.CanvasTexture(bCv);
+  bumpTex.colorSpace = THREE.NoColorSpace;
+  bumpTex.wrapS = THREE.RepeatWrapping;
+  bumpTex.wrapT = THREE.RepeatWrapping;
+  bumpTex.anisotropy = 4;
+  bumpTex.needsUpdate = true;
+
+  return { colorTex, bumpTex };
+}
+
+/**
  * Pure layout generator producing exterior yard instanced prop specs & perimeter geometry
  * outside the `[0..wM] × [0..hM]` playable warehouse footprint.
+ *
+ * Every north/south outdoor yard drive stripe, barrier, container, and floodlight mast sits
+ * strictly outside `CabBackdrop`'s `±5.5 m` north/south enclosure walls (`z < -5.5` or `z > hM + 5.5`),
+ * and the entire `outdoorGroup` is hidden in Chase/Cab views so zero outdoor asphalt appears indoors.
  */
 export function buildExteriorYardSpecs(
   map: ExteriorYardMapLike,
@@ -271,37 +435,37 @@ export function buildExteriorYardSpecs(
   const cyls: CylInstanceSpec[] = [];
   const yardLampPositions: Array<{ x: number; z: number }> = [];
 
-  // 1. Concrete foundation curb apron framing all 4 edges of the warehouse slab.
+  // 1. Concrete foundation curb apron framing all 4 edges of the warehouse slab (Iso exterior curb).
   const curbT = 0.42;
   const curbH = 0.16;
   boxes.push(
-    { x: wM * 0.5, y: curbH * 0.5, z: -curbT * 0.5, sx: wM + curbT * 2, sy: curbH, sz: curbT, hex: pal.curbHex, finish: 'matte' },
-    { x: wM * 0.5, y: curbH * 0.5, z: hM + curbT * 0.5, sx: wM + curbT * 2, sy: curbH, sz: curbT, hex: pal.curbHex, finish: 'matte' },
-    { x: -curbT * 0.5, y: curbH * 0.5, z: hM * 0.5, sx: curbT, sy: curbH, sz: hM, hex: pal.curbHex, finish: 'matte' },
-    { x: wM + curbT * 0.5, y: curbH * 0.5, z: hM * 0.5, sx: curbT, sy: curbH, sz: hM, hex: pal.curbHex, finish: 'matte' },
+    { x: wM * 0.5, y: curbH * 0.5, z: -curbT * 0.5, sx: wM + curbT * 2, sy: curbH, sz: curbT, hex: pal.curbHex, finish: 'matte', kind: 'curb' },
+    { x: wM * 0.5, y: curbH * 0.5, z: hM + curbT * 0.5, sx: wM + curbT * 2, sy: curbH, sz: curbT, hex: pal.curbHex, finish: 'matte', kind: 'curb' },
+    { x: -curbT * 0.5, y: curbH * 0.5, z: hM * 0.5, sx: curbT, sy: curbH, sz: hM, hex: pal.curbHex, finish: 'matte', kind: 'curb' },
+    { x: wM + curbT * 0.5, y: curbH * 0.5, z: hM * 0.5, sx: curbT, sy: curbH, sz: hM, hex: pal.curbHex, finish: 'matte', kind: 'curb' },
   );
 
-  // 2. Painted asphalt truck lane stripes along West receiving apron & East shipping apron.
+  // 2. Painted asphalt outer-yard truck lane & perimeter drive stripes — positioned strictly
+  //    OUTSIDE `CabBackdrop`'s `±16 m` east/west and `±5.5 m` north/south enclosure envelopes!
   const pushStripe = (x: number, z: number, sx: number, sz: number, hex = pal.stripeHex) => {
-    boxes.push({ x, y: 0.008, z, sx, sy: 0.014, sz, hex, finish: 'matte' });
+    boxes.push({ x, y: 0.008, z, sx, sy: 0.014, sz, hex, finish: 'matte', kind: 'stripe' });
   };
   const baySpacing = Math.max(4.5, hM / 6);
   for (let z = 3.0; z < hM - 2.0; z += baySpacing) {
-    // East shipping yard truck guide stripes
-    pushStripe(wM + 6.2, z, 9.6, 0.14, '#e2e8f0');
-    // West receiving yard truck guide stripes
-    pushStripe(-6.2, z, 9.6, 0.14, '#e2e8f0');
+    // Exterior approach lane staging markings beyond the ±16 m CabBackdrop wall envelope
+    pushStripe(wM + CAB_ENCLOSURE_PAD_X_M + 4.8, z, 7.2, 0.14, '#e2e8f0');
+    pushStripe(-CAB_ENCLOSURE_PAD_X_M - 4.8, z, 7.2, 0.14, '#e2e8f0');
   }
-  // Yellow safety crosswalk bars along north & south apron perimeter drives.
+  // Yellow outer-yard perimeter drive dashes strictly outside ±5.5 m (`z = -7.3` & `z = hM + 7.3`).
   for (let x = 2.5; x < wM - 2.0; x += 3.2) {
-    pushStripe(x, -2.4, 1.5, 0.16, '#eab308');
-    pushStripe(x, hM + 2.4, 1.5, 0.16, '#eab308');
+    pushStripe(x, -(CAB_ENCLOSURE_PAD_Z_M + 1.8), 1.5, 0.16, '#eab308');
+    pushStripe(x, hM + (CAB_ENCLOSURE_PAD_Z_M + 1.8), 1.5, 0.16, '#eab308');
   }
 
   // 3. Yellow steel safety bollards flanking dock bays & warehouse corners.
   const pushBollard = (x: number, z: number) => {
-    cyls.push({ x, y: 0.45, z, r: 0.11, h: 0.9, hex: '#facc15', finish: 'satin' });
-    cyls.push({ x, y: 0.82, z, r: 0.116, h: 0.14, hex: '#0f172a', finish: 'matte' });
+    cyls.push({ x, y: 0.45, z, r: 0.11, h: 0.9, hex: '#facc15', finish: 'satin', kind: 'bollard' });
+    cyls.push({ x, y: 0.82, z, r: 0.116, h: 0.14, hex: '#0f172a', finish: 'matte', kind: 'bollard' });
   };
   for (const [cx, cz] of [
     [-0.65, -0.65],
@@ -327,57 +491,50 @@ export function buildExteriorYardSpecs(
     }
   }
 
-  // 4. Parked 40 ft corrugated shipping containers & jersey barriers on North & South outer yards
-  //    (strictly clear of East/West semi-rig departure clearance).
+  // 4. Textured corrugated 40 ft shipping containers & jersey barriers cleanly outside ±5.5 m walls.
   const pushContainer = (x: number, z: number, rotY: number, colorIdx: number, stacked = false) => {
     const col = pal.containerPalette[Math.abs(colorIdx) % pal.containerPalette.length]!;
     const len = 7.2;
     const wid = 2.35;
     const h = 2.45;
-    boxes.push({ x, y: h * 0.5, z, sx: len, sy: h, sz: wid, rotY, hex: col, finish: 'satin' });
-    // Roof corner casting trim rail
-    boxes.push({ x, y: h + 0.04, z, sx: len + 0.06, sy: 0.08, sz: wid + 0.06, rotY, hex: '#1e293b', finish: 'metal' });
+    boxes.push({ x, y: h * 0.5, z, sx: len, sy: h, sz: wid, rotY, hex: col, finish: 'container', kind: 'container' });
+    boxes.push({ x, y: h + 0.04, z, sx: len + 0.06, sy: 0.08, sz: wid + 0.06, rotY, hex: '#1e293b', finish: 'metal', kind: 'container' });
     if (stacked) {
       const col2 = pal.containerPalette[(Math.abs(colorIdx) + 2) % pal.containerPalette.length]!;
-      boxes.push({ x: x + 0.15, y: h * 1.5 + 0.08, z, sx: len, sy: h, sz: wid, rotY: rotY + 0.02, hex: col2, finish: 'satin' });
-      boxes.push({ x: x + 0.15, y: h * 2 + 0.12, z, sx: len + 0.06, sy: 0.08, sz: wid + 0.06, rotY: rotY + 0.02, hex: '#1e293b', finish: 'metal' });
+      boxes.push({ x: x + 0.15, y: h * 1.5 + 0.08, z, sx: len, sy: h, sz: wid, rotY: rotY + 0.02, hex: col2, finish: 'container', kind: 'container' });
+      boxes.push({ x: x + 0.15, y: h * 2 + 0.12, z, sx: len + 0.06, sy: 0.08, sz: wid + 0.06, rotY: rotY + 0.02, hex: '#1e293b', finish: 'metal', kind: 'container' });
     }
   };
 
-  // North staging yard containers (z = -8.6 .. -10.0, cleanly outside CabBackdrop's -5.5 m north wall)
   const northContainerCount = Math.max(2, Math.min(5, Math.floor(wM / 11)));
   for (let i = 0; i < northContainerCount; i++) {
     const cx = 5.5 + i * ((wM - 11) / Math.max(1, northContainerCount - 1));
     const jitter = (detHash(i * 31 + 5) - 0.5) * 0.12;
-    pushContainer(cx, -8.8 - (i % 2) * 1.3, jitter, i, i % 3 === 1);
+    pushContainer(cx, -9.8 - (i % 2) * 1.3, jitter, i, i % 3 === 1);
   }
 
-  // Concrete jersey barriers positioned cleanly outside CabBackdrop's +/-5.5 m perimeter walls
-  // so no exterior barrier ever appears indoors in Chase/Cab views while staying prominent in Iso.
   for (let x = 2.0; x < wM - 2.0; x += 3.6) {
-    boxes.push({ x, y: 0.42, z: hM + 6.35, sx: 2.8, sy: 0.84, sz: 0.55, hex: pal.curbHex, finish: 'matte' });
-    boxes.push({ x, y: 0.42, z: -6.35, sx: 2.8, sy: 0.84, sz: 0.55, hex: pal.curbHex, finish: 'matte' });
+    boxes.push({ x, y: 0.42, z: hM + 6.35, sx: 2.8, sy: 0.84, sz: 0.55, hex: pal.curbHex, finish: 'matte', kind: 'barrier' });
+    boxes.push({ x, y: 0.42, z: -6.35, sx: 2.8, sy: 0.84, sz: 0.55, hex: pal.curbHex, finish: 'matte', kind: 'barrier' });
   }
-  pushContainer(wM * 0.22, hM + 9.2, 0.04, 3, false);
-  pushContainer(wM * 0.72, hM + 9.5, -0.05, 1, false);
+  pushContainer(wM * 0.22, hM + 9.8, 0.04, 3, false);
+  pushContainer(wM * 0.72, hM + 10.1, -0.05, 1, false);
 
-  // 5. Tall exterior galvanized yard floodlight masts with glowing dusk LED heads,
-  //    strictly outside CabBackdrop's +/-5.5 m north/south enclosure so poles never pierce the roof.
+  // 5. Tall exterior galvanized yard floodlight masts outside ±5.5 m perimeter walls.
   const lampPts: Array<[number, number]> = [
-    [-3.6, -6.5],
-    [wM * 0.35, -6.5],
-    [wM * 0.72, -6.5],
-    [wM + 3.6, -6.5],
-    [-3.6, hM + 6.5],
-    [wM * 0.5, hM + 6.5],
-    [wM + 3.6, hM + 6.5],
+    [-3.6, -6.6],
+    [wM * 0.35, -6.6],
+    [wM * 0.72, -6.6],
+    [wM + 3.6, -6.6],
+    [-3.6, hM + 6.6],
+    [wM * 0.5, hM + 6.6],
+    [wM + 3.6, hM + 6.6],
   ];
   for (const [lx, lz] of lampPts) {
     yardLampPositions.push({ x: lx, z: lz });
-    // Concrete pole base + galvanized steel mast + crossbar + emissive LED flood head
-    cyls.push({ x: lx, y: 0.35, z: lz, r: 0.28, h: 0.7, hex: pal.curbHex, finish: 'matte' });
-    cyls.push({ x: lx, y: 4.5, z: lz, r: 0.11, h: 8.4, hex: '#64748b', finish: 'metal' });
-    boxes.push({ x: lx, y: 8.72, z: lz, sx: 1.15, sy: 0.14, sz: 0.22, hex: '#334155', finish: 'metal' });
+    cyls.push({ x: lx, y: 0.35, z: lz, r: 0.28, h: 0.7, hex: pal.curbHex, finish: 'matte', kind: 'lamp' });
+    cyls.push({ x: lx, y: 4.5, z: lz, r: 0.11, h: 8.4, hex: '#64748b', finish: 'metal', kind: 'lamp' });
+    boxes.push({ x: lx, y: 8.72, z: lz, sx: 1.15, sy: 0.14, sz: 0.22, hex: '#334155', finish: 'metal', kind: 'lamp' });
     boxes.push({
       x: lx,
       y: 8.60,
@@ -387,59 +544,57 @@ export function buildExteriorYardSpecs(
       sz: 0.26,
       hex: baseSite === 'phx-3' ? '#bae6fd' : baseSite === 'abq-4' ? '#fde68a' : '#fffbeb',
       finish: 'emissive',
+      kind: 'lamp',
     });
   }
 
-  // 6. Regional perimeter storytelling landmarks (outside north & west outer apron fences).
+  // 6. Regional perimeter storytelling landmarks.
   if (baseSite === 'phx-3') {
-    // Angled photovoltaic solar panel arrays along the north & south outer yard.
     for (let i = 0; i < 6; i++) {
       const sx = 4 + i * ((wM - 8) / 5);
-      const sz = -13.2;
-      cyls.push({ x: sx, y: 0.7, z: sz, r: 0.12, h: 1.4, hex: '#64748b', finish: 'metal' });
-      boxes.push({ x: sx, y: 1.65, z: sz, sx: 3.4, sy: 0.1, sz: 2.1, rotX: 0.38, hex: '#0c4a6e', finish: 'metal' });
-      boxes.push({ x: sx, y: 1.68, z: sz, sx: 3.48, sy: 0.06, sz: 2.18, rotX: 0.38, hex: '#94a3b8', finish: 'metal' });
+      const sz = -14.2;
+      cyls.push({ x: sx, y: 0.7, z: sz, r: 0.12, h: 1.4, hex: '#64748b', finish: 'metal', kind: 'landmark' });
+      boxes.push({ x: sx, y: 1.65, z: sz, sx: 3.4, sy: 0.1, sz: 2.1, rotX: 0.38, hex: '#0c4a6e', finish: 'metal', kind: 'landmark' });
+      boxes.push({ x: sx, y: 1.68, z: sz, sx: 3.48, sy: 0.06, sz: 2.18, rotX: 0.38, hex: '#94a3b8', finish: 'metal', kind: 'landmark' });
     }
-    // Red-ochre desert boulders & saguaro silhouettes on far outer perimeter.
     for (let i = 0; i < 6; i++) {
-      const bx = -13.5 + (i % 2) * -3.5;
+      const bx = -18.5 + (i % 2) * -3.5;
       const bz = 3 + i * (hM / 6);
-      cyls.push({ x: bx, y: 1.6, z: bz, r: 0.28, h: 3.2, hex: '#2e6f40', finish: 'matte' });
-      boxes.push({ x: bx + 1.4, y: 0.45, z: bz + 1.2, sx: 1.4, sy: 0.9, sz: 1.1, rotY: i * 0.7, hex: '#a16207', finish: 'matte' });
+      cyls.push({ x: bx, y: 1.6, z: bz, r: 0.28, h: 3.2, hex: '#2e6f40', finish: 'matte', kind: 'landmark' });
+      boxes.push({ x: bx + 1.4, y: 0.45, z: bz + 1.2, sx: 1.4, sy: 0.9, sz: 1.1, rotY: i * 0.7, hex: '#a16207', finish: 'matte', kind: 'landmark' });
     }
   } else if (baseSite === 'slc-2') {
-    // Lush spruce & botanical cedar planter beds around north & west yard borders.
     for (let i = 0; i < 9; i++) {
       const tx = -2 + i * ((wM + 4) / 8);
-      const tz = -12.8 - (i % 2) * 1.6;
+      const tz = -13.8 - (i % 2) * 1.6;
       const h = 3.2 + detHash(i * 19) * 2.2;
-      cyls.push({ x: tx, y: 0.75, z: tz, r: 0.22, h: 1.5, hex: '#713f12', finish: 'matte' });
-      cyls.push({ x: tx, y: 1.9 + h * 0.28, z: tz, r: 1.15, h: h * 0.55, hex: i % 2 === 0 ? '#15803d' : '#166534', finish: 'matte' });
-      cyls.push({ x: tx, y: 2.2 + h * 0.62, z: tz, r: 0.72, h: h * 0.42, hex: '#22c55e', finish: 'matte' });
+      cyls.push({ x: tx, y: 0.75, z: tz, r: 0.22, h: 1.5, hex: '#713f12', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: tx, y: 1.9 + h * 0.28, z: tz, r: 1.15, h: h * 0.55, hex: i % 2 === 0 ? '#15803d' : '#166534', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: tx, y: 2.2 + h * 0.62, z: tz, r: 0.72, h: h * 0.42, hex: '#22c55e', finish: 'matte', kind: 'landmark' });
     }
   } else if (baseSite === 'abq-4') {
-    // Terracotta kiln chimneys & stepped red-rock sandstone outcrops outside the north yard.
     for (let i = 0; i < 4; i++) {
       const kx = 6 + i * ((wM - 12) / 3);
-      const kz = -13.2;
-      boxes.push({ x: kx, y: 1.1, z: kz, sx: 3.4, sy: 2.2, sz: 2.8, hex: '#b45309', finish: 'matte' });
-      cyls.push({ x: kx + 0.8, y: 3.6, z: kz, r: 0.48, h: 3.6, hex: '#9a3412', finish: 'matte' });
-      cyls.push({ x: kx + 0.8, y: 5.5, z: kz, r: 0.56, h: 0.24, hex: '#334155', finish: 'metal' });
+      const kz = -14.2;
+      boxes.push({ x: kx, y: 1.1, z: kz, sx: 3.4, sy: 2.2, sz: 2.8, hex: '#b45309', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: kx + 0.8, y: 3.6, z: kz, r: 0.48, h: 3.6, hex: '#9a3412', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: kx + 0.8, y: 5.5, z: kz, r: 0.56, h: 0.24, hex: '#334155', finish: 'metal', kind: 'landmark' });
     }
   } else {
-    // DEN-1: Alpine steel bulk freight silos + snow-dusted evergreens along north yard border.
+    // DEN-1: Bolted galvanized steel bulk silos (textured!) + alpine evergreens
     for (let i = 0; i < 3; i++) {
       const sx = 6 + i * 5.2;
-      const sz = -13.0;
-      cyls.push({ x: sx, y: 3.4, z: sz, r: 1.65, h: 6.8, hex: '#cbd5e1', finish: 'metal' });
-      cyls.push({ x: sx, y: 7.0, z: sz, r: 1.72, h: 0.4, hex: '#475569', finish: 'metal' });
+      const sz = -14.0;
+      cyls.push({ x: sx, y: 3.4, z: sz, r: 1.65, h: 6.8, hex: '#cbd5e1', finish: 'silo', kind: 'silo' });
+      cyls.push({ x: sx, y: 7.0, z: sz, r: 1.72, h: 0.4, hex: '#475569', finish: 'metal', kind: 'silo' });
+      cyls.push({ x: sx, y: 7.45, z: sz, r: 0.65, h: 0.55, hex: '#334155', finish: 'metal', kind: 'silo' });
     }
     for (let i = 0; i < 7; i++) {
       const tx = wM * 0.48 + i * 3.8;
-      const tz = -12.6 - (i % 2) * 1.8;
-      cyls.push({ x: tx, y: 0.7, z: tz, r: 0.2, h: 1.4, hex: '#5c3a21', finish: 'matte' });
-      cyls.push({ x: tx, y: 2.3, z: tz, r: 1.05, h: 2.4, hex: '#1e4e3a', finish: 'matte' });
-      cyls.push({ x: tx, y: 3.9, z: tz, r: 0.65, h: 1.5, hex: '#285e47', finish: 'matte' });
+      const tz = -13.6 - (i % 2) * 1.8;
+      cyls.push({ x: tx, y: 0.7, z: tz, r: 0.2, h: 1.4, hex: '#5c3a21', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: tx, y: 2.3, z: tz, r: 1.05, h: 2.4, hex: '#1e4e3a', finish: 'matte', kind: 'landmark' });
+      cyls.push({ x: tx, y: 3.9, z: tz, r: 0.65, h: 1.5, hex: '#285e47', finish: 'matte', kind: 'landmark' });
     }
   }
 
@@ -447,29 +602,38 @@ export function buildExteriorYardSpecs(
 }
 
 /**
- * Renders the textured exterior asphalt yard, camera-cutaway architectural perimeter retaining
- * walls + steel columns, and instanced yard props (containers, bollards, floodlight poles,
- * and regional horizon landmarks).
+ * Renders the Iso-view textured exterior asphalt yard + cutaway perimeter walls + textured yard
+ * props (`outdoorGroup`), and swaps cleanly to an indoor concrete perimeter apron
+ * (`interiorApronMesh`) in Chase/Cab views so zero outdoor roads ever appear inside the building.
  */
 export class ExteriorYard3D {
   readonly group = new THREE.Group();
+  readonly outdoorGroup = new THREE.Group();
   readonly apronMesh: THREE.Mesh;
+  readonly interiorApronMesh: THREE.Mesh;
 
   private readonly boxGeo = createBeveledBoxGeometry(0.035, 1);
-  private readonly cylGeo = new THREE.CylinderGeometry(1, 1, 1, 14);
+  private readonly cylGeo = new THREE.CylinderGeometry(1, 1, 1, 16);
   private readonly planeGeo = new THREE.PlaneGeometry(1, 1);
 
   private readonly apronMat: THREE.MeshStandardMaterial;
+  private readonly interiorApronMat: THREE.MeshStandardMaterial;
   private readonly wallMat: THREE.MeshStandardMaterial;
   private readonly wallCapMat: THREE.MeshStandardMaterial;
   private readonly columnMat: THREE.MeshStandardMaterial;
   private readonly matteMat: THREE.MeshStandardMaterial;
   private readonly satinMat: THREE.MeshPhysicalMaterial;
   private readonly metalMat: THREE.MeshStandardMaterial;
+  private readonly containerMat: THREE.MeshPhysicalMaterial;
+  private readonly siloMat: THREE.MeshStandardMaterial;
   private readonly emissiveMat: THREE.MeshStandardMaterial;
 
   private apronColorTex: THREE.CanvasTexture | null = null;
   private apronRoughTex: THREE.CanvasTexture | null = null;
+  private containerColorTex: THREE.CanvasTexture | null = null;
+  private containerBumpTex: THREE.CanvasTexture | null = null;
+  private siloColorTex: THREE.CanvasTexture | null = null;
+  private siloBumpTex: THREE.CanvasTexture | null = null;
 
   private readonly wallSides: {
     north: THREE.Group;
@@ -492,12 +656,28 @@ export class ExteriorYard3D {
 
   constructor(parent?: THREE.Object3D) {
     this.group.name = 'exterior-yard-3d';
+    this.outdoorGroup.name = 'exterior-yard-outdoor';
+    this.group.add(this.outdoorGroup);
+
+    const contTex = createContainerTextures();
+    this.containerColorTex = contTex.colorTex;
+    this.containerBumpTex = contTex.bumpTex;
+
+    const siloTex = createSiloTextures();
+    this.siloColorTex = siloTex.colorTex;
+    this.siloBumpTex = siloTex.bumpTex;
 
     this.apronMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.88,
       metalness: 0.03,
       envMapIntensity: 0.35,
+    });
+    this.interiorApronMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.84,
+      metalness: 0.03,
+      envMapIntensity: 0.32,
     });
     this.wallMat = new THREE.MeshStandardMaterial({
       color: 0xcbd5e1,
@@ -537,6 +717,26 @@ export class ExteriorYard3D {
       metalness: 0.68,
       envMapIntensity: 0.92,
     });
+    this.containerMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: this.containerColorTex,
+      bumpMap: this.containerBumpTex,
+      bumpScale: 0.045,
+      roughness: 0.52,
+      metalness: 0.34,
+      clearcoat: 0.22,
+      clearcoatRoughness: 0.38,
+      envMapIntensity: 0.68,
+    });
+    this.siloMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.siloColorTex,
+      bumpMap: this.siloBumpTex,
+      bumpScale: 0.035,
+      roughness: 0.38,
+      metalness: 0.64,
+      envMapIntensity: 0.88,
+    });
     this.emissiveMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       emissive: new THREE.Color(0xffffff),
@@ -550,7 +750,16 @@ export class ExteriorYard3D {
     this.apronMesh.rotation.x = -Math.PI / 2;
     this.apronMesh.position.y = -0.025;
     this.apronMesh.receiveShadow = true;
-    this.group.add(this.apronMesh);
+    this.outdoorGroup.add(this.apronMesh);
+
+    // Clean concrete indoor floor extension covering `CabBackdrop`'s ±16m / ±5.5m perimeter in Chase/Cab.
+    this.interiorApronMesh = new THREE.Mesh(this.planeGeo, this.interiorApronMat);
+    this.interiorApronMesh.name = 'interior-concrete-apron';
+    this.interiorApronMesh.rotation.x = -Math.PI / 2;
+    this.interiorApronMesh.position.y = -0.02;
+    this.interiorApronMesh.receiveShadow = true;
+    this.interiorApronMesh.visible = false;
+    this.group.add(this.interiorApronMesh);
 
     this.wallSides = {
       north: new THREE.Group(),
@@ -562,7 +771,7 @@ export class ExteriorYard3D {
     this.wallSides.south.name = 'perimeter-wall-south';
     this.wallSides.west.name = 'perimeter-wall-west';
     this.wallSides.east.name = 'perimeter-wall-east';
-    this.group.add(
+    this.outdoorGroup.add(
       this.wallSides.north,
       this.wallSides.south,
       this.wallSides.west,
@@ -587,10 +796,11 @@ export class ExteriorYard3D {
     this.lastBuildKey = key;
 
     const pal = yardPaletteForSite(baseSite);
+    const vis = getSiteVisuals(baseSite);
     const wM = map.w * TILE_M;
     const hM = map.h * TILE_M;
 
-    // 1. Rebuild textured asphalt yard apron covering 4.5× the warehouse footprint.
+    // 1. Rebuild textured asphalt yard apron (Iso) + indoor concrete perimeter apron (Chase/Cab).
     this.disposeApronTextures();
     const { colorTex, roughTex } = createAsphaltTextures(pal);
     this.apronColorTex = colorTex;
@@ -608,28 +818,53 @@ export class ExteriorYard3D {
     this.apronMesh.scale.set(apronW, apronH, 1);
     this.apronMesh.position.set(wM * 0.5, -0.025, hM * 0.5);
 
+    this.interiorApronMat.color.set(vis.floorBorder);
+    this.interiorApronMesh.scale.set(
+      wM + CAB_ENCLOSURE_PAD_X_M * 2 + 2,
+      hM + CAB_ENCLOSURE_PAD_Z_M * 2 + 2,
+      1,
+    );
+    this.interiorApronMesh.position.set(wM * 0.5, -0.02, hM * 0.5);
+
     this.wallMat.color.set(pal.wallHex);
     this.wallCapMat.color.set(pal.wallTrimHex);
     this.columnMat.color.set(pal.columnHex);
 
-    // 2. Rebuild cutaway architectural perimeter walls (low 1.55 m parapet + coping cap + H-columns).
+    // 2. Rebuild cutaway architectural perimeter walls.
     this.rebuildPerimeterWalls(map, wM, hM);
 
-    // 3. Rebuild instanced yard props (containers, barriers, bollards, floodlight poles, landmarks).
+    // 3. Rebuild instanced yard props (with dedicated textured container & silo materials).
     this.clearProps();
     const { boxes, cyls } = buildExteriorYardSpecs(map, baseSite);
     this.propCount = boxes.length + cyls.length;
 
-    const matFor = (f: BoxInstanceSpec['finish']) =>
-      f === 'matte'
-        ? this.matteMat
-        : f === 'satin'
-          ? this.satinMat
-          : f === 'metal'
-            ? this.metalMat
-            : this.emissiveMat;
+    const matFor = (f: YardPropFinish): THREE.Material => {
+      switch (f) {
+        case 'matte':
+          return this.matteMat;
+        case 'satin':
+          return this.satinMat;
+        case 'metal':
+          return this.metalMat;
+        case 'container':
+          return this.containerMat;
+        case 'silo':
+          return this.siloMat;
+        case 'emissive':
+          return this.emissiveMat;
+      }
+    };
 
-    const buildInstancedBoxes = (finish: BoxInstanceSpec['finish']) => {
+    const allFinishes: readonly YardPropFinish[] = [
+      'matte',
+      'satin',
+      'metal',
+      'container',
+      'silo',
+      'emissive',
+    ];
+
+    const buildInstancedBoxes = (finish: YardPropFinish) => {
       const items = boxes.filter((b) => b.finish === finish);
       if (items.length === 0) return;
       const mesh = new THREE.InstancedMesh(this.boxGeo, matFor(finish), items.length);
@@ -650,11 +885,11 @@ export class ExteriorYard3D {
       }
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-      this.group.add(mesh);
+      this.outdoorGroup.add(mesh);
       this.propMeshes.push(mesh);
     };
 
-    const buildInstancedCyls = (finish: CylInstanceSpec['finish']) => {
+    const buildInstancedCyls = (finish: YardPropFinish) => {
       const items = cyls.filter((c) => c.finish === finish);
       if (items.length === 0) return;
       const mesh = new THREE.InstancedMesh(this.cylGeo, matFor(finish), items.length);
@@ -674,38 +909,50 @@ export class ExteriorYard3D {
       }
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-      this.group.add(mesh);
+      this.outdoorGroup.add(mesh);
       this.propMeshes.push(mesh);
     };
 
-    for (const fin of ['matte', 'satin', 'metal', 'emissive'] as const) {
+    for (const fin of allFinishes) {
       buildInstancedBoxes(fin);
       buildInstancedCyls(fin);
     }
   }
 
-  /** Sync cutaway perimeter wall visibility and shift-lighting emissives/env intensities. */
+  /**
+   * Toggle between outdoor asphalt yard + cutaway walls (Iso) and seamless indoor concrete
+   * apron (Chase/Cab inside `CabBackdrop`), and sync lighting intensities.
+   */
   update(camRot: number, isIso: boolean, lighting: ShiftLightingState, effNight: number): void {
     const mask = computePerimeterCutaway(camRot, isIso);
     this.lastCutaway = mask;
-    // In Chase/Cab views, CabBackdrop renders the full enclosing warehouse walls, so hide low cutaway walls
-    // to keep dock exits clean while keeping the exterior asphalt yard, containers, and floodlights visible!
-    const showCutaway = isIso;
-    this.wallSides.north.visible = showCutaway && mask.north;
-    this.wallSides.south.visible = showCutaway && mask.south;
-    this.wallSides.west.visible = showCutaway && mask.west;
-    this.wallSides.east.visible = showCutaway && mask.east;
+
+    // Strictly hide outdoor asphalt, road markings & outdoor yard when CabBackdrop encloses Chase/Cab.
+    this.outdoorGroup.visible = isIso;
+    this.interiorApronMesh.visible = !isIso;
+
+    this.wallSides.north.visible = isIso && mask.north;
+    this.wallSides.south.visible = isIso && mask.south;
+    this.wallSides.west.visible = isIso && mask.west;
+    this.wallSides.east.visible = isIso && mask.east;
 
     const env = Math.max(0.25, lighting.envIntensity);
     this.apronMat.envMapIntensity = env * 0.45;
+    this.interiorApronMat.envMapIntensity = env * 0.35;
     this.satinMat.envMapIntensity = env * 0.95;
+    this.containerMat.envMapIntensity = env * 0.92;
+    this.siloMat.envMapIntensity = env * 1.25;
     this.metalMat.envMapIntensity = env * 1.35;
-    this.emissiveMat.emissiveIntensity = 1.1 + effNight * 1.95;
+    this.emissiveMat.emissiveIntensity = 1.15 + effNight * 1.95;
   }
 
   refreshTextures(): void {
     if (this.apronColorTex) this.apronColorTex.needsUpdate = true;
     if (this.apronRoughTex) this.apronRoughTex.needsUpdate = true;
+    if (this.containerColorTex) this.containerColorTex.needsUpdate = true;
+    if (this.containerBumpTex) this.containerBumpTex.needsUpdate = true;
+    if (this.siloColorTex) this.siloColorTex.needsUpdate = true;
+    if (this.siloBumpTex) this.siloBumpTex.needsUpdate = true;
   }
 
   private rebuildPerimeterWalls(map: ExteriorYardMapLike, wM: number, hM: number): void {
@@ -748,7 +995,6 @@ export class ExteriorYard3D {
       target.add(col);
     };
 
-    // North & South continuous parapet walls with regular steel H-columns.
     addSegment(this.wallSides.north, wM * 0.5, -0.18, wM + 0.4, wallT);
     addSegment(this.wallSides.south, wM * 0.5, hM + 0.18, wM + 0.4, wallT);
     const colStep = Math.max(6, wM / 6);
@@ -757,7 +1003,6 @@ export class ExteriorYard3D {
       addColumn(this.wallSides.south, Math.min(wM, x), hM + 0.18);
     }
 
-    // West & East segmented parapet walls leaving wide clean openings at every dock bay.
     const emitGappedSide = (
       target: THREE.Group,
       wallX: number,
@@ -790,7 +1035,7 @@ export class ExteriorYard3D {
 
   private clearProps(): void {
     for (const m of this.propMeshes.splice(0)) {
-      this.group.remove(m);
+      this.outdoorGroup.remove(m);
       m.dispose();
     }
     this.propCount = 0;
@@ -806,17 +1051,24 @@ export class ExteriorYard3D {
   dispose(): void {
     this.clearProps();
     this.disposeApronTextures();
+    this.containerColorTex?.dispose();
+    this.containerBumpTex?.dispose();
+    this.siloColorTex?.dispose();
+    this.siloBumpTex?.dispose();
     this.group.parent?.remove(this.group);
     this.boxGeo.dispose();
     this.cylGeo.dispose();
     this.planeGeo.dispose();
     this.apronMat.dispose();
+    this.interiorApronMat.dispose();
     this.wallMat.dispose();
     this.wallCapMat.dispose();
     this.columnMat.dispose();
     this.matteMat.dispose();
     this.satinMat.dispose();
     this.metalMat.dispose();
+    this.containerMat.dispose();
+    this.siloMat.dispose();
     this.emissiveMat.dispose();
   }
 }

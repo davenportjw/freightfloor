@@ -5,10 +5,13 @@ import type { Pose } from '../../src/render/motion.js';
 import { computeShiftLighting } from '../../src/webgl/environment.js';
 import {
   buildExteriorYardSpecs,
+  CAB_ENCLOSURE_PAD_X_M,
+  CAB_ENCLOSURE_PAD_Z_M,
   computePerimeterCutaway,
   ExteriorYard3D,
   yardPaletteForSite,
 } from '../../src/webgl/exteriorYard.js';
+import { TILE_M } from '../../src/render/liftGeometry.js';
 import { WetTireTrailBatch3D } from '../../src/webgl/fx3d.js';
 import {
   INTERIOR_MAPPING_FRAGMENT,
@@ -49,12 +52,33 @@ describe('ExteriorYard3D & camera-cutaway perimeter', () => {
     expect(specs.cyls.length).toBeGreaterThan(10);
     expect(specs.yardLampPositions.length).toBeGreaterThanOrEqual(6);
 
+    // Every outdoor road stripe, jersey barrier, container, and floodlight mast MUST lie strictly
+    // outside CabBackdrop's +/-16 m X and +/-5.5 m Z Chase/Cab interior enclosure walls.
+    const wM = world.map.w * TILE_M;
+    const hM = world.map.h * TILE_M;
+    for (const b of specs.boxes) {
+      if (b.kind === 'curb') continue;
+      const insideX = b.x + b.sx * 0.5 > -CAB_ENCLOSURE_PAD_X_M && b.x - b.sx * 0.5 < wM + CAB_ENCLOSURE_PAD_X_M;
+      const insideZ = b.z + b.sz * 0.5 > -CAB_ENCLOSURE_PAD_Z_M && b.z - b.sz * 0.5 < hM + CAB_ENCLOSURE_PAD_Z_M;
+      expect(insideX && insideZ).toBe(false);
+    }
+    for (const lp of specs.yardLampPositions) {
+      expect(lp.z < -CAB_ENCLOSURE_PAD_Z_M || lp.z > hM + CAB_ENCLOSURE_PAD_Z_M).toBe(true);
+    }
+
     const scene = new THREE.Scene();
     const yard = new ExteriorYard3D(scene);
     yard.rebuild(world.map, 'phx-3');
     expect(yard.getPropCount()).toBe(specs.boxes.length + specs.cyls.length);
     yard.update(0, true, computeShiftLighting(355, 'phx-3', true), 0.18);
     expect(yard.getCutawayState().north).toBe(true);
+    expect(yard.outdoorGroup.visible).toBe(true);
+    expect(yard.interiorApronMesh.visible).toBe(false);
+
+    // In Chase/Cab (!isIso), outdoor asphalt/props hide completely and indoor concrete apron takes over.
+    yard.update(0, false, computeShiftLighting(355, 'phx-3', true), 0.18);
+    expect(yard.outdoorGroup.visible).toBe(false);
+    expect(yard.interiorApronMesh.visible).toBe(true);
     yard.dispose();
     expect(yard.group.parent).toBeNull();
   });
