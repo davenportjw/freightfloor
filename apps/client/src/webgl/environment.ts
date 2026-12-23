@@ -95,132 +95,132 @@ interface SiteLightProfile {
  */
 const DAWN_HANDOVER: Omit<LightingKeyframe, 't'> = {
   sunDir: [0.16, 0.80, -0.58],
-  sunColor: 0xddeafe,
-  sunIntensity: 0.96,
-  hemiSky: 0xd4e5fa,
-  hemiGround: 0x8698b0,
-  hemiIntensity: 1.56,
+  sunColor: 0xd6e6ff,
+  sunIntensity: 1.25,
+  hemiSky: 0xb6cde8,
+  hemiGround: 0x3a4b62,
+  hemiIntensity: 1.51,
   bgTint: 0xb6cae2,
   bgTintAmount: 0.24,
   bgLift: 0.91,
-  shadowOpacity: 0.23,
+  shadowOpacity: 0.35,
   nightFactor: 0.24,
-  envIntensity: 0.48,
+  envIntensity: 0.56,
 };
 
 const KEYFRAMES: readonly LightingKeyframe[] = [
   { t: 0, ...DAWN_HANDOVER },
   {
-    // Morning: crisp cool daylight, sun slightly lower east-north
+    // Morning: crisp cool directional key vs deep slate bounce shadows
     t: 60,
     sunDir: [0.34, 0.76, -0.55],
-    sunColor: 0xf0f7ff,
-    sunIntensity: 1.04,
-    hemiSky: 0xebf4ff,
-    hemiGround: 0x90a0b5,
-    hemiIntensity: 1.62,
+    sunColor: 0xeef6ff,
+    sunIntensity: 1.55,
+    hemiSky: 0xc8daf0,
+    hemiGround: 0x3e4f66,
+    hemiIntensity: 1.52,
     bgTint: 0xdce8f8,
     bgTintAmount: 0.14,
     bgLift: 0.99,
-    shadowOpacity: 0.26,
+    shadowOpacity: 0.40,
     nightFactor: 0.0,
-    envIntensity: 0.50,
+    envIntensity: 0.62,
   },
   {
     // Late morning -> midday transition
     t: 130,
     sunDir: [-0.36, 0.84, -0.40],
-    sunColor: 0xfbfdff,
-    sunIntensity: 1.06,
-    hemiSky: 0xf5f9ff,
-    hemiGround: 0x94a3b8,
-    hemiIntensity: 1.65,
+    sunColor: 0xfffcf5,
+    sunIntensity: 1.68,
+    hemiSky: 0xcfdff2,
+    hemiGround: 0x415268,
+    hemiIntensity: 1.52,
     bgTint: 0xffffff,
     bgTintAmount: 0.02,
     bgLift: 1.0,
-    shadowOpacity: 0.27,
+    shadowOpacity: 0.42,
     nightFactor: 0.0,
-    envIntensity: 0.52,
+    envIntensity: 0.65,
   },
   {
-    // Peak midday: neutral architectural daylight matching cabRenderer SUN_DIR (-0.6, 1, -0.35)
+    // Peak midday: bold crisp daylight key-to-fill contrast under AgX with zero bloom washout
     t: MIDDAY_REFERENCE_MIN,
     sunDir: [-0.6, 1.0, -0.35],
-    sunColor: 0xfffdf8,
-    sunIntensity: 1.08,
-    hemiSky: 0xf8fbff,
-    hemiGround: 0x96a4b8,
-    hemiIntensity: 1.66,
+    sunColor: 0xfffaf0,
+    sunIntensity: 1.72,
+    hemiSky: 0xd2e1f4,
+    hemiGround: 0x42536a,
+    hemiIntensity: 1.52,
     bgTint: 0xffffff,
     bgTintAmount: 0.0,
     bgLift: 1.0,
-    shadowOpacity: 0.28,
+    shadowOpacity: 0.44,
     nightFactor: 0.0,
-    envIntensity: 0.52,
+    envIntensity: 0.66,
   },
   {
-    // End of midday
+    // End of midday -> late afternoon warmth
     t: 295,
     sunDir: [-0.60, 0.86, -0.26],
-    sunColor: 0xfff6e8,
-    sunIntensity: 1.10,
-    hemiSky: 0xf1f6fd,
-    hemiGround: 0x999ea8,
-    hemiIntensity: 1.62,
+    sunColor: 0xffefd4,
+    sunIntensity: 1.76,
+    hemiSky: 0xc9d9ec,
+    hemiGround: 0x4a5262,
+    hemiIntensity: 1.52,
     bgTint: 0xf3e8d8,
     bgTintAmount: 0.08,
     bgLift: 0.99,
-    shadowOpacity: 0.29,
+    shadowOpacity: 0.45,
     nightFactor: 0.02,
-    envIntensity: 0.51,
+    envIntensity: 0.64,
   },
   {
-    // Golden shift change: subtle warm amber key tint, slightly longer soft shadows
+    // Golden shift change: dramatic warm amber key vs deep cool-slate shadows
     t: 355,
     sunDir: [-0.72, 0.66, -0.26],
-    sunColor: 0xffd9a0,
-    sunIntensity: 1.12,
-    hemiSky: 0xdbe6f6,
-    hemiGround: 0x9d9083,
-    hemiIntensity: 1.56,
+    sunColor: 0xffc67a,
+    sunIntensity: 1.84,
+    hemiSky: 0xb7cbe4,
+    hemiGround: 0x52453d,
+    hemiIntensity: 1.51,
     bgTint: 0xe6cfb6,
     bgTintAmount: 0.24,
     bgLift: 0.95,
-    shadowOpacity: 0.30,
+    shadowOpacity: 0.46,
     nightFactor: 0.18,
-    envIntensity: 0.48,
+    envIntensity: 0.62,
   },
   {
     // Early twilight onset
     t: 405,
     sunDir: [-0.52, 0.78, -0.35],
-    sunColor: 0xd6e1f6,
-    sunIntensity: 0.94,
-    hemiSky: 0xc5d8f0,
-    hemiGround: 0x8294ac,
-    hemiIntensity: 1.52,
+    sunColor: 0xcbdbf5,
+    sunIntensity: 1.32,
+    hemiSky: 0xa6c0e0,
+    hemiGround: 0x35475e,
+    hemiIntensity: 1.50,
     bgTint: 0xa7bed8,
     bgTintAmount: 0.34,
     bgLift: 0.87,
-    shadowOpacity: 0.24,
+    shadowOpacity: 0.38,
     nightFactor: 0.48,
-    envIntensity: 0.46,
+    envIntensity: 0.56,
   },
   {
-    // Peak late/twilight shift: cool slate-blue skylight ambience (>= 75% readability!)
+    // Peak late/twilight shift: moody slate-blue ambience (>= 75% readability!) with luminous fixtures
     t: 445,
     sunDir: [-0.22, 0.86, -0.46],
-    sunColor: 0xc2d8f8,
-    sunIntensity: 0.86,
-    hemiSky: 0xb9d2f2,
-    hemiGround: 0x7c90aa,
+    sunColor: 0xb6d2fa,
+    sunIntensity: 1.12,
+    hemiSky: 0x9abbe2,
+    hemiGround: 0x2d3f56,
     hemiIntensity: 1.50,
     bgTint: 0x94aecb,
     bgTintAmount: 0.42,
     bgLift: 0.84,
-    shadowOpacity: 0.21,
+    shadowOpacity: 0.34,
     nightFactor: 0.72,
-    envIntensity: 0.45,
+    envIntensity: 0.54,
   },
   { t: SHIFT_DURATION_MIN, ...DAWN_HANDOVER },
 ];
@@ -231,8 +231,8 @@ const SITE_LIGHT_PROFILES: Record<BaseSiteId, SiteLightProfile> = {
     sunTintMix: 0.05,
     skyTint: 0xeaf2fc,
     skyTintMix: 0.08,
-    groundTint: 0x94a3b8,
-    groundTintMix: 0.10,
+    groundTint: 0x4d5e74,
+    groundTintMix: 0.14,
     envMul: 1.0,
     goldenWarmth: 0.0,
   },
@@ -241,9 +241,9 @@ const SITE_LIGHT_PROFILES: Record<BaseSiteId, SiteLightProfile> = {
     sunTintMix: 0.08,
     skyTint: 0xdcf4e6,
     skyTintMix: 0.16,
-    groundTint: 0x7fa38c,
-    groundTintMix: 0.18,
-    envMul: 1.02,
+    groundTint: 0x4b6e59,
+    groundTintMix: 0.22,
+    envMul: 1.05,
     goldenWarmth: 0.0,
   },
   'phx-3': {
@@ -251,9 +251,9 @@ const SITE_LIGHT_PROFILES: Record<BaseSiteId, SiteLightProfile> = {
     sunTintMix: 0.10,
     skyTint: 0xd4ecff,
     skyTintMix: 0.18,
-    groundTint: 0x7f9bb8,
-    groundTintMix: 0.18,
-    envMul: 1.12,
+    groundTint: 0x486584,
+    groundTintMix: 0.22,
+    envMul: 1.22,
     goldenWarmth: -0.1,
   },
   'abq-4': {
@@ -261,10 +261,10 @@ const SITE_LIGHT_PROFILES: Record<BaseSiteId, SiteLightProfile> = {
     sunTintMix: 0.12,
     skyTint: 0xf4e8dc,
     skyTintMix: 0.14,
-    groundTint: 0xb1957d,
-    groundTintMix: 0.22,
+    groundTint: 0x7c5d47,
+    groundTintMix: 0.25,
     envMul: 0.96,
-    goldenWarmth: 0.25,
+    goldenWarmth: 0.32,
   },
 };
 
@@ -404,72 +404,142 @@ export function computeShiftLighting(
   };
 }
 
+interface HdrEnvPalette {
+  ceiling: number;
+  wall: number;
+  floor: number;
+  skylightRgb: [number, number, number];
+  keySunRgb: [number, number, number];
+  dockWarmRgb: [number, number, number];
+  clerestoryRgb: [number, number, number];
+}
+
+const SITE_HDR_ENV_PALETTES: Readonly<Record<BaseSiteId, HdrEnvPalette>> = {
+  // High-contrast studio/warehouse shell: dark architectural surround so diffuse irradiance
+  // stays rich (never milky) while slim >3.5 HDR skylight tubes pop crisp specular glints.
+  'den-1': {
+    ceiling: 0x1c2533,
+    wall: 0x334155,
+    floor: 0x161e2a,
+    skylightRgb: [3.8, 4.1, 4.6],
+    keySunRgb: [6.2, 5.9, 5.2],
+    dockWarmRgb: [2.4, 1.5, 0.75],
+    clerestoryRgb: [1.35, 1.55, 1.85],
+  },
+  'slc-2': {
+    ceiling: 0x1a2c25,
+    wall: 0x2e493d,
+    floor: 0x15221c,
+    skylightRgb: [4.0, 4.4, 3.8],
+    keySunRgb: [6.4, 6.0, 4.8],
+    dockWarmRgb: [2.3, 1.7, 0.85],
+    clerestoryRgb: [1.35, 1.7, 1.45],
+  },
+  'phx-3': {
+    ceiling: 0x182636,
+    wall: 0x2e455c,
+    floor: 0x13202d,
+    skylightRgb: [3.6, 4.6, 5.4],
+    keySunRgb: [5.6, 6.4, 7.0],
+    dockWarmRgb: [1.6, 2.6, 3.4],
+    clerestoryRgb: [1.3, 1.8, 2.3],
+  },
+  'abq-4': {
+    ceiling: 0x2a211c,
+    wall: 0x4c3b30,
+    floor: 0x1e1612,
+    skylightRgb: [4.4, 3.7, 2.9],
+    keySunRgb: [6.8, 5.4, 3.6],
+    dockWarmRgb: [2.8, 1.5, 0.65],
+    clerestoryRgb: [1.7, 1.35, 1.05],
+  },
+};
+
 /**
- * Generates a lightweight studio/warehouse `PMREMGenerator` environment map once from a
- * procedural 256×128 offscreen equirectangular canvas (overhead high-bay skylight strips +
- * architectural clerestory horizon + soft concrete floor bounce).
+ * Generates a true **HDR** procedural studio/warehouse `PMREMGenerator` environment map by
+ * rendering an internal linear-HDR light-rig scene (`fromScene`) containing >1.0 luminance
+ * overhead high-bay skylight strips, a strong directional sun lobe, clerestory ribbons, and
+ * warm/cool dock bounce panels — so metallic masts, forks, clearcoat hoods, glass, and wet
+ * puddles catch authentic HDR specular glints with zero external HDRI assets.
  *
- * Disposes intermediate canvas texture and `PMREMGenerator` immediately; calling `.dispose()`
- * on the returned texture also disposes its backing `WebGLRenderTarget`.
+ * Disposes intermediate geometries, materials, and `PMREMGenerator` immediately; calling
+ * `.dispose()` on the returned texture also disposes its backing `WebGLRenderTarget`.
  */
-export function createWarehouseEnvMap(gl: THREE.WebGLRenderer): THREE.Texture {
-  const W = 256;
-  const H = 128;
-  const cv = document.createElement('canvas');
-  cv.width = W;
-  cv.height = H;
-  const g = cv.getContext('2d');
-  if (g) {
-    // Vertical architectural warehouse environment gradient (ceiling -> clerestory -> concrete bounce).
-    const grad = g.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0.0, '#d8e3f0');
-    grad.addColorStop(0.32, '#e4ecf5');
-    grad.addColorStop(0.47, '#eef3f9');
-    grad.addColorStop(0.51, '#c8d3e0');
-    grad.addColorStop(0.62, '#a7b4c4');
-    grad.addColorStop(1.0, '#808e9f');
-    g.fillStyle = grad;
-    g.fillRect(0, 0, W, H);
+export function createWarehouseEnvMap(gl: THREE.WebGLRenderer, siteId = 'den-1'): THREE.Texture {
+  const baseSite = getCanonicalBaseSiteId(getSiteTheme(siteId).id);
+  const pal = SITE_HDR_ENV_PALETTES[baseSite];
 
-    // Subtle clerestory horizon band (soft indirect skylight around upper perimeter).
-    const clere = g.createLinearGradient(0, H * 0.36, 0, H * 0.50);
-    clere.addColorStop(0.0, 'rgba(255,255,255,0)');
-    clere.addColorStop(0.5, 'rgba(248,252,255,0.55)');
-    clere.addColorStop(1.0, 'rgba(255,255,255,0)');
-    g.fillStyle = clere;
-    g.fillRect(0, H * 0.36, W, H * 0.14);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(pal.wall);
 
-    // Overhead high-bay LED / skylight strip highlights for metallic masts, forks, and glossy floors.
-    g.save();
-    g.shadowColor = 'rgba(255, 255, 255, 0.9)';
-    g.shadowBlur = 10;
-    g.fillStyle = '#ffffff';
-    const strips = 5;
-    for (let i = 0; i < strips; i++) {
-      const x = ((i + 0.5) / strips) * W - 18;
-      g.fillRect(x, 12, 36, 10);
-      g.fillRect(x + 6, 30, 24, 6);
-    }
-    // Primary soft directional key skylight lobe in north-west quadrant.
-    const key = g.createRadialGradient(W * 0.34, H * 0.24, 2, W * 0.34, H * 0.24, 34);
-    key.addColorStop(0.0, 'rgba(255, 253, 246, 0.95)');
-    key.addColorStop(0.45, 'rgba(248, 251, 255, 0.45)');
-    key.addColorStop(1.0, 'rgba(248, 251, 255, 0.0)');
-    g.fillStyle = key;
-    g.fillRect(0, 0, W, H * 0.55);
-    g.restore();
+  const geos: THREE.BufferGeometry[] = [];
+  const mats: THREE.Material[] = [];
+
+  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+    geos.push(g);
+    return g;
+  };
+  const trackMat = <T extends THREE.Material>(m: T): T => {
+    mats.push(m);
+    return m;
+  };
+
+  const hdrMat = (rgb: [number, number, number]) => {
+    const col = new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.LinearSRGBColorSpace);
+    return trackMat(new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
+  };
+
+  // Enclosing industrial warehouse room shell (darker ground bounce vs brighter upper sky).
+  const boxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+  const floorMat = trackMat(new THREE.MeshBasicMaterial({ color: pal.floor, side: THREE.BackSide }));
+  const wallMat = trackMat(new THREE.MeshBasicMaterial({ color: pal.wall, side: THREE.BackSide }));
+  const ceilMat = trackMat(new THREE.MeshBasicMaterial({ color: pal.ceiling, side: THREE.BackSide }));
+  const shell = new THREE.Mesh(boxGeo, [wallMat, wallMat, ceilMat, floorMat, wallMat, wallMat]);
+  shell.scale.set(24, 14, 24);
+  shell.position.set(0, 3, 0);
+  envScene.add(shell);
+
+  // 5 slim overhead HDR high-bay LED / skylight tubes (sharp specular streaks, low diffuse wash).
+  const skylightMat = hdrMat(pal.skylightRgb);
+  for (let i = -2; i <= 2; i++) {
+    const strip = new THREE.Mesh(boxGeo, skylightMat);
+    strip.position.set(i * 4.4, 9.6, 0);
+    strip.scale.set(0.45, 0.12, 16.0);
+    envScene.add(strip);
   }
 
-  const srcTex = new THREE.CanvasTexture(cv);
-  srcTex.mapping = THREE.EquirectangularReflectionMapping;
-  srcTex.colorSpace = THREE.SRGBColorSpace;
-  srcTex.needsUpdate = true;
+  // Compact north-west HDR skylight sun lobe aligned with midday key light.
+  const sunMat = hdrMat(pal.keySunRgb);
+  const sunPanel = new THREE.Mesh(boxGeo, sunMat);
+  sunPanel.position.set(-7.5, 9.0, -4.5);
+  sunPanel.scale.set(2.4, 0.2, 2.4);
+  envScene.add(sunPanel);
+
+  // Slim perimeter clerestory daylight ribbons (north & south upper walls).
+  const clereMat = hdrMat(pal.clerestoryRgb);
+  for (const sz of [-11.5, 11.5]) {
+    const ribbon = new THREE.Mesh(boxGeo, clereMat);
+    ribbon.position.set(0, 6.6, sz);
+    ribbon.scale.set(18, 0.75, 0.12);
+    envScene.add(ribbon);
+  }
+
+  // Warm industrial sodium / dock bay accent panels on East & West horizons for warm-vs-cool contrast.
+  const dockMat = hdrMat(pal.dockWarmRgb);
+  for (const sx of [-11.5, 11.5]) {
+    for (const sz of [-6.5, 0, 6.5]) {
+      const bay = new THREE.Mesh(boxGeo, dockMat);
+      bay.position.set(sx, 2.6, sz);
+      bay.scale.set(0.12, 1.2, 2.0);
+      envScene.add(bay);
+    }
+  }
 
   const pmrem = new THREE.PMREMGenerator(gl);
-  pmrem.compileEquirectangularShader();
-  const rt = pmrem.fromEquirectangular(srcTex);
+  const rt = pmrem.fromScene(envScene, 0.025);
 
-  srcTex.dispose();
+  for (const g of geos) g.dispose();
+  for (const m of mats) m.dispose();
   pmrem.dispose();
 
   const envTex = rt.texture;
@@ -799,6 +869,7 @@ export class CabBackdrop {
     const makeClerestory = () => {
       const m = new THREE.Mesh(this.unitPlane, this.skylightMat);
       m.renderOrder = 1;
+      m.userData.noAo = true;
       this.group.add(m);
       return m;
     };
@@ -812,6 +883,7 @@ export class CabBackdrop {
       const strip = new THREE.Mesh(this.unitPlane, this.skylightMat);
       strip.rotation.x = Math.PI / 2;
       strip.renderOrder = 1;
+      strip.userData.noAo = true;
       this.group.add(strip);
       this.roofStrips.push(strip);
     }
@@ -852,6 +924,7 @@ export class CabBackdrop {
     this.skyDome = new THREE.Mesh(this.skyGeo, this.skyMat);
     this.skyDome.frustumCulled = false;
     this.skyDome.renderOrder = -10;
+    this.skyDome.userData.noAo = true;
     this.group.add(this.skyDome);
 
     scene?.add(this.group);
@@ -913,7 +986,7 @@ export class CabBackdrop {
             ? 0xecfdf5
             : 0xf8fbff;
     this.luminaireMat.emissive.setHex(lampHex);
-    this.luminaireMat.emissiveIntensity = 1.08 + nf * 0.82;
+    this.luminaireMat.emissiveIntensity = 1.38 + nf * 0.85;
 
     // Keep overhead bay plaques crisply legible in twilight without blowing out.
     const signEmissive = 0.22 + nf * 0.42;

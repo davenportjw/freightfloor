@@ -606,13 +606,24 @@ export function paintWarehouseFloor(
     rg.restore();
   }
 
-  // 5. Baked soft ambient occlusion halos under racks & structures.
+  // 5. Baked multi-stage ambient occlusion halos under racks & structures + overhead luminaire light pools.
+  //    Tight dark contact shadow + wider soft bounce trough grounds static geometry cleanly.
   cg.save();
-  cg.shadowColor = 'rgba(15,23,42,0.44)';
-  cg.shadowBlur = S * 0.36;
   const offPx = W * S + S * 4;
   cg.shadowOffsetX = offPx;
   cg.fillStyle = '#000';
+  // Wide soft architectural under-rack ambient trough
+  cg.shadowColor = 'rgba(15,23,42,0.34)';
+  cg.shadowBlur = S * 0.56;
+  for (const r of map.racks) {
+    cg.fillRect(-offPx + (r.x + 0.03) * S, (r.y + 0.03) * S, S * 0.94, S * 0.94);
+  }
+  for (const st of map.structs) {
+    cg.fillRect(-offPx + st.x * S, st.y * S, st.w * S, st.h * S);
+  }
+  // Tight crisp baseplate contact crease
+  cg.shadowColor = 'rgba(15,23,42,0.52)';
+  cg.shadowBlur = S * 0.16;
   for (const r of map.racks) {
     cg.fillRect(-offPx + (r.x + 0.04) * S, (r.y + 0.04) * S, S * 0.92, S * 0.92);
   }
@@ -620,6 +631,37 @@ export function paintWarehouseFloor(
     cg.fillRect(-offPx + st.x * S, st.y * S, st.w * S, st.h * S);
   }
   cg.restore();
+
+  // Subtle baked overhead high-bay luminaire floor pools aligned with the ceiling truss grid
+  // so aisles have organic light-and-shadow rhythm instead of uniform flat grey concrete.
+  if (typeof cg.createRadialGradient === 'function' && W > 6 && H > 6) {
+    const trussRows = Math.max(4, Math.min(8, Math.round((H * 1.5) / 7.5)));
+    const lampCols = Math.max(3, Math.min(7, Math.round((W * 1.5) / 9.5)));
+    const poolRadius = S * 3.4;
+    const poolRgb =
+      baseSite === 'phx-3'
+        ? '214,244,255'
+        : baseSite === 'abq-4'
+          ? '255,238,206'
+          : baseSite === 'slc-2'
+            ? '234,255,240'
+            : '248,252,255';
+
+    cg.save();
+    for (let row = 0; row < trussRows; row++) {
+      const py = H * ((row + 0.5) / trussRows) * S;
+      for (let col = 0; col < lampCols; col++) {
+        const px = W * (0.1 + ((col + 0.5) / lampCols) * 0.8) * S;
+        const grad = cg.createRadialGradient(px, py, S * 0.35, px, py, poolRadius);
+        grad.addColorStop(0.0, `rgba(${poolRgb},0.095)`);
+        grad.addColorStop(0.45, `rgba(${poolRgb},0.04)`);
+        grad.addColorStop(1.0, `rgba(${poolRgb},0.0)`);
+        cg.fillStyle = grad;
+        cg.fillRect(px - poolRadius, py - poolRadius, poolRadius * 2, poolRadius * 2);
+      }
+    }
+    cg.restore();
+  }
 
   // 6. Painted FREIGHT FLOOR apron stencils (matching `renderer.ts`'s `drawFloorBrandStencil`).
   if (W >= 20 && H >= 20) {

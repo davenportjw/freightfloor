@@ -55,7 +55,11 @@ describe('MaterialSuite bumpMap & selective bloom emissive calibration', () => {
     const suite = new MaterialSuite();
     const viaSuite = suite.createFloorMaterial(colorTex, roughTex, bumpTex);
     expect(viaSuite.bumpMap).toBe(bumpTex);
-    expect(viaSuite.bumpScale).toBeCloseTo(0.018, 5);
+    expect(viaSuite.bumpScale).toBeCloseTo(FLOOR_BUMP_SCALE, 5);
+    expect(viaSuite).toBeInstanceOf(THREE.MeshPhysicalMaterial);
+    expect(suite.satin).toBeInstanceOf(THREE.MeshPhysicalMaterial);
+    expect((suite.satin as THREE.MeshPhysicalMaterial).clearcoat).toBeGreaterThan(0.3);
+    expect(suite.glass).toBeInstanceOf(THREE.MeshPhysicalMaterial);
 
     // Self-lit emissives stay cleanly above selective bloom threshold (1.05) while diffuse stays non-emissive.
     expect(suite.emissive.emissiveIntensity).toBeCloseTo(BASE_EMISSIVE_INTENSITY, 4);

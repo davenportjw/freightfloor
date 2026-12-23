@@ -187,8 +187,8 @@ export interface UnifiedWebGLRendererInit {
 
 const M_PER_PX = 1 / ISO_PX_PER_M;
 const SHADOW_MAP_SIZE = 2048;
-const CAB_SHADOW_HALF_M = 16;
-const CHASE_SHADOW_HALF_M = 20;
+const CAB_SHADOW_HALF_M = 14;
+const CHASE_SHADOW_HALF_M = 17;
 const FOLLOW_GLIDE_MS = 700;
 const FOLLOW_GLIDE_TAU_MS = 200;
 const DRAG_THRESHOLD = 4;
@@ -761,6 +761,7 @@ export class UnifiedWebGLRenderer {
 
   private readonly materials: MaterialSuite;
   private envMap: THREE.Texture | null = null;
+  private envMapSiteKey = '';
   private readonly hemi: THREE.HemisphereLight;
   private readonly sun: THREE.DirectionalLight;
   private readonly backdrop: CabBackdrop;
@@ -941,17 +942,18 @@ export class UnifiedWebGLRenderer {
     this.scene.background = this.bgColor;
     this.cabFog = new THREE.Fog(this.bgColor.getHex(), 1e5, 1e6);
     this.scene.fog = this.cabFog;
-    this.envMap = createWarehouseEnvMap(this.gl);
+    this.envMap = createWarehouseEnvMap(this.gl, 'den-1');
+    this.envMapSiteKey = 'den-1';
     this.scene.environment = this.envMap;
 
-    this.hemi = new THREE.HemisphereLight(0xf8fbff, 0x96a4b8, 1.66);
+    this.hemi = new THREE.HemisphereLight(0xf4f9ff, 0x56677e, 1.56);
     this.scene.add(this.hemi);
 
-    this.sun = new THREE.DirectionalLight(0xfffdf8, 1.08);
+    this.sun = new THREE.DirectionalLight(0xfffcf2, 2.08);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-    this.sun.shadow.bias = -0.0005;
-    this.sun.shadow.normalBias = 0.025;
+    this.sun.shadow.bias = -0.00035;
+    this.sun.shadow.normalBias = 0.02;
     this.scene.add(this.sun);
     this.scene.add(this.sun.target);
 
@@ -987,14 +989,20 @@ export class UnifiedWebGLRenderer {
     this.meFaintBox = new Batch(this.scene, this.boxGeo, this.materials.faint, 64, 1);
 
     this.shadows = new ShadowBatch(this.scene, 1024);
+    this.shadows.mesh.userData.noAo = true;
     this.rings = new FlatBatch(this.scene, new THREE.RingGeometry(0.82, 1, 40), 0.9);
+    this.rings.mesh.userData.noAo = true;
     this.puddles = new PuddleBatch3D(this.scene, 64);
+    this.puddles.mesh.userData.noAo = true;
 
     this.backdrop = new CabBackdrop(this.scene);
     this.backdrop.setVisible(this.viewMode === 'cab' || this.viewMode === 'chase');
     this.sunbeams = new SunbeamLayer3D(this.scene);
+    this.sunbeams.group.userData.noAo = true;
     this.stripCurtains = new StripCurtainLayer3D(this.scene);
+    this.stripCurtains.group.userData.noAo = true;
     this.fx3d = new Fx3DLayer(this.scene);
+    this.fx3d.group.userData.noAo = true;
 
     // Surrounding yard plane & Cab-mode guidance/lift primitives.
     this.ground = new THREE.Mesh(
@@ -1008,6 +1016,7 @@ export class UnifiedWebGLRenderer {
     const beamMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.22, depthWrite: false });
     this.guideBeam = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 1, 16, 1, true), beamMat);
     this.guideBeam.visible = false;
+    this.guideBeam.userData.noAo = true;
     this.scene.add(this.guideBeam);
 
     const glow = (opacity: number) =>
@@ -1022,6 +1031,7 @@ export class UnifiedWebGLRenderer {
     for (const m of [this.laser, this.laserFace, this.slabClean, this.slabPerfect]) {
       m.visible = false;
       m.renderOrder = 5;
+      m.userData.noAo = true;
       this.scene.add(m);
     }
 
@@ -1285,7 +1295,8 @@ export class UnifiedWebGLRenderer {
     // Old GPU objects belonged to the lost WebGL context; drop references cleanly without calling
     // `.dispose()` so Chrome logs zero `WebGL INVALID_OPERATION: delete` warnings on restore.
     this.envMap = null;
-    this.envMap = createWarehouseEnvMap(this.gl);
+    const restoreSite = this.envMapSiteKey || 'den-1';
+    this.envMap = createWarehouseEnvMap(this.gl, restoreSite);
     this.scene.environment = this.envMap;
 
     // Force floor textures, PBR floor material, and static scenery batches to rebuild on next frame.
@@ -1535,6 +1546,13 @@ export class UnifiedWebGLRenderer {
   private rebuildStatic(world: World): void {
     const map = world.map;
     const vis = getSiteVisuals(world.siteId);
+    const siteKey = world.siteId ?? 'den-1';
+    if (siteKey !== this.envMapSiteKey) {
+      this.envMapSiteKey = siteKey;
+      this.envMap?.dispose();
+      this.envMap = createWarehouseEnvMap(this.gl, siteKey);
+      this.scene.environment = this.envMap;
+    }
     this.ground.scale.set(map.w * TILE_M * 8, map.h * TILE_M * 8, 1);
     this.ground.position.set((map.w * TILE_M) / 2, -0.02, (map.h * TILE_M) / 2);
 
@@ -1890,7 +1908,7 @@ export class UnifiedWebGLRenderer {
         },
       );
 
-      // Main 3D render pass (AgX tone mapping + optional half-res bloom & boost speed-vignette).
+      // Main 3D render pass (AgX tone mapping + half-res GTAO, selective bloom & regional filmic grade).
       this.gl.setViewport(0, 0, this.VW, this.VH);
       this.gl.setScissorTest(false);
       this.postfx.render(this.scene, this.activeCamera, {
@@ -1898,6 +1916,8 @@ export class UnifiedWebGLRenderer {
         reducedMotion,
         nightFactor: effNight,
         boost: this.boostVisual,
+        siteId: world.siteId,
+        nowMs,
       });
 
       // Cab View Fork-Cam Picture-in-Picture pass (rendered directly onto default framebuffer after PostFx).
@@ -2090,7 +2110,7 @@ export class UnifiedWebGLRenderer {
     this.materials.setEnvIntensity(lighting.envIntensity);
     this.puddles.setEnvIntensity(lighting.envIntensity);
     if (this.floorMat) {
-      this.floorMat.envMapIntensity = lighting.envIntensity * 0.28;
+      this.floorMat.envMapIntensity = lighting.envIntensity * 0.48;
     }
     this.shadows.setOpacity(0.32 + lighting.shadowOpacity * 0.55);
 
