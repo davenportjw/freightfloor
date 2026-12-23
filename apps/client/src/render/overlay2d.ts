@@ -244,8 +244,27 @@ export function drawCalloutStack(ctx: CanvasRenderingContext2D, opts: CalloutSta
       ctx.fillStyle = calloutColor(c.tone);
       ctx.fillText(c.text, ax, y);
     } else {
-      ctx.globalAlpha = k < 0.68 ? 0.96 : Math.max(0, 0.96 * (1 - (k - 0.68) / 0.32));
-      drawPill(ctx, c.text, ax, y, calloutColor(c.tone), '#FFFFFF', 'rgba(255,255,255,0.92)');
+      ctx.globalAlpha = k < 0.72 ? 1 : Math.max(0, 1 - (k - 0.72) / 0.28);
+      ctx.save();
+      ctx.font = '800 13px Inter, -apple-system, sans-serif';
+      const pw = ctx.measureText(c.text).width + 18;
+      const ph = 24;
+      ctx.shadowColor = 'rgba(15,23,42,0.45)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 2;
+      ctx.fillStyle = calloutColor(c.tone);
+      ctx.beginPath();
+      ctx.roundRect(ax - pw / 2, y - ph / 2, pw, ph, 8);
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(c.text, ax, y + 0.5);
+      ctx.restore();
     }
   });
   ctx.restore();
