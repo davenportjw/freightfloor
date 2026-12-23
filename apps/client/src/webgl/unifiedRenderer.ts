@@ -1163,7 +1163,7 @@ export class UnifiedWebGLRenderer {
       graphicsQuality: nextQuality,
     };
     this.postfx.setEnabled(this.visualSettings.postFx !== false);
-    this.planarReflections.setScale(nextQuality === 'ultra' ? 0.65 : 0.45);
+    this.planarReflections.setScale(nextQuality === 'ultra' ? 0.55 : 0.45);
     this.sun.shadow.radius = nextQuality === 'ultra' ? 1.85 : 2.4;
     this.presentation.setVisualSettings(this.visualSettings);
     if (nextQuality !== prevQuality) {
@@ -1800,7 +1800,7 @@ export class UnifiedWebGLRenderer {
     const effNight = effectiveNightFactor(lighting.nightFactor, opts.darkVisibility, crisisKind, coopBlackout);
     const isBrownout = crisisKind === 'brownout' || coopBlackout;
     const quality = frame.visualSettings.graphicsQuality ?? 'high';
-    this.planarReflections.setScale(quality === 'ultra' ? 0.65 : 0.45);
+    this.planarReflections.setScale(quality === 'ultra' ? 0.55 : 0.45);
     this.sun.shadow.radius = quality === 'ultra' ? 1.85 : 2.4;
 
     const weatherState = this.weather.update(activeMode === 'iso', nowMs, {
