@@ -26,6 +26,7 @@ import {
   type HeatRoomState,
   type SiteId,
 } from '@warehouse/protocol';
+import { isCrawlerUserAgent } from './constants.js';
 
 /** Firestore collection backing shared multi-instance Blitz Heat room mappings. */
 export const HEAT_ROOMS_COLLECTION = 'heat_rooms';
@@ -899,9 +900,15 @@ export function registerHeatRoomRoutes(app: FastifyInstance, deps: HeatRoomRoute
   });
 
   app.post('/api/heats', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (isCrawlerUserAgent(req.headers['user-agent'])) {
+      return reply.code(403).send({
+        error: 'crawler_not_allowed',
+        message: 'Automated crawlers cannot create Blitz Heat rooms.',
+      });
+    }
     const nowMs = deps.nowFn();
     const parsed = parseCreateHeatRoomRequest(req.body ?? {});
-    reply.header('Cache-Control', 'no-store');
     if (!parsed.ok) {
       return reply.code(parsed.status).send({ error: parsed.error, message: parsed.message });
     }
@@ -944,7 +951,7 @@ export function registerHeatRoomRoutes(app: FastifyInstance, deps: HeatRoomRoute
       return reply.code(404).send({ error: 'room_not_found', message: 'Heat room not found or expired.' });
     }
     let liveState: Partial<HeatRoomState> | undefined;
-    if (deps.fetchLiveRoom) {
+    if (deps.fetchLiveRoom && !isCrawlerUserAgent(req.headers['user-agent'])) {
       try {
         const fetched = await deps.fetchLiveRoom(rec.siteId, rec.roomCode);
         if (fetched) liveState = fetched;

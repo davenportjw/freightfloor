@@ -552,6 +552,9 @@ export function createLifecycle(
       await checkFactoryBreakPhase(nowMs);
 
       if (world.phase === 'break') {
+        if (clients.size > 0) {
+          hooks.checkInputLeases(nowMs);
+        }
         return;
       }
 
@@ -760,6 +763,7 @@ export function createLifecycle(
     tickTimer.unref?.();
 
     heartbeatTimer = setInterval(() => {
+      if (world.phase === 'break') return;
       flushHeartbeat(Date.now()).catch((err) => logAsyncError(siteId, 'heartbeat', err));
       broadcast(
         brainScheduler.getBrainHealthMessage(

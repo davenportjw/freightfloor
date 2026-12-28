@@ -518,6 +518,10 @@ resource "google_cloud_run_v2_service" "site" {
         value = tostring(var.spectator_idle_ms)
       }
       env {
+        name  = "AUTOPILOT_IDLE_MS"
+        value = tostring(var.autopilot_idle_ms)
+      }
+      env {
         name  = "MAX_CONCURRENT_BRAIN_CALLS"
         value = tostring(var.max_concurrent_brain_calls)
       }

@@ -12,6 +12,7 @@ import {
   StaleJoinError,
   type NetStatus,
 } from '../src/net.js';
+import { ClientStore } from '../src/state.js';
 
 /** Minimal stand-in for the browser WebSocket: records instances, never connects on its own. */
 class TestSocket {
@@ -274,5 +275,122 @@ describe('NetClient site moves, join races and reconnect policy', () => {
     expect(TestSocket.instances).toHaveLength(2);
     expect(net.isPaused).toBe(false);
     net.stop();
+  });
+
+  it('defers connect() when a tab boots hidden and preserves roomCode/runMode until visible', async () => {
+    const fetchMock = lobbyFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('document', { hidden: true });
+    const statuses: NetStatus[] = [];
+    const net = makeNet(statuses);
+
+    await net.connect(undefined, { roomCode: 'HEAT42', runMode: 'heat' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(TestSocket.instances).toHaveLength(0);
+    expect(net.isPaused).toBe(true);
+    expect(statuses.at(-1)?.kind).toBe('paused');
+
+    // Focusing the tab runs the deferred join with its original options.
+    vi.stubGlobal('document', { hidden: false });
+    net.onVisibilityChange(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const sentBody = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit)?.body)) as {
+      roomCode?: string;
+      runMode?: string;
+    };
+    expect(sentBody.roomCode).toBe('HEAT42');
+    expect(sentBody.runMode).toBe('heat');
+    expect(TestSocket.instances).toHaveLength(1);
+    net.stop();
+  });
+
+  it('arms hidden-tab disconnect timer if the tab becomes hidden while WS handshake is connecting', async () => {
+    const statuses: NetStatus[] = [];
+    const net = makeNet(statuses);
+    await net.join('den-1');
+    const sock = TestSocket.instances[0]!;
+    expect(sock.readyState).toBe(TestSocket.CONNECTING);
+
+    // Tab moves to background before socket opens.
+    net.onVisibilityChange(true);
+    sock.accept();
+    sock.welcome();
+
+    await vi.advanceTimersByTimeAsync(HIDDEN_TAB_DISCONNECT_MS + 100);
+    expect(sock.readyState).toBe(TestSocket.CLOSED);
+    expect(net.isPaused).toBe(true);
+    net.stop();
+  });
+
+  it('re-arms hidden-tab disconnect timer on same-site socket reuse while tab is hidden', async () => {
+    const statuses: NetStatus[] = [];
+    const net = makeNet(statuses);
+    await net.join('den-1');
+    const sock = TestSocket.instances[0]!;
+    sock.accept();
+    sock.welcome();
+
+    // Tab moves to background, arming the hidden disconnect timer.
+    net.onVisibilityChange(true);
+
+    // Same-site join reuses the open socket (join() clears the timer on entry) and must re-arm it.
+    await net.join('den-1');
+    expect(TestSocket.instances).toHaveLength(1);
+    expect(sock.sent.filter((s) => s.includes('"hello"'))).toHaveLength(2);
+    expect(sock.readyState).toBe(TestSocket.OPEN);
+
+    await vi.advanceTimersByTimeAsync(HIDDEN_TAB_DISCONNECT_MS + 100);
+    expect(sock.readyState).toBe(TestSocket.CLOSED);
+    expect(net.isPaused).toBe(true);
+    expect(statuses.at(-1)?.kind).toBe('paused');
+    net.stop();
+  });
+});
+
+describe('ClientStore.hasActiveTimedRun', () => {
+  it('returns true only during a started unfinished timed run or active Commander squad', () => {
+    const store = new ClientStore();
+    expect(store.hasActiveTimedRun()).toBe(false);
+
+    // Unstarted Blitz run (sitting on intro/contract pick before driving): may pause when hidden.
+    store.myVid = 'H-1';
+    store.world.vehicles = [
+      {
+        id: 'H-1',
+        human: true,
+        runMode: 'blitz',
+        runEndsAt: null,
+        runFinished: false,
+      } as unknown as (typeof store.world.vehicles)[number],
+    ];
+    expect(store.isDriving()).toBe(true);
+    expect(store.hasActiveTimedRun()).toBe(false);
+
+    // Started Blitz run with ticking clock: keep alive while hidden.
+    store.world.vehicles[0]!.runEndsAt = 200;
+    expect(store.hasActiveTimedRun()).toBe(true);
+
+    // Finished Blitz run: may pause when hidden.
+    store.world.vehicles[0]!.runFinished = true;
+    expect(store.hasActiveTimedRun()).toBe(false);
+
+    // Free Range (even with autopilot enabled): may pause when hidden.
+    store.world.vehicles[0]!.runMode = 'freerange';
+    store.world.vehicles[0]!.runFinished = false;
+    store.world.vehicles[0]!.autopilot = true;
+    store.world.vehicles[0]!.runEndsAt = null;
+    expect(store.hasActiveTimedRun()).toBe(false);
+
+    // Active Shift Commander squad: keep alive while hidden.
+    store.myVid = null;
+    store.commanderSquad = {
+      active: true,
+      finished: false,
+    } as unknown as NonNullable<typeof store.commanderSquad>;
+    expect(store.hasActiveTimedRun()).toBe(true);
+
+    store.commanderSquad.finished = true;
+    expect(store.hasActiveTimedRun()).toBe(false);
   });
 });

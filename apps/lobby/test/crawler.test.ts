@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { WebSocket, WebSocketServer } from 'ws';
+import { createServer } from 'node:http';
 import { buildLobbyServer, InMemoryLobbyStore, isCrawlerUserAgent, type StoredSiteDoc } from '../src/index.js';
 
 const TEST_SECRET = 'test-hmac-secret-key-for-warehouse-lobby-2026';
@@ -84,4 +86,235 @@ describe('POST /api/join crawler gate', () => {
     expect(res.json().ticket).toBeTruthy();
     await app.close();
   });
+
+  it('rejects crawler WebSocket upgrades on /ws with 403 before touching upstream', async () => {
+    const app = await build();
+    const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    const wsUrl = addr.replace(/^http/, 'ws') + '/ws?site=den-1';
+
+    const status = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, { headers: { 'user-agent': CRAWLERS[0] } });
+      ws.once('unexpected-response', (_req, res) => {
+        ws.terminate();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once('open', () => {
+        ws.terminate();
+        reject(new Error('Expected crawler WS upgrade to be rejected'));
+      });
+      ws.once('error', () => {
+        // unexpected-response fires before error
+      });
+    });
+
+    expect(status).toBe(403);
+    await app.close();
+  });
+
+  it('rejects unauthenticated /sites/:siteId/healthz/ probes in prod (K_SERVICE)', async () => {
+    const prevK = process.env.K_SERVICE;
+    process.env.K_SERVICE = 'warehouse-lobby';
+    try {
+      const app = await build();
+      const res = await app.inject({
+        method: 'GET',
+        url: '/sites/den-1/healthz/',
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error).toBe('forbidden');
+      await app.close();
+    } finally {
+      if (prevK === undefined) delete process.env.K_SERVICE;
+      else process.env.K_SERVICE = prevK;
+    }
+  });
+
+  it('terminates unresponsive proxied client WebSockets via ping/pong heartbeat sweep', async () => {
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer, path: '/ws' });
+    let upstreamClosedResolve!: () => void;
+    const upstreamClosed = new Promise<void>((r) => {
+      upstreamClosedResolve = r;
+    });
+    upstreamWss.on('connection', (ws) => {
+      ws.once('close', () => upstreamClosedResolve());
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', () => r()));
+    const upAddr = upstreamServer.address();
+    const upPort = typeof upAddr === 'object' && upAddr ? upAddr.port : 0;
+
+    const site: StoredSiteDoc = {
+      ...makeSite('den-1'),
+      wsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    };
+    const app = await buildLobbyServer({
+      store: new InMemoryLobbyStore([site]),
+      ticketSecret: TEST_SECRET,
+      now: () => NOW,
+      wsHeartbeatIntervalMs: 40,
+    });
+    const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+    const proxyWsUrl = addr.replace(/^http/, 'ws') + '/ws?site=den-1';
+
+    const clientWs = new WebSocket(proxyWsUrl, { autoPong: false });
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once('open', () => resolve());
+      clientWs.once('error', reject);
+    });
+
+    await Promise.race([
+      upstreamClosed,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Expected proxy to terminate dead peer and upstream')), 1_000),
+      ),
+    ]);
+
+    clientWs.terminate();
+    await app.close();
+    await new Promise<void>((r) => upstreamWss.close(() => r()));
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  });
+
+  it('rejects crawler POST /api/heats with 403 crawler_not_allowed while allowing normal browsers', async () => {
+    const app = await build();
+    try {
+      const crawlerRes = await app.inject({
+        method: 'POST',
+        url: '/api/heats',
+        headers: { 'user-agent': CRAWLERS[0] },
+        payload: { clientId: 'crawler-heat-1', siteId: 'den-1', isPublic: true },
+      });
+      expect(crawlerRes.statusCode).toBe(403);
+      expect(crawlerRes.json().error).toBe('crawler_not_allowed');
+
+      const listAfterCrawler = await app.inject({ method: 'GET', url: '/api/heats' });
+      expect(listAfterCrawler.statusCode).toBe(200);
+      expect(listAfterCrawler.json().rooms).toHaveLength(0);
+
+      const browserRes = await app.inject({
+        method: 'POST',
+        url: '/api/heats',
+        headers: { 'user-agent': HUMANS_AND_HARNESSES[0] as string },
+        payload: { clientId: 'browser-heat-1', siteId: 'den-1', isPublic: true },
+      });
+      expect(browserRes.statusCode).toBe(201);
+      expect(browserRes.json().room?.roomCode).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('skips upstream live heat fetches on sleeping break sites and for crawlers, while fetching live state on running sites for browsers', async () => {
+    let upstreamRequests = 0;
+    const spyServer = createServer((req, res) => {
+      upstreamRequests += 1;
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const code = decodeURIComponent(reqUrl.pathname.replace(/^\/api\/heats\//, ''));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          room: {
+            roomCode: code,
+            siteId: 'den-1',
+            isPublic: false,
+            phase: 'live',
+            seed: 4242,
+            startsAt: NOW,
+            endsAt: NOW + 180_000,
+            players: [
+              { publicId: 'pub-live-1', name: 'Live Driver', pts: 150, deliveries: 3, rank: 1, finished: false },
+            ],
+            maxPlayers: 8,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((r) => spyServer.listen(0, '127.0.0.1', () => r()));
+    const spyAddr = spyServer.address();
+    const spyPort = typeof spyAddr === 'object' && spyAddr ? spyAddr.port : 0;
+    const spyWsUrl = `ws://127.0.0.1:${spyPort}/ws`;
+
+    const breakSite: StoredSiteDoc = {
+      ...makeSite('den-1'),
+      phase: 'break',
+      wsUrl: spyWsUrl,
+    };
+    const breakStore = new InMemoryLobbyStore([breakSite]);
+    const breakApp = await buildLobbyServer({ store: breakStore, ticketSecret: TEST_SECRET, now: () => NOW });
+
+    const runningSite: StoredSiteDoc = {
+      ...makeSite('den-1'),
+      state: 'live',
+      phase: 'running',
+      drivers: 2,
+      wsUrl: spyWsUrl,
+    };
+    const runningStore = new InMemoryLobbyStore([runningSite]);
+    const runningApp = await buildLobbyServer({ store: runningStore, ticketSecret: TEST_SECRET, now: () => NOW });
+
+    try {
+      const breakCreate = await breakApp.inject({
+        method: 'POST',
+        url: '/api/heats',
+        headers: { 'user-agent': HUMANS_AND_HARNESSES[0] as string },
+        payload: { clientId: 'host-break', siteId: 'den-1', isPublic: false },
+      });
+      expect(breakCreate.statusCode).toBe(201);
+      const breakCode = breakCreate.json().room.roomCode as string;
+
+      const breakBrowserGet = await breakApp.inject({
+        method: 'GET',
+        url: `/api/heats/${breakCode}`,
+        headers: { 'user-agent': HUMANS_AND_HARNESSES[0] as string },
+      });
+      expect(breakBrowserGet.statusCode).toBe(200);
+      expect(breakBrowserGet.json().room.phase).toBe('lobby');
+      expect(upstreamRequests).toBe(0);
+
+      const breakCrawlerGet = await breakApp.inject({
+        method: 'GET',
+        url: `/api/heats/${breakCode}`,
+        headers: { 'user-agent': CRAWLERS[0] },
+      });
+      expect(breakCrawlerGet.statusCode).toBe(200);
+      expect(breakCrawlerGet.json().room.phase).toBe('lobby');
+      expect(upstreamRequests).toBe(0);
+
+      const runCreate = await runningApp.inject({
+        method: 'POST',
+        url: '/api/heats',
+        headers: { 'user-agent': HUMANS_AND_HARNESSES[0] as string },
+        payload: { clientId: 'host-running', siteId: 'den-1', isPublic: false },
+      });
+      expect(runCreate.statusCode).toBe(201);
+      const runCode = runCreate.json().room.roomCode as string;
+
+      const runCrawlerGet = await runningApp.inject({
+        method: 'GET',
+        url: `/api/heats/${runCode}`,
+        headers: { 'user-agent': CRAWLERS[0] },
+      });
+      expect(runCrawlerGet.statusCode).toBe(200);
+      expect(runCrawlerGet.json().room.phase).toBe('lobby');
+      expect(upstreamRequests).toBe(0);
+
+      const runBrowserGet = await runningApp.inject({
+        method: 'GET',
+        url: `/api/heats/${runCode}`,
+        headers: { 'user-agent': HUMANS_AND_HARNESSES[0] as string },
+      });
+      expect(runBrowserGet.statusCode).toBe(200);
+      expect(runBrowserGet.json().room.phase).toBe('live');
+      expect(runBrowserGet.json().room.players).toHaveLength(1);
+      expect(upstreamRequests).toBe(1);
+    } finally {
+      await breakApp.close();
+      await runningApp.close();
+      await new Promise<void>((r) => spyServer.close(() => r()));
+    }
+  });
+});
+
+afterEach(() => {
+  delete process.env.K_SERVICE;
 });

@@ -46,7 +46,7 @@ import {
   QueueStoreUnavailableError,
   type CoopHallReadStore,
 } from './lobby/queueStore.js';
-import { createShardScaler } from './lobby/placement.js';
+import { createShardScaler, isFreshLiveSite } from './lobby/placement.js';
 import { registerCoreLobbyRoutes } from './lobby/routes.js';
 import { CONTENT_SIGNAL, registerAgentDiscoveryRoutes } from './agentDiscovery.js';
 import { registerTrialRoutes, TRIAL_RUN_RATE_PER_MIN } from './trials.js';
@@ -202,6 +202,8 @@ export interface LobbyServerOptions {
   commanderBoard?: CommanderBoardStore | null;
   /** Optional Co-Op Hall of Fame store override (defaults to `store.coopHall`). */
   coopHall?: CoopHallReadStore | null;
+  /** Protocol-level WS ping/pong interval on proxied client sockets (ms); 0 disables. */
+  wsHeartbeatIntervalMs?: number;
 }
 
 export type LobbyOptions = LobbyServerOptions;
@@ -389,6 +391,11 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
       targetSiteId: SiteId,
       roomCode: string,
     ): Promise<Partial<HeatRoomState> | null> => {
+      const sites = await store.getSites();
+      if (sites.length > 0) {
+        const target = sites.find((s) => s.id === targetSiteId);
+        if (!target || !isFreshLiveSite(target, nowFn())) return null;
+      }
       const wsUrl = await siteUrls.resolveInternalSiteWsUrl(targetSiteId);
       if (!wsUrl) return null;
       const baseHttp = wsUrlToInternalHttpUrl(wsUrl);
@@ -485,6 +492,7 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
     nowFn,
     trustedProxyHops,
     resolveInternalSiteWsUrl: siteUrls.resolveInternalSiteWsUrl,
+    wsHeartbeatIntervalMs: opts.wsHeartbeatIntervalMs,
   });
 
   const here = dirname(fileURLToPath(import.meta.url));

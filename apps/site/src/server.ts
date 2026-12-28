@@ -42,12 +42,15 @@ import {
   parseDispatchersCallFlag,
 } from './dispatchersCall.js';
 import {
+  DEFAULT_AUTOPILOT_IDLE_EVICTION_MS,
   DEFAULT_IDLE_BREAK_MS,
   DEFAULT_IDLE_EVICTION_MS,
   DEFAULT_INPUT_LEASE_MS,
   DEFAULT_SPECTATOR_IDLE_MS,
   DEFAULT_TICKET_SECRET,
   DEFAULT_WIND_DOWN_MAX_MS,
+  DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
+  IDLE_EVICTED_SPECTATOR_GRACE_MS,
   IDLE_SPECTATOR_CLOSE_CODE,
   TRANSFER_PUBLISH_RETRY_MS,
   WS_MAX_PAYLOAD_BYTES,
@@ -78,7 +81,10 @@ export {
   WS_MAX_PAYLOAD_BYTES,
   DEFAULT_INPUT_LEASE_MS,
   DEFAULT_IDLE_EVICTION_MS,
+  DEFAULT_AUTOPILOT_IDLE_EVICTION_MS,
+  IDLE_EVICTED_SPECTATOR_GRACE_MS,
   DEFAULT_SPECTATOR_IDLE_MS,
+  DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
   IDLE_SPECTATOR_CLOSE_CODE,
   DEFAULT_IDLE_BREAK_MS,
   DEFAULT_WIND_DOWN_MAX_MS,
@@ -146,12 +152,28 @@ export async function createSiteServer(
   const verifyTransferPushToken = options.verifyTransferPushToken ?? createPubSubPushVerifier();
   const inputLeaseMs = options.inputLeaseMs ?? DEFAULT_INPUT_LEASE_MS;
   const idleEvictionMs = options.idleEvictionMs ?? DEFAULT_IDLE_EVICTION_MS;
+  const envAutopilotIdleMs = Number(process.env.AUTOPILOT_IDLE_MS);
+  const autopilotIdleEvictionMs =
+    options.autopilotIdleEvictionMs ??
+    (Number.isFinite(envAutopilotIdleMs) && envAutopilotIdleMs > 0
+      ? envAutopilotIdleMs
+      : DEFAULT_AUTOPILOT_IDLE_EVICTION_MS);
   const envSpectatorIdleMs = Number(process.env.SPECTATOR_IDLE_MS);
   const spectatorIdleMs =
     options.spectatorIdleMs ??
     (Number.isFinite(envSpectatorIdleMs) && envSpectatorIdleMs > 0
       ? envSpectatorIdleMs
       : DEFAULT_SPECTATOR_IDLE_MS);
+  const rawWsHeartbeatMs = process.env.WS_HEARTBEAT_INTERVAL_MS?.trim();
+  const envWsHeartbeatMs =
+    rawWsHeartbeatMs !== undefined && rawWsHeartbeatMs !== ''
+      ? Number(rawWsHeartbeatMs)
+      : NaN;
+  const wsHeartbeatIntervalMs =
+    options.wsHeartbeatIntervalMs ??
+    (Number.isFinite(envWsHeartbeatMs) && envWsHeartbeatMs >= 0
+      ? envWsHeartbeatMs
+      : DEFAULT_WS_HEARTBEAT_INTERVAL_MS);
   const evictOnRunComplete = options.evictOnRunComplete ?? true;
   const envIdleBreakMs = Number(process.env.IDLE_BREAK_MS);
   const idleBreakThresholdMs =
@@ -475,7 +497,9 @@ export async function createSiteServer(
     verifyTransferPushToken,
     inputLeaseMs,
     idleEvictionMs,
+    autopilotIdleEvictionMs,
     spectatorIdleMs,
+    wsHeartbeatIntervalMs,
     evictOnRunComplete,
     idleBreakThresholdMs,
     windDownMaxMs,
@@ -554,6 +578,7 @@ export async function createSiteServer(
     }
 
     lifecycle.clearTimers();
+    wsHandler.stop();
 
     try {
       await lifecycle.flushSnapshot(Date.now());

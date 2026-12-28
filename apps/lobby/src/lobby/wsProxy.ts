@@ -13,7 +13,12 @@ import {
   WS_PER_MESSAGE_DEFLATE,
   type SiteId,
 } from '@warehouse/protocol';
-import { ALL_POOL_SITE_IDS, type LobbyStore, type StoredSiteDoc } from './constants.js';
+import {
+  ALL_POOL_SITE_IDS,
+  isCrawlerUserAgent,
+  type LobbyStore,
+  type StoredSiteDoc,
+} from './constants.js';
 import {
   CLIENT_IP_HEADER_NAME,
   CLIENT_IP_SIG_HEADER_NAME,
@@ -186,7 +191,7 @@ export function registerSiteProxyRoutes(app: FastifyInstance, deps: SiteProxyRou
   const { store, secret, nowFn, resolveInternalSiteWsUrl } = deps;
 
   const siteHealthProxy = async (
-    req: { params: { siteId: string } },
+    req: { params: { siteId: string }; headers: Record<string, string | string[] | undefined> },
     reply: FastifyReply,
   ) => {
     const parsedSite = SiteIdSchema.safeParse(req.params.siteId);
@@ -194,6 +199,20 @@ export function registerSiteProxyRoutes(app: FastifyInstance, deps: SiteProxyRou
       return reply.code(404).send({ error: 'not_found' });
     }
     const siteId = parsedSite.data;
+    if (process.env.K_SERVICE) {
+      const proxyCheck = verifyProxyHeader(
+        req.headers[PROXY_HEADER_NAME] as string | undefined,
+        siteId,
+        secret,
+        nowFn(),
+      );
+      if (!proxyCheck) {
+        return reply.code(403).send({
+          error: 'forbidden',
+          message: 'Direct site health probes are restricted in production',
+        });
+      }
+    }
     const internalWsUrl = await resolveInternalSiteWsUrl(siteId);
     if (!internalWsUrl) {
       return reply.code(502).send({ error: 'bad_gateway', message: `Unknown site ${siteId}` });
@@ -305,7 +324,12 @@ export interface WsProxyDeps {
   nowFn: () => number;
   trustedProxyHops: number;
   resolveInternalSiteWsUrl: (siteId: SiteId) => Promise<string | undefined>;
+  /** Protocol-level WS ping/pong liveness interval (ms); 0 disables. Defaults to 30 s. */
+  wsHeartbeatIntervalMs?: number;
 }
+
+/** Default protocol-level ping/pong interval on proxied client WebSockets (ms). */
+export const DEFAULT_PROXY_WS_HEARTBEAT_MS = 30_000;
 
 /** Hard WS frame cap allowing `submitDailyGhost` tracks (up to 24 KB + JSON envelope). */
 const DAILY_GHOST_MAX_FRAME_BYTES = 26 * 1024;
@@ -341,17 +365,69 @@ function isAllowedLargeGhostFrame(data: RawData, isBinary: boolean): boolean {
  */
 export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
   const { secret, nowFn, trustedProxyHops, resolveInternalSiteWsUrl } = deps;
+  const rawHeartbeatMs = process.env.WS_HEARTBEAT_INTERVAL_MS?.trim();
+  const envHeartbeatMs = rawHeartbeatMs ? Number(rawHeartbeatMs) : NaN;
+  const wsHeartbeatIntervalMs =
+    deps.wsHeartbeatIntervalMs ??
+    (Number.isFinite(envHeartbeatMs) && envHeartbeatMs >= 0
+      ? envHeartbeatMs
+      : DEFAULT_PROXY_WS_HEARTBEAT_MS);
 
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: DAILY_GHOST_MAX_FRAME_BYTES,
     perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
   });
-  const activeProxyPairs = new Set<{ client: WebSocket; upstream: WebSocket }>();
+  const activeProxyPairs = new Set<{ client: WebSocket; upstream: WebSocket; clientAlive: boolean }>();
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  if (wsHeartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      for (const pair of [...activeProxyPairs]) {
+        if (pair.client.readyState !== WebSocket.OPEN) continue;
+        if (!pair.clientAlive) {
+          activeProxyPairs.delete(pair);
+          try {
+            pair.client.terminate();
+          } catch {
+            // ignore
+          }
+          try {
+            pair.upstream.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        pair.clientAlive = false;
+        try {
+          pair.client.ping();
+        } catch {
+          activeProxyPairs.delete(pair);
+          try {
+            pair.client.terminate();
+          } catch {
+            // ignore
+          }
+          try {
+            pair.upstream.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, wsHeartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
 
   app.server.on('upgrade', (req, socket, head) => {
     void (async () => {
       try {
+        if (isCrawlerUserAgent(req.headers['user-agent'])) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
         const parsed = new URL(req.url ?? '/', 'http://localhost');
         let rawSiteId: string | null = null;
         const sitePathMatch = /^\/sites\/([^/]+)\/ws$/.exec(parsed.pathname);
@@ -423,8 +499,12 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
         wss.handleUpgrade(req, socket, head, (clientWs) => {
           const pendingClientMessages: Array<{ data: RawData; isBinary: boolean }> = [];
           const upstreamWs = new WebSocket(upstreamWsUrl, { headers: upstreamHeaders });
-          const pair = { client: clientWs, upstream: upstreamWs };
+          const pair = { client: clientWs, upstream: upstreamWs, clientAlive: true };
           activeProxyPairs.add(pair);
+
+          clientWs.on('pong', () => {
+            pair.clientAlive = true;
+          });
 
           const safeCloseCode = (code: number): number =>
             code >= 1000 &&
@@ -481,6 +561,7 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
           });
 
           clientWs.on('message', (data, isBinary) => {
+            pair.clientAlive = true;
             if (
               rawDataByteLength(data) > MAX_WS_FRAME_BYTES &&
               !isAllowedLargeGhostFrame(data, isBinary)
@@ -533,6 +614,10 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
   });
 
   const cleanupProxySockets = async () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
     for (const pair of activeProxyPairs) {
       try {
         pair.client.terminate();
