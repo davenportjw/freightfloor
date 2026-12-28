@@ -385,16 +385,25 @@ export async function buildLobbyServer(opts: LobbyServerOptions = {}): Promise<F
       : (storeWave2.coopHall ??
         (store instanceof InMemoryLobbyStore ? store.coopHall : null));
 
+  const HEAT_SITE_CACHE_TTL_MS = 5_000;
+  let cachedHeatSites: {
+    sites: Awaited<ReturnType<typeof store.getSites>>;
+    fetchedAt: number;
+  } | null = null;
   const fetchLiveHeatRoom =
     opts.fetchLiveHeatRoom ??
     (async (
       targetSiteId: SiteId,
       roomCode: string,
     ): Promise<Partial<HeatRoomState> | null> => {
-      const sites = await store.getSites();
+      const nowMs = nowFn();
+      if (!cachedHeatSites || nowMs - cachedHeatSites.fetchedAt >= HEAT_SITE_CACHE_TTL_MS) {
+        cachedHeatSites = { sites: await store.getSites(), fetchedAt: nowMs };
+      }
+      const sites = cachedHeatSites.sites;
       if (sites.length > 0) {
         const target = sites.find((s) => s.id === targetSiteId);
-        if (!target || !isFreshLiveSite(target, nowFn())) return null;
+        if (!target || !isFreshLiveSite(target, nowMs)) return null;
       }
       const wsUrl = await siteUrls.resolveInternalSiteWsUrl(targetSiteId);
       if (!wsUrl) return null;
