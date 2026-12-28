@@ -2454,12 +2454,12 @@ export function createWsHandler(
         connectedAtMs: Date.now(),
         lastInputAtMs: Date.now(),
         lastInputSeq: 0,
-        isAlive: true,
+        missedPongs: 0,
       };
       clients.add(conn);
 
       socket.on('pong', () => {
-        conn.isAlive = true;
+        conn.missedPongs = 0;
       });
 
       if (ticketFromQuery) {
@@ -2488,7 +2488,7 @@ export function createWsHandler(
       }
 
       socket.on('message', (data) => {
-        conn.isAlive = true;
+        conn.missedPongs = 0;
         handleClientMessage(conn, data).catch((err: unknown) => {
           logAsyncError(siteId, 'message handler', err);
           sendTo(conn.socket, {
@@ -2628,7 +2628,7 @@ export function createWsHandler(
       wsHeartbeatTimer = setInterval(() => {
         for (const c of [...clients]) {
           if (c.socket.readyState !== WebSocket.OPEN) continue;
-          if (c.isAlive === false) {
+          if ((c.missedPongs ?? 0) >= 2) {
             try {
               c.socket.terminate();
             } catch {
@@ -2636,7 +2636,7 @@ export function createWsHandler(
             }
             continue;
           }
-          c.isAlive = false;
+          c.missedPongs = (c.missedPongs ?? 0) + 1;
           try {
             c.socket.ping();
           } catch {

@@ -378,14 +378,14 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
     maxPayload: DAILY_GHOST_MAX_FRAME_BYTES,
     perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
   });
-  const activeProxyPairs = new Set<{ client: WebSocket; upstream: WebSocket; clientAlive: boolean }>();
+  const activeProxyPairs = new Set<{ client: WebSocket; upstream: WebSocket; missedPongs: number }>();
 
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   if (wsHeartbeatIntervalMs > 0) {
     heartbeatTimer = setInterval(() => {
       for (const pair of [...activeProxyPairs]) {
         if (pair.client.readyState !== WebSocket.OPEN) continue;
-        if (!pair.clientAlive) {
+        if (pair.missedPongs >= 2) {
           activeProxyPairs.delete(pair);
           try {
             pair.client.terminate();
@@ -399,7 +399,7 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
           }
           continue;
         }
-        pair.clientAlive = false;
+        pair.missedPongs += 1;
         try {
           pair.client.ping();
         } catch {
@@ -499,11 +499,11 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
         wss.handleUpgrade(req, socket, head, (clientWs) => {
           const pendingClientMessages: Array<{ data: RawData; isBinary: boolean }> = [];
           const upstreamWs = new WebSocket(upstreamWsUrl, { headers: upstreamHeaders });
-          const pair = { client: clientWs, upstream: upstreamWs, clientAlive: true };
+          const pair = { client: clientWs, upstream: upstreamWs, missedPongs: 0 };
           activeProxyPairs.add(pair);
 
           clientWs.on('pong', () => {
-            pair.clientAlive = true;
+            pair.missedPongs = 0;
           });
 
           const safeCloseCode = (code: number): number =>
@@ -561,7 +561,7 @@ export function registerWsProxy(app: FastifyInstance, deps: WsProxyDeps): void {
           });
 
           clientWs.on('message', (data, isBinary) => {
-            pair.clientAlive = true;
+            pair.missedPongs = 0;
             if (
               rawDataByteLength(data) > MAX_WS_FRAME_BYTES &&
               !isAllowedLargeGhostFrame(data, isBinary)

@@ -324,8 +324,8 @@ export interface ConnectedClient {
   connectedAtMs: number;
   lastInputAtMs: number;
   lastInputSeq: number;
-  /** Protocol-level WS ping/pong liveness flag (reset false on ping, true on pong/message). */
-  isAlive?: boolean;
+  /** Consecutive unanswered protocol-level WS pings (reset to 0 on pong/message; >= 2 terminates). */
+  missedPongs?: number;
   authTimer?: ReturnType<typeof setTimeout>;
   /** Subscribed to the sparse heat (traffic) layer via `{type:'layers'}`. */
   trafficLayer?: boolean;
