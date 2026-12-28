@@ -68,6 +68,7 @@ import {
 } from '../cosmetics.js';
 import { parseDispatchersCallActionId } from '../dispatchersCall.js';
 import {
+  IDLE_EVICTED_SPECTATOR_GRACE_MS,
   IDLE_SPECTATOR_CLOSE_CODE,
   MAX_DRIVERS,
   MAX_DRIVERS_PER_CLIENT,
@@ -94,6 +95,7 @@ import type { SiteLifecycle } from './lifecycle.js';
 
 export interface WsHandler {
   attach: () => void;
+  stop: () => void;
   evictDriverToSpectator: (
     clientId: string,
     v: Vehicle,
@@ -118,7 +120,9 @@ export function createWsHandler(
     enableRackLiftMinigame,
     inputLeaseMs,
     idleEvictionMs,
+    autopilotIdleEvictionMs,
     spectatorIdleMs,
+    wsHeartbeatIntervalMs,
     evictOnRunComplete,
     world,
     app,
@@ -155,6 +159,7 @@ export function createWsHandler(
   const DAILY_GHOST_MAX_STEP = 3.5;
   const DAILY_GHOST_MAX_COORD = 128;
   const RECENT_DAILY_RUN_TTL_MS = 10 * 60 * 1000;
+  let wsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   function pruneCooldownMap(map: Map<string, number>, nowMs: number, windowMs: number): void {
     if (map.size <= 1000) return;
@@ -320,9 +325,15 @@ export function createWsHandler(
       c.vid = null;
       c.role = 'spectator';
       c.evictedReason = reason;
-      // Grant a fresh spectator grace window so players finishing or idling out of a run can
-      // read the summary modal before the idle-spectator disconnect (4009) fires.
-      c.lastHumanActivityAt = nowMs;
+      // Grant a fresh spectator window on normal run completion so players can review results;
+      // for already-AFK `idle_timeout` evictions, cap the notice window at 60 s so abandoned
+      // sessions do not stretch burn by another full `spectatorIdleMs`.
+      if (reason === 'idle_timeout') {
+        const graceMs = Math.min(spectatorIdleMs, IDLE_EVICTED_SPECTATOR_GRACE_MS);
+        c.lastHumanActivityAt = nowMs - Math.max(0, spectatorIdleMs - graceMs);
+      } else {
+        c.lastHumanActivityAt = nowMs;
+      }
       sendTo(c.socket, {
         type: 'runEvicted',
         vid: evictedVid,
@@ -347,7 +358,6 @@ export function createWsHandler(
       if (!c.vid) {
         if (
           c.role === 'spectator' &&
-          !c.externalAgent &&
           !hasActiveCommanderRun(c.clientId) &&
           nowMs - c.lastHumanActivityAt > spectatorIdleMs
         ) {
@@ -372,41 +382,46 @@ export function createWsHandler(
         }
         continue;
       }
-      if (c.role === 'driver' && nowMs - c.lastHumanActivityAt > idleEvictionMs) {
+      if (c.role === 'driver') {
         const v = world.vehicles.find((x) => x.id === c.vid);
-        if (v?.autopilot && !v.runFinished) continue;
-        // Once a Blitz run clock has started, let the 3-minute Blitz timer finish naturally
-        // as 'run_complete' rather than evicting mid-run for 'idle_timeout'.
-        if (v && isTimedRun(v.runMode) && v.runEndsAt != null && !v.runFinished) continue;
-        // If another tab for the same client/vehicle is still active, do not evict the shared vehicle.
-        let siblingActive = false;
-        for (const other of clients) {
-          if (
-            other !== c &&
-            other.authenticated &&
-            (other.vid === c.vid || other.clientId === c.clientId) &&
-            nowMs - other.lastHumanActivityAt <= idleEvictionMs
-          ) {
-            siblingActive = true;
-            break;
+        // Untimed Co-Pilot (e.g. Free Range) may run hands-off up to `autopilotIdleEvictionMs`,
+        // then evicts cleanly so forgotten autopilot tabs cannot hold a shard awake indefinitely.
+        const driverIdleThreshold =
+          v?.autopilot && !v.runFinished ? autopilotIdleEvictionMs : idleEvictionMs;
+        if (nowMs - c.lastHumanActivityAt > driverIdleThreshold) {
+          // Once a Blitz/Daily/Heat run clock has started, let the bounded timer finish naturally
+          // as 'run_complete' rather than evicting mid-run for 'idle_timeout'.
+          if (v && isTimedRun(v.runMode) && v.runEndsAt != null && !v.runFinished) continue;
+          // If another tab for the same client/vehicle is still active, do not evict the shared vehicle.
+          let siblingActive = false;
+          for (const other of clients) {
+            if (
+              other !== c &&
+              other.authenticated &&
+              (other.vid === c.vid || other.clientId === c.clientId) &&
+              nowMs - other.lastHumanActivityAt <= driverIdleThreshold
+            ) {
+              siblingActive = true;
+              break;
+            }
           }
-        }
-        if (siblingActive) continue;
-        if (v) {
-          if (v.sPts > 0 || v.deliveries > 0 || (v.runDeliveries ?? 0) > 0) {
-            void lifecycle.persistVehicleStats(
-              c.clientId,
-              c.name,
-              c.isBot,
-              v,
-              0,
-              nowMs,
-              c.externalAgent ? { externalAgent: true, agentModel: c.agentModel } : undefined,
-            );
+          if (siblingActive) continue;
+          if (v) {
+            if (v.sPts > 0 || v.deliveries > 0 || (v.runDeliveries ?? 0) > 0) {
+              void lifecycle.persistVehicleStats(
+                c.clientId,
+                c.name,
+                c.isBot,
+                v,
+                0,
+                nowMs,
+                c.externalAgent ? { externalAgent: true, agentModel: c.agentModel } : undefined,
+              );
+            }
+            evictDriverToSpectator(c.clientId, v, 'idle_timeout', nowMs);
           }
-          evictDriverToSpectator(c.clientId, v, 'idle_timeout', nowMs);
+          continue;
         }
-        continue;
       }
       if (nowMs - c.lastInputAtMs > inputLeaseMs) {
         const v = world.vehicles.find((x) => x.id === c.vid);
@@ -989,7 +1004,21 @@ export function createWsHandler(
       return;
     }
 
-    if (!conn.externalAgent) {
+    const isPassiveFrame =
+      msg.type === 'layers' ||
+      msg.type === 'dispatchersCallPref' ||
+      (msg.type === 'input' &&
+        !(
+          Boolean(
+            msg.up ||
+              msg.down ||
+              msg.left ||
+              msg.right ||
+              msg.boost ||
+              (typeof msg.moveAngle === 'number' && Number.isFinite(msg.moveAngle)),
+          ) || rawHasMovement
+        ));
+    if (!conn.externalAgent && !isPassiveFrame) {
       ctx.lastHumanActiveAtMs = nowMs;
     }
 
@@ -2425,8 +2454,13 @@ export function createWsHandler(
         connectedAtMs: Date.now(),
         lastInputAtMs: Date.now(),
         lastInputSeq: 0,
+        missedPongs: 0,
       };
       clients.add(conn);
+
+      socket.on('pong', () => {
+        conn.missedPongs = 0;
+      });
 
       if (ticketFromQuery) {
         const ok = authenticateConnection(
@@ -2454,6 +2488,7 @@ export function createWsHandler(
       }
 
       socket.on('message', (data) => {
+        conn.missedPongs = 0;
         handleClientMessage(conn, data).catch((err: unknown) => {
           logAsyncError(siteId, 'message handler', err);
           sendTo(conn.socket, {
@@ -2588,10 +2623,45 @@ export function createWsHandler(
         socket.destroy();
       }
     });
+
+    if (wsHeartbeatIntervalMs > 0 && !wsHeartbeatTimer) {
+      wsHeartbeatTimer = setInterval(() => {
+        for (const c of [...clients]) {
+          if (c.socket.readyState !== WebSocket.OPEN) continue;
+          if ((c.missedPongs ?? 0) >= 2) {
+            try {
+              c.socket.terminate();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          c.missedPongs = (c.missedPongs ?? 0) + 1;
+          try {
+            c.socket.ping();
+          } catch {
+            try {
+              c.socket.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, wsHeartbeatIntervalMs);
+      wsHeartbeatTimer.unref?.();
+    }
+  }
+
+  function stop(): void {
+    if (wsHeartbeatTimer) {
+      clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = null;
+    }
   }
 
   return {
     attach,
+    stop,
     evictDriverToSpectator,
     checkInputLeases,
     sendPostTickAcks,

@@ -659,7 +659,7 @@ function boot(webMcpController: AbortController | null = null): void {
         if (message) notify('error', 'Waiting line unavailable', message);
         store.changed();
       },
-      shouldPauseWhenHidden: () => !store.isDriving(),
+      shouldPauseWhenHidden: () => !store.hasActiveTimedRun(),
     },
   );
 
@@ -814,7 +814,7 @@ function boot(webMcpController: AbortController | null = null): void {
       if (store.ui.runMode === 'daily') refreshDailyGhosts();
     }
   }, DAILY_POLL_MS);
-  refreshDaily(true);
+  if (!document.hidden) refreshDaily(true);
 
   // Daily Shift live ghost tracks (`GET /api/daily/ghosts`): real tracks only, zero fabrication.
   let dailyGhostsFetchedKey = '';
@@ -2179,6 +2179,9 @@ function boot(webMcpController: AbortController | null = null): void {
     if (document.hidden) {
       rackLift.cancel(store.myVehicle());
       input.blur(performance.now());
+    } else {
+      if (!store.dailyBoard) refreshDaily();
+      if (!store.weeklyTrial) void refreshWeeklyTrial();
     }
     net.onVisibilityChange(document.hidden);
     poller.onVisibilityChange();
@@ -2198,7 +2201,7 @@ function boot(webMcpController: AbortController | null = null): void {
   // ---- start --------------------------------------------------------------
   poller.start();
   store.resumeCode = loadResumeCode(safeStorage());
-  void refreshWeeklyTrial();
+  if (!document.hidden) void refreshWeeklyTrial();
   if (pendingRoomCode) {
     store.ui.runMode = 'heat';
     store.ui.heatLobbyOpen = true;

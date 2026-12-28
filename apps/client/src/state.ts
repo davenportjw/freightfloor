@@ -8,6 +8,7 @@
 import type { DriveCameraMode } from './render/iso.js';
 export type { DriveCameraMode };
 import {
+  isTimedRun,
   type A2uiScreenMessage,
   type AgentDirective,
   type BoardRow,
@@ -956,6 +957,18 @@ export class ClientStore {
   /** True while we hold the wheel of a human-driven vehicle (manual or Co-Pilot autopilot). */
   isDriving(): boolean {
     return selectIsDriving(this.world.vehicles, this.you, this.myVid);
+  }
+
+  /**
+   * True only during an active, bounded timed run (started Blitz/Daily/Heat shift or active
+   * Shift Commander squad). Used to keep backgrounded tabs connected only while a bounded
+   * run clock is ticking, so Free Range / pre-start / spectator tabs pause cleanly in background.
+   */
+  hasActiveTimedRun(): boolean {
+    if (this.commanderSquad?.active && !this.commanderSquad.finished) return true;
+    const v = this.myVehicle();
+    if (!v || !v.human || v.runFinished) return false;
+    return isTimedRun(v.runMode) && v.runEndsAt != null;
   }
 
   /** True while our own leased vehicle is currently being steered by Co-Pilot / AI Autopilot. */

@@ -112,6 +112,12 @@ variable "spectator_idle_ms" {
   default     = 300000
 }
 
+variable "autopilot_idle_ms" {
+  description = "Real ms an untimed Co-Pilot (autopilot) run (e.g. Free Range) may stay connected without human activity before idle eviction"
+  type        = number
+  default     = 300000
+}
+
 variable "max_concurrent_brain_calls" {
   description = "Maximum concurrent in-flight Gemini brain calls per regional site shard"
   type        = number

@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import {
   signTicket,
@@ -35,6 +35,7 @@ import {
   NL_COMMAND_DAILY_BUDGET_USD,
   estimateGeminiFlashCostUsd,
   DEFAULT_TICKET_SECRET,
+  DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
   MAX_DRIVERS,
   MAX_SOCKETS,
   CHOOSE_ORDER_COOLDOWN_SEC,
@@ -176,7 +177,15 @@ async function connectWsClient(
 function makeTicket(
   clientId: string,
   name: string,
-  opts?: { siteId?: SiteId; expOffsetMs?: number; isBot?: boolean; role?: 'driver' | 'spectator' },
+  opts?: {
+    siteId?: SiteId;
+    expOffsetMs?: number;
+    isBot?: boolean;
+    role?: 'driver' | 'spectator';
+    runMode?: 'blitz' | 'freerange' | 'daily' | 'heat' | 'commander';
+    externalAgent?: boolean;
+    agentModel?: string;
+  },
 ): string {
   const now = Date.now();
   return signTicket(
@@ -187,6 +196,9 @@ function makeTicket(
       exp: now + (opts?.expOffsetMs ?? 60_000),
       isBot: opts?.isBot ?? false,
       ...(opts?.role ? { role: opts.role } : {}),
+      ...(opts?.runMode ? { runMode: opts.runMode } : {}),
+      ...(opts?.externalAgent ? { externalAgent: opts.externalAgent } : {}),
+      ...(opts?.agentModel ? { agentModel: opts.agentModel } : {}),
     },
     DEFAULT_TICKET_SECRET,
   );
@@ -2016,6 +2028,298 @@ describe('M2 & M3: @warehouse/site server, brain scheduler, governance, and armo
     // Once windDownMaxMs elapses with no active clients, the shard enters break phase.
     await server.checkFactoryBreakPhase(t0 + 7_500);
     expect(server.world.phase).toBe('break');
+  });
+
+  it('35. evicts idle untimed Free Range Co-Pilot runs after autopilotIdleEvictionMs and closes idle_timeout drivers after bounded 60s grace', async () => {
+    const { server, wsUrl } = await bootServer({
+      idleEvictionMs: 60_000,
+      autopilotIdleEvictionMs: 120_000,
+      spectatorIdleMs: 300_000,
+    });
+    const t0 = Date.now();
+    const ticket = makeTicket('freerange-autopilot-01', 'FreeRangePilot', { runMode: 'freerange' });
+    const client = await connectWsClient(`${wsUrl}?ticket=${encodeURIComponent(ticket)}`);
+    activeClients.push(client);
+    const welcome = await client.waitForType('welcome');
+    const myVid = welcome.you.vid!;
+    const v = server.world.vehicles.find((x) => x.id === myVid)!;
+    expect(v.runMode).toBe('freerange');
+    expect(v.runEndsAt).toBeNull();
+
+    // Engage Co-Pilot in untimed Free Range mode.
+    v.autopilot = true;
+
+    // Past regular idleEvictionMs (60s) but within autopilotIdleEvictionMs (120s): stays driving.
+    await server.stepTick(t0 + 90_000);
+    expect(server.world.vehicles.find((x) => x.id === myVid)).toBeDefined();
+
+    // Past autopilotIdleEvictionMs (120s): evicts cleanly to spectator with idle_timeout.
+    await server.stepTick(t0 + 125_000);
+    const evicted = await client.waitForType('runEvicted');
+    expect(evicted.reason).toBe('idle_timeout');
+    expect(server.world.vehicles.find((x) => x.id === myVid)).toBeUndefined();
+
+    // Bounded 60s grace window (not a fresh 300s spectatorIdleMs): still open at +45s, closed at +61s.
+    await server.stepTick(t0 + 125_000 + 45_000);
+    expect(server.clients.size).toBe(1);
+
+    const closePromise = client.waitForClose();
+    await server.stepTick(t0 + 125_000 + 61_000);
+    const closed = await closePromise;
+    expect(closed.code).toBe(4009);
+  });
+
+  it('36. disconnects idle external BYO agent spectators with 4009 during break phase and ignores passive frames for lastHumanActiveAtMs', async () => {
+    // Part A: Direct external BYO agent spectator stepping through running -> winding_down -> break,
+    // then closing with 4009 once spectatorIdleMs elapses while the shard is already on 'break'.
+    const { server: specServer, wsUrl: specWsUrl } = await bootServer({
+      spectatorIdleMs: 5_000,
+      idleEvictionMs: 2_000,
+      idleBreakThresholdMs: 2_000,
+      windDownMaxMs: 1_000,
+    });
+    const extTicket = makeTicket('ext-agent-idle-01', 'ExtAgent', {
+      role: 'spectator',
+      externalAgent: true,
+      agentModel: 'test-model',
+    });
+    const extClient = await connectWsClient(`${specWsUrl}?ticket=${encodeURIComponent(extTicket)}`);
+    activeClients.push(extClient);
+    await extClient.waitForType('welcome');
+    const t0 = Date.now();
+
+    await specServer.stepTick(t0 + 2_100);
+    expect(specServer.world.phase).toBe('winding_down');
+    expect(specServer.clients.size).toBe(1);
+
+    await specServer.stepTick(t0 + 3_200);
+    expect(specServer.world.phase).toBe('break');
+    expect(specServer.clients.size).toBe(1);
+
+    const extClosePromise = extClient.waitForClose();
+    await specServer.stepTick(t0 + 5_500);
+    const extClosed = await extClosePromise;
+    expect(extClosed.code).toBe(4009);
+    expect(specServer.world.phase).toBe('break');
+
+    // Part B: Post-run evicted external BYO agent driver stepping through running -> winding_down -> break,
+    // then closing with 4009 once spectatorIdleMs elapses during 'break'.
+    const { server: drvServer, wsUrl: drvWsUrl } = await bootServer({
+      spectatorIdleMs: 5_000,
+      idleEvictionMs: 2_000,
+      idleBreakThresholdMs: 2_000,
+      windDownMaxMs: 1_000,
+    });
+    const extDriverTicket = makeTicket('ext-agent-driver-01', 'ExtDriver', {
+      role: 'driver',
+      runMode: 'blitz',
+      externalAgent: true,
+      agentModel: 'test-model',
+    });
+    const extDriver = await connectWsClient(
+      `${drvWsUrl}?ticket=${encodeURIComponent(extDriverTicket)}`,
+    );
+    activeClients.push(extDriver);
+    const extWelcome = await extDriver.waitForType('welcome');
+    expect(extWelcome.you.role).toBe('driver');
+    const extVid = extWelcome.you.vid!;
+    const extVehicle = drvServer.world.vehicles.find((x) => x.id === extVid)!;
+
+    extDriver.send({
+      type: 'input',
+      seq: 1,
+      up: true,
+      down: false,
+      left: false,
+      right: false,
+    });
+    await extDriver.waitForType('ack');
+    expect(extVehicle.runEndsAt).not.toBeNull();
+
+    drvServer.world.t = extVehicle.runEndsAt!;
+    const tEvict = Date.now() + 100;
+    await drvServer.stepTick(tEvict);
+    const extEvicted = await extDriver.waitForType('runEvicted');
+    expect(extEvicted.reason).toBe('run_complete');
+    expect(drvServer.world.phase).toBe('running');
+    expect(drvServer.clients.size).toBe(1);
+
+    const tWind = tEvict + 2_100;
+    await drvServer.stepTick(tWind);
+    expect(drvServer.world.phase).toBe('winding_down');
+    expect(drvServer.clients.size).toBe(1);
+
+    await drvServer.stepTick(tWind + 1_100);
+    expect(drvServer.world.phase).toBe('break');
+    expect(drvServer.clients.size).toBe(1);
+
+    const extDriverClose = extDriver.waitForClose();
+    await drvServer.stepTick(tEvict + 5_500);
+    const extDriverClosed = await extDriverClose;
+    expect(extDriverClosed.code).toBe(4009);
+    expect(drvServer.world.phase).toBe('break');
+
+    // Part C: Passive frames (all-false input keepalive, layers, AND dispatchersCallPref) must NOT
+    // bump conn.lastHumanActivityAt or ctx.lastHumanActiveAtMs, and must NOT postpone winding_down -> break.
+    const { server: passiveServer, wsUrl: passiveWsUrl } = await bootServer({
+      idleEvictionMs: 300,
+      spectatorIdleMs: 250,
+      idleBreakThresholdMs: 350,
+      windDownMaxMs: 60,
+    });
+    const humanTicket = makeTicket('keepalive-only-01', 'QuietDriver');
+    const humanClient = await connectWsClient(
+      `${passiveWsUrl}?ticket=${encodeURIComponent(humanTicket)}`,
+    );
+    activeClients.push(humanClient);
+    await humanClient.waitForType('welcome');
+
+    await new Promise((r) => setTimeout(r, 200));
+    const tPassive1 = Date.now();
+    humanClient.send({ type: 'input', seq: 1, up: false, down: false, left: false, right: false });
+    await humanClient.waitForType('ack');
+    humanClient.send({ type: 'layers', traffic: true });
+    humanClient.send({ type: 'dispatchersCallPref', enabled: false });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Step past idleEvictionMs relative to connect time, but within idleEvictionMs relative to tPassive1.
+    const tHumanEvict = Math.max(tPassive1 + 120, Date.now() + 10);
+    await passiveServer.stepTick(tHumanEvict);
+    const ev = await humanClient.waitForType('runEvicted');
+    expect(ev.reason).toBe('idle_timeout');
+
+    // Wait past spectatorIdleMs relative to tHumanEvict, then send all three passive frames again.
+    const waitToIdleSpectator = Math.max(270, tHumanEvict + 270 - Date.now());
+    await new Promise((r) => setTimeout(r, waitToIdleSpectator));
+    const tPassive2 = Date.now();
+    humanClient.send({ type: 'input', seq: 2, up: false, down: false, left: false, right: false });
+    await humanClient.waitForType('ack');
+    humanClient.send({ type: 'layers', traffic: false });
+    humanClient.send({ type: 'dispatchersCallPref', enabled: true });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Step past idleBreakThresholdMs relative to tHumanEvict, but well inside threshold relative to tPassive2.
+    const tTickWind = Math.max(tPassive2 + 120, Date.now() + 10);
+    await passiveServer.checkFactoryBreakPhase(tTickWind);
+    expect(passiveServer.world.phase).toBe('winding_down');
+
+    // Send all three passive frames again during winding_down; they must not reset phase or postpone break.
+    humanClient.send({ type: 'input', seq: 3, up: false, down: false, left: false, right: false });
+    await humanClient.waitForType('ack');
+    humanClient.send({ type: 'layers', traffic: true });
+    humanClient.send({ type: 'dispatchersCallPref', enabled: false });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const humanClosePromise = humanClient.waitForClose();
+    const tTickBreak = Math.max(tTickWind + 80, Date.now() + 20);
+    await passiveServer.stepTick(tTickBreak);
+    expect(passiveServer.world.phase).toBe('break');
+    const humanClosed = await humanClosePromise;
+    expect(humanClosed.code).toBe(4009);
+  });
+
+  it('37. terminates unresponsive half-open WebSockets via ping/pong heartbeat sweep', async () => {
+    const { server, wsUrl } = await bootServer({
+      wsHeartbeatIntervalMs: 40,
+    });
+    const ticket = makeTicket('half-open-01', 'SleepyLaptop');
+    // Connect with autoPong disabled to simulate a frozen / sleeping TCP peer.
+    const rawWs = new WebSocket(`${wsUrl}?ticket=${encodeURIComponent(ticket)}`, {
+      autoPong: false,
+    });
+    const closedPromise = new Promise<void>((resolve) => {
+      rawWs.once('close', () => resolve());
+    });
+    await new Promise<void>((resolve, reject) => {
+      rawWs.once('open', () => resolve());
+      rawWs.once('error', reject);
+    });
+    // Wait up to 1s for 2 heartbeat sweeps (ping -> missed pong -> terminate).
+    await Promise.race([
+      closedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Expected unresponsive socket to be terminated')), 1_000),
+      ),
+    ]);
+    // Give the server close handler a tick to clean up.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(server.clients.size).toBe(0);
+  });
+
+  it('38. respects AUTOPILOT_IDLE_MS < idleEvictionMs and ignores whitespace-only WS_HEARTBEAT_INTERVAL_MS', async () => {
+    const prevAutopilotEnv = process.env.AUTOPILOT_IDLE_MS;
+    const prevHeartbeatEnv = process.env.WS_HEARTBEAT_INTERVAL_MS;
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    try {
+      // P1-5: AUTOPILOT_IDLE_MS (10s) < idleEvictionMs (60s) evicts untimed Co-Pilot at 10s
+      // while still allowing a started timed Blitz run to finish its clock naturally.
+      process.env.AUTOPILOT_IDLE_MS = '10000';
+      const { server, wsUrl } = await bootServer({ idleEvictionMs: 60_000 });
+      const t0 = Date.now();
+
+      const frTicket = makeTicket('short-autopilot-fr', 'ShortAutoPilot', {
+        runMode: 'freerange',
+      });
+      const frClient = await connectWsClient(`${wsUrl}?ticket=${encodeURIComponent(frTicket)}`);
+      activeClients.push(frClient);
+      const frWelcome = await frClient.waitForType('welcome');
+      const frVid = frWelcome.you.vid!;
+      const frVehicle = server.world.vehicles.find((x) => x.id === frVid)!;
+      frVehicle.autopilot = true;
+
+      const blitzTicket = makeTicket('short-autopilot-blitz', 'TimedAutoPilot', {
+        runMode: 'blitz',
+      });
+      const blitzClient = await connectWsClient(
+        `${wsUrl}?ticket=${encodeURIComponent(blitzTicket)}`,
+      );
+      activeClients.push(blitzClient);
+      const blitzWelcome = await blitzClient.waitForType('welcome');
+      const blitzVid = blitzWelcome.you.vid!;
+      const blitzVehicle = server.world.vehicles.find((x) => x.id === blitzVid)!;
+      blitzClient.send({
+        type: 'input',
+        seq: 1,
+        up: true,
+        down: false,
+        left: false,
+        right: false,
+      });
+      await blitzClient.waitForType('ack');
+      blitzVehicle.autopilot = true;
+
+      await server.stepTick(t0 + 5_000);
+      expect(server.world.vehicles.find((x) => x.id === frVid)).toBeDefined();
+      expect(server.world.vehicles.find((x) => x.id === blitzVid)).toBeDefined();
+
+      await server.stepTick(t0 + 12_000);
+      const frEvicted = await frClient.waitForType('runEvicted');
+      expect(frEvicted.reason).toBe('idle_timeout');
+      expect(server.world.vehicles.find((x) => x.id === frVid)).toBeUndefined();
+      // Active started timed Blitz run remains protected.
+      expect(server.world.vehicles.find((x) => x.id === blitzVid)).toBeDefined();
+
+      // P1-2: Whitespace-only WS_HEARTBEAT_INTERVAL_MS must fall back to DEFAULT_WS_HEARTBEAT_INTERVAL_MS
+      // instead of parsing as 0 and disabling heartbeats.
+      setIntervalSpy.mockClear();
+      process.env.WS_HEARTBEAT_INTERVAL_MS = '   ';
+      await bootServer();
+      expect(
+        setIntervalSpy.mock.calls.some(([, ms]) => ms === DEFAULT_WS_HEARTBEAT_INTERVAL_MS),
+      ).toBe(true);
+
+      // Explicit "0" still disables heartbeats.
+      setIntervalSpy.mockClear();
+      process.env.WS_HEARTBEAT_INTERVAL_MS = '0';
+      await bootServer();
+      expect(setIntervalSpy.mock.calls.length).toBe(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      if (prevAutopilotEnv === undefined) delete process.env.AUTOPILOT_IDLE_MS;
+      else process.env.AUTOPILOT_IDLE_MS = prevAutopilotEnv;
+      if (prevHeartbeatEnv === undefined) delete process.env.WS_HEARTBEAT_INTERVAL_MS;
+      else process.env.WS_HEARTBEAT_INTERVAL_MS = prevHeartbeatEnv;
+    }
   });
 });
 

@@ -149,6 +149,8 @@ export class NetClient {
   private pausedForIdle = false;
   private reconnectWhenVisible = false;
   private tabHidden = false;
+  /** Deferred initial/reconnect target preserved when a tab boots or reconnects while hidden. */
+  private pendingConnect: { prefer?: SiteId; opts?: JoinOptions } | null = null;
   /** Monotonic join sequence: responses from a superseded join are dropped. */
   private joinSeq = 0;
   private joinAbort: AbortController | null = null;
@@ -188,6 +190,30 @@ export class NetClient {
     this.hiddenDisconnectTimer = null;
   }
 
+  private scheduleHiddenDisconnectIfNeeded(): void {
+    if (this.stopped || !this.isOpen || !this.isDocumentHidden() || this.hiddenDisconnectTimer) {
+      return;
+    }
+    const scheduleHiddenCheck = (): void => {
+      this.hiddenDisconnectTimer = setTimeout(() => {
+        this.hiddenDisconnectTimer = null;
+        if (this.stopped || !this.isOpen || !this.isDocumentHidden()) return;
+        const mayPause = this.handlers.shouldPauseWhenHidden
+          ? this.handlers.shouldPauseWhenHidden()
+          : true;
+        if (!mayPause) {
+          scheduleHiddenCheck();
+          return;
+        }
+        this.stopQueuePolling();
+        this.closeSocket();
+        this.reconnectWhenVisible = true;
+        this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+      }, HIDDEN_TAB_DISCONNECT_MS);
+    };
+    scheduleHiddenCheck();
+  }
+
   /** Pause background reconnect loops when the tab is hidden; resume cleanly on return. */
   onVisibilityChange(
     hidden: boolean = typeof document !== 'undefined' && Boolean(document.hidden),
@@ -201,33 +227,16 @@ export class NetClient {
         this.reconnectWhenVisible = true;
         this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
       }
-      if (this.isOpen && !this.hiddenDisconnectTimer) {
-        const scheduleHiddenCheck = (): void => {
-          this.hiddenDisconnectTimer = setTimeout(() => {
-            this.hiddenDisconnectTimer = null;
-            if (this.stopped || !this.isOpen || !this.isDocumentHidden()) return;
-            const mayPause = this.handlers.shouldPauseWhenHidden
-              ? this.handlers.shouldPauseWhenHidden()
-              : true;
-            if (!mayPause) {
-              scheduleHiddenCheck();
-              return;
-            }
-            this.stopQueuePolling();
-            this.closeSocket();
-            this.reconnectWhenVisible = true;
-            this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
-          }, HIDDEN_TAB_DISCONNECT_MS);
-        };
-        scheduleHiddenCheck();
-      }
+      this.scheduleHiddenDisconnectIfNeeded();
       return;
     }
 
     this.clearHiddenDisconnectTimer();
     if (this.reconnectWhenVisible && !this.pausedForIdle && !this.isOpen && !this.joining) {
+      const pending = this.pendingConnect;
+      this.pendingConnect = null;
       this.reconnectWhenVisible = false;
-      void this.connect(this.siteId ?? undefined);
+      void this.connect(pending?.prefer ?? this.siteId ?? undefined, pending?.opts);
     }
   }
 
@@ -235,10 +244,12 @@ export class NetClient {
   resume(): void {
     if (this.stopped) return;
     if (!this.pausedForIdle && !this.reconnectWhenVisible) return;
+    const pending = this.pendingConnect;
+    this.pendingConnect = null;
     this.pausedForIdle = false;
     this.reconnectWhenVisible = false;
     if (!this.isOpen && !this.joining) {
-      void this.connect(this.siteId ?? undefined);
+      void this.connect(pending?.prefer ?? this.siteId ?? undefined, pending?.opts);
     }
   }
 
@@ -272,6 +283,7 @@ export class NetClient {
       this.timer = null;
     }
     this.clearHiddenDisconnectTimer();
+    this.pendingConnect = null;
     this.pausedForIdle = false;
     this.reconnectWhenVisible = false;
     const opts: JoinOptions =
@@ -475,6 +487,7 @@ export class NetClient {
       this.timer = null;
     }
     this.clearHiddenDisconnectTimer();
+    this.pendingConnect = null;
     this.pausedForIdle = false;
     this.reconnectWhenVisible = false;
     this.supersedeJoins();
@@ -538,9 +551,16 @@ export class NetClient {
     }
   }
 
-  /** join() with automatic retry/backoff; never throws. */
+  /** join() with automatic retry/backoff; never throws. Defers while the tab is hidden. */
   async connect(prefer?: SiteId, opts?: JoinOptions): Promise<void> {
     if (this.joining) return;
+    if (this.isDocumentHidden()) {
+      this.stopped = false;
+      this.pendingConnect = { prefer: prefer ?? this.siteId ?? undefined, opts };
+      this.reconnectWhenVisible = true;
+      this.handlers.onStatus({ kind: 'paused', reason: 'Paused while tab is in background' });
+      return;
+    }
     try {
       await this.join(prefer, opts);
     } catch (err) {
@@ -552,6 +572,7 @@ export class NetClient {
   stop(): void {
     this.supersedeJoins();
     this.stopped = true;
+    this.pendingConnect = null;
     this.pausedForIdle = false;
     this.reconnectWhenVisible = false;
     if (this.timer) clearTimeout(this.timer);
@@ -584,6 +605,7 @@ export class NetClient {
     // shard and the player would never move.
     if (!freshSocket && this.isOpen && this.socketSiteId === join.siteId && this.ws) {
       this.send({ type: 'hello', ticket: join.ticket });
+      this.scheduleHiddenDisconnectIfNeeded();
       return;
     }
     this.closeSocket();
@@ -606,6 +628,8 @@ export class NetClient {
       // opens and is immediately closed (4003/4008) must keep backing off.
       socket.send(JSON.stringify({ type: 'hello', ticket: join.ticket } satisfies ClientMessage));
       this.handlers.onStatus({ kind: 'open', siteId: join.siteId });
+      // Arm the hidden-tab disconnect timer if the tab moved to background during handshake.
+      this.scheduleHiddenDisconnectIfNeeded();
     };
     socket.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;

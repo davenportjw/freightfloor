@@ -63,6 +63,26 @@ export const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
 export const DEFAULT_INPUT_LEASE_MS = 5_000;
 export const DEFAULT_IDLE_EVICTION_MS = 60_000;
 /**
+ * Real ms an untimed Co-Pilot (autopilot) run (e.g. Free Range with no `runEndsAt` clock)
+ * may keep running without human activity before evicting to spectator (`idle_timeout`).
+ * Timed runs (`blitz`/`daily`/`heat`) still finish their bounded clock naturally.
+ * Override with `AUTOPILOT_IDLE_MS`.
+ */
+export const DEFAULT_AUTOPILOT_IDLE_EVICTION_MS = 5 * 60 * 1_000;
+/**
+ * Max grace window (ms) granted to a driver evicted for `idle_timeout` before the idle
+ * spectator close (`4009`) fires. Prevents already-AFK sessions from getting another full
+ * `SPECTATOR_IDLE_MS` on top of `idleEvictionMs` while still showing the eviction notice.
+ */
+export const IDLE_EVICTED_SPECTATOR_GRACE_MS = 60_000;
+/**
+ * Protocol-level WebSocket ping/pong liveness interval (ms). Terminates half-open TCP
+ * sockets (sleeping laptops, silent Wi-Fi drops) within 1–2 intervals instead of holding
+ * Cloud Run instances alive until the 3600 s request timeout. Set `0` to disable.
+ * Override with `WS_HEARTBEAT_INTERVAL_MS`.
+ */
+export const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 30_000;
+/**
  * Real ms an inactive spectator socket (no active driver/commander activity) may stay connected
  * before the shard closes it with `IDLE_SPECTATOR_CLOSE_CODE` (4009). Prevents abandoned browser
  * tabs from keeping an `IDLE_POLICY=break` shard awake and running 20 AI bots indefinitely.
@@ -304,6 +324,8 @@ export interface ConnectedClient {
   connectedAtMs: number;
   lastInputAtMs: number;
   lastInputSeq: number;
+  /** Consecutive unanswered protocol-level WS pings (reset to 0 on pong/message; >= 2 terminates). */
+  missedPongs?: number;
   authTimer?: ReturnType<typeof setTimeout>;
   /** Subscribed to the sparse heat (traffic) layer via `{type:'layers'}`. */
   trafficLayer?: boolean;
@@ -354,7 +376,9 @@ export interface SiteServerOptions {
   enableDecisionsAdcMonitor?: boolean;
   inputLeaseMs?: number;
   idleEvictionMs?: number;
+  autopilotIdleEvictionMs?: number;
   spectatorIdleMs?: number;
+  wsHeartbeatIntervalMs?: number;
   evictOnRunComplete?: boolean;
   idleBreakThresholdMs?: number;
   windDownMaxMs?: number;
@@ -428,7 +452,9 @@ export interface SiteServerContext {
   readonly verifyTransferPushToken: TransferPushTokenVerifier;
   readonly inputLeaseMs: number;
   readonly idleEvictionMs: number;
+  readonly autopilotIdleEvictionMs: number;
   readonly spectatorIdleMs: number;
+  readonly wsHeartbeatIntervalMs: number;
   readonly evictOnRunComplete: boolean;
   readonly idleBreakThresholdMs: number;
   readonly windDownMaxMs: number;
